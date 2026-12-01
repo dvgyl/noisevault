@@ -672,7 +672,9 @@ your account data under IBM's terms, so Git ignores it.
 ### Run the campaign on GitHub
 
 The workflow `.github/workflows/ibm-campaign.yml` runs the campaign each Monday at 07:41 UTC.
-You can also start it from the Actions tab. The workflow does nothing until the repository has a
+It runs again on Tuesday and Thursday at the same time. Those runs use the same week folder, so
+they only collect the jobs that a long IBM queue kept from the Monday run. You can also start it
+from the Actions tab. The workflow does nothing until the repository has a
 secret named `IBM_QUANTUM_TOKEN`. Without the secret, the run shows a note that tells you to add
 it. To add the secret, do these steps:
 

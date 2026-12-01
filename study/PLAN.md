@@ -558,3 +558,16 @@ trial run of circuit set version 2 on `ibm_fez` on 2026-11-12. No run that count
   branch, which reads the file `analysis.json` of the frozen analysis. It uses the values Y
   that the frozen analysis gives, so no run and no result of the frozen analysis changes. No
   run that counts existed when this entry was written.
+- 2026-12-01: two more scheduled runs of the IBM campaign each week. The workflow
+  `ibm-campaign.yml` now also starts on Tuesday and Thursday at 07:41 UTC, beside the Monday run.
+  In week 1 the Monday run timed out while it waited for one job, and a second run had to be
+  started by hand. A Tuesday or Thursday run uses the same week folder as the Monday run. It
+  submits nothing for a chain that already has its job or its counts, so it only collects the jobs
+  that still wait. If the Monday run could not submit a chain, the later run submits it in the
+  same week folder. The analysis places a run in the week in which its IBM job started (UTC), so
+  a job that a Thursday run submits and that starts on the next Monday belongs to the next week.
+  In the last week of the study, such a job is a late run. The public log of the
+  workflow now shows only the status table and the number of error lines, and the error lines
+  stay in the encrypted archive. This entry changes the workflow on the main branch. The frozen
+  code, the circuits and the analysis do not change. The runs of weeks 1 to 3 existed when this
+  entry was written.

@@ -11,6 +11,11 @@ name: IBM campaign
 on:
   schedule:
     - cron: "41 7 * * 1"
+    # The Tuesday and Thursday runs use the same week folder as the Monday run. They submit
+    # nothing for a chain that already has its job or its counts, so they only collect the jobs
+    # that a long IBM queue kept from the Monday run (see the entry of 2026-12-01 in study/PLAN.md).
+    - cron: "41 7 * * 2"
+    - cron: "41 7 * * 4"
   workflow_dispatch:
     inputs:
       devices:
@@ -35,6 +40,8 @@ permissions:
 concurrency:
   group: ibm-campaign
   cancel-in-progress: false
+  # A scheduled run waits in the queue behind a manual run and does not replace it.
+  queue: max
 
 defaults:
   run:
@@ -139,7 +146,14 @@ jobs:
           fi
           # DEVICES and options are lists separated by spaces, so they are not in quotes.
           python scripts/ibm_campaign.py $DEVICES $options > "$log" 2>&1 || status=$?
-          sed -n '/^device  /,$p' "$log"
+          # An error can name a job and can run over several lines. So the public log shows the
+          # status table only up to the first error line, then the number of error lines. The
+          # error text stays in the encrypted archive.
+          awk '/^device  /{t=1} t && /^error: /{exit} t' "$log"
+          errors=$(grep -c '^error: ' "$log" || true)
+          if [ "${errors:-0}" -gt 0 ]; then
+            echo "$errors error lines. The details are in $log in the encrypted archive."
+          fi
           exit "$status"
 
       - name: Write the drift report
