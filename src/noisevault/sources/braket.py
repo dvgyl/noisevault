@@ -18,7 +18,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
-from .. import __version__, gates, units
+from .. import __version__, gates, metrics, units
 from ..errors import SourceDataError
 from ..profile import Profile
 from . import Origin, json_path, source_json
@@ -297,7 +297,7 @@ def _per_element(
     records = []
     for label, props in one.items():
         qubit: dict[str, Any] = {"index": index[label], "label": label}
-        qubit |= {f"{k.lower()}_us": _us(props[k]) for k in ("T1", "T2") if props.get(k)}
+        qubit |= _times(props, f"qubit {label}", notes)
         fidelities = props.get("oneQubitFidelity") or []
         readout = [f for f in fidelities if f["fidelityType"]["name"] == _READOUT]
         if readout:
@@ -318,6 +318,7 @@ def _per_element(
             defs.setdefault(gate, {"qubits": 2, "assumption": _ASSUMPTION})
             records.append(_record(gate, [index[q] for q in pair], best, 2))
     _note_skipped(skipped, notes)
+    records = _disable_dead(records, notes)
     notes += [
         "Braket gives the one-qubit fidelity per qubit, not per gate, so NoiseVault applies it to"
         f" every one-qubit native gate ({', '.join(one_natives)})",
@@ -346,7 +347,7 @@ def _device_level(
     one_natives, defs = _definitions(paradigm, notes)
     qubits = _disabled_unnamed(index, num_qubits, notes)
     skipped: set[str] = set()
-    for spec in defs.values():
+    for name, spec in defs.items():
         if spec.get("virtual"):
             continue
         arity = spec.get("qubits", 1)
@@ -354,6 +355,14 @@ def _device_level(
         best = _preferred(std.get(fidelity_key) or [], arity, skipped)
         if best is not None:
             spec |= _metric(best, arity)
+            if metrics.unscalable("avg_infidelity", spec["avg_infidelity"], arity):
+                for key in ("avg_infidelity", "stderr", "method", "measured"):
+                    spec.pop(key, None)
+                spec["disabled"] = True
+                notes.append(
+                    f"NoiseVault disabled {name} on every qubit, because its"
+                    " device-wide Braket fidelity is at or past full depolarization"
+                )
         if std.get(duration_key):
             spec["duration_ns"] = _us(std[duration_key]) * 1000
     records = []
@@ -361,6 +370,7 @@ def _device_level(
         best = _preferred(props.get("oneQubitFidelity") or [], 1, skipped)
         records += [_record(g, [index[label]], best, 1) for g in one_natives if best]
     _note_skipped(skipped, notes)
+    records = _disable_dead(records, notes)
     own = sorted({record["qubits"][0] for record in records})
     notes.append(
         f"v3 values are device-wide defaults, except that qubits {own} use their"
@@ -374,7 +384,7 @@ def _device_level(
         readout_spec = {"error": _error(readout[0]["fidelity"])}
         if std.get("readoutDuration"):
             readout_spec["duration_ns"] = _us(std["readoutDuration"]) * 1000
-    idle = {f"{k.lower()}_us": _us(std[k]) for k in ("T1", "T2") if std.get(k)}
+    idle = _times(std, "the device", notes)
     return {
         "num_qubits": num_qubits,
         "connectivity": connectivity,
@@ -508,6 +518,41 @@ def _record(
     gate: str, qubits: list[int], best: tuple[Mapping[str, Any], str], arity: int
 ) -> dict[str, Any]:
     return {"gate": gate, "qubits": qubits, **_metric(best, arity)}
+
+
+def _times(props: Mapping[str, Any], where: str, notes: list[str]) -> dict[str, float]:
+    """T1 and T2 in microseconds. A value of 0 or less is no measurement, so it is left out."""
+    found = {}
+    for key in ("T1", "T2"):
+        if not props.get(key):
+            continue
+        value = _us(props[key])
+        if value > 0:
+            found[f"{key.lower()}_us"] = value
+        else:
+            notes.append(
+                f"NoiseVault left out {key} = {value:g} us of {where}, which is not positive"
+            )
+    return found
+
+
+def _disable_dead(records: list[dict[str, Any]], notes: list[str]) -> list[dict[str, Any]]:
+    """Disable each gate whose fidelity puts it at or past full depolarization, because a
+    circuit should not use it and an export cannot scale it."""
+    kept, dead = [], []
+    for record in records:
+        r = record.get("avg_infidelity")
+        if r is not None and metrics.unscalable("avg_infidelity", r, len(record["qubits"])):
+            kept.append({"gate": record["gate"], "qubits": record["qubits"], "disabled": True})
+            dead.append(f"{record['gate']} on {record['qubits']}")
+        else:
+            kept.append(record)
+    if dead:
+        notes.append(
+            "NoiseVault disabled the gates whose Braket fidelity is at or past full"
+            f" depolarization: {', '.join(dead)}"
+        )
+    return kept
 
 
 def _note_skipped(skipped: set[str], notes: list[str]) -> None:

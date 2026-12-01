@@ -395,10 +395,31 @@ device properties, imports them with `nv.from_braket` and plans from the result.
 - **The calibration file.** Braket profiles are not in the catalog, so the script always saves
   the calibration to `<stem>.profile.json`. The printed `nv compare` command names that file.
   Braket gives no calibration history. Thus the counts bind to the calibration that the script
-  read before it submitted. When the device has a newer calibration from before the run, the
-  script prints a warning.
+  read before it submitted. After the run, the script reads the device again. When the device
+  then has another calibration, from before the end of the run or with no date, some circuits
+  may have run on it. The script prints a warning, and `execution.options.calibration_check`
+  marks the check inconclusive.
 - **`run_at`.** Braket does not say when a task starts to run. `run_at` is the earliest time at
-  which a task ended.
+  which the script created a task. `execution.options.tasks` holds the creation and end time of
+  each task.
+- **A partly failed run.** When a task fails, or one entry of a program set fails, the counts
+  file holds the circuits that gave counts, and `execution.options.failed` names each circuit
+  that did not, with the reason. A circuit with no shots counts as a failure. When a task is
+  still running at the end of the wait, or no circuit gives counts, the script keeps the job
+  file and saves nothing.
+- **What counts as a refusal.** Only an HTTP client error (4xx, but not 408 or 409) is a
+  refusal. A server error, a timeout or a lost connection keeps the job file, because Braket can
+  have created the task.
+- **Prices.** For a known device, the script refuses a `--task-price` or `--shot-price` below
+  its own price, because the shown cost would then be below the bill. AWS adds tax, such as 20%
+  UK VAT, to the bill. The shown cost is before tax.
+- **Device rules.** A 2-qubit gate on a pair that the connectivity graph of the device does not
+  list stops the run before it submits, because the device refuses it in a verbatim box. A
+  Rigetti task with one circuit turns off qubit rewiring. Rotation angles
+  go into (-pi, pi]. AQT IBEX-Q1 takes at most 2,000 shots in one task, also in a program set,
+  as the [AWS quotas](https://docs.aws.amazon.com/braket/latest/developerguide/braket-quotas.html)
+  say. When IonQ gives probabilities and Braket computes the counts from them,
+  `execution.options.probabilities` keeps the probabilities.
 - **`--local PROPERTIES`.** The free Braket `LocalEmulator` runs the circuits from a saved
   properties file, with no AWS account. Its noise model comes from the same file. The counts have
   `source` set to `simulated`. A local run cannot be collected later.

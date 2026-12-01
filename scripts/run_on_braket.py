@@ -45,7 +45,7 @@ import shlex
 import sys
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
@@ -104,6 +104,10 @@ PRICES = {
     "arn:aws:braket:us-east-1::device/qpu/ionq/Forte-1": Price(Decimal("0.30"), Decimal("0.08")),
 }
 
+# The most shots of one task, from https://docs.aws.amazon.com/braket/latest/developerguide/braket-quotas.html,
+# where the device properties allow more. The limit also holds for all circuits of a program set.
+TASK_SHOTS = {"arn:aws:braket:eu-north-1::device/qpu/aqt/Ibex-Q1": 2000}
+
 # A NoiseVault gate and the Braket gates that can run it as one native gate. Each entry gives
 # the Braket gate's parameters from the NoiseVault parameters. The script checks the matrices.
 NATIVE: Mapping[str, tuple[tuple[str, Callable[..., tuple[float, ...]]], ...]] = {
@@ -112,8 +116,11 @@ NATIVE: Mapping[str, tuple[tuple[str, Callable[..., tuple[float, ...]]], ...]] =
         ("gpi2", lambda theta, phi: (phi,)),
         ("gpi", lambda theta, phi: (phi,)),
     ),
-    "rx": (("rx", lambda theta: (theta,)), ("prx", lambda theta: (theta, 0.0))),
-    "ry": (("ry", lambda theta: (theta,)), ("prx", lambda theta: (theta, math.pi / 2))),
+    "rx": (("rx", lambda theta: (_wrap(theta),)), ("prx", lambda theta: (_wrap(theta), 0.0))),
+    "ry": (
+        ("ry", lambda theta: (_wrap(theta),)),
+        ("prx", lambda theta: (_wrap(theta), math.pi / 2)),
+    ),
     "rz": (("rz", lambda theta: (theta,)),),
     "x": (("x", lambda: ()),),
     "y": (("y", lambda: ()),),
@@ -131,6 +138,13 @@ NATIVE: Mapping[str, tuple[tuple[str, Callable[..., tuple[float, ...]]], ...]] =
     "rzz": (("zz", lambda theta: (theta,)),),
     "ms": (("ms", lambda phi0, phi1: (phi0, phi1, math.pi / 2)),),
 }
+
+
+def _wrap(theta: float) -> float:
+    """The angle in (-pi, pi]. Some devices refuse a larger rotation angle. The rotation by
+    ``theta`` and by the wrapped angle differ only by a global phase."""
+    wrapped = math.remainder(theta, 2 * math.pi)
+    return math.pi if wrapped == -math.pi else wrapped
 
 
 @dataclass(frozen=True)
@@ -174,10 +188,25 @@ class Submitted:
 
 @dataclass(frozen=True)
 class Ran:
+    """``run_at`` is the earliest creation time of a task, because Braket gives no start time.
+    ``times`` holds the creation and end time of each task, ``failed`` each circuit with no
+    counts, and ``probabilities`` the probabilities of each circuit whose counts Braket computed
+    from probabilities that the device gave (IonQ)."""
+
     source: str
     run_at: datetime
     counts: dict[str, dict[str, int]]
     task_ids: tuple[str, ...]
+    times: tuple[dict[str, Any], ...] = ()
+    failed: tuple[dict[str, Any], ...] = ()
+    probabilities: dict[str, dict[str, float]] = field(default_factory=dict)
+
+    @property
+    def ended_at(self) -> datetime | None:
+        """The end of the last task, or None when a task has no end time."""
+        if not self.times or any(not t["ended_at"] for t in self.times):
+            return None
+        return max(_utc(t["ended_at"]) for t in self.times)
 
 
 def device_name(arn: str) -> str:
@@ -328,7 +357,12 @@ def prepare(
         )
     natives = [g.lower() for g in (properties.get("paradigm") or {}).get("nativeGateSet") or []]
     low, high = (properties.get("service") or {}).get("shotsRange") or (1, math.inf)
-    limits = action.get(PROGRAM_SET) or {}
+    limits = dict(action.get(PROGRAM_SET) or {})
+    cap = TASK_SHOTS.get(target.arn)
+    if cap is not None:
+        high = min(high, cap)
+        if limits:
+            limits["maximumTotalShots"] = min(limits.get("maximumTotalShots", cap), cap)
     chosen = None
     made = suite(profile) if deep or budget is not None else plan(profile)
     narrow = tuple(c for c in made if len(c.qubits) <= MAX_QUBITS)
@@ -337,6 +371,7 @@ def prepare(
     else:
         chosen = _design(profile, narrow, budget, price, limits, (low, high))
         planned, shots = chosen.circuits, chosen.shots
+    _check_pairs(planned, properties, target.name)
     circuits = tuple(braket_circuit(c, natives, target.name) for c in planned)
     if not low <= shots <= high:
         raise NoiseVaultError(
@@ -357,6 +392,31 @@ def prepare(
         budget=budget,
         left_out=len(made) - len(narrow),
     )
+
+
+def _check_pairs(
+    planned: Sequence[PlannedCircuit], properties: Mapping[str, Any], device: str
+) -> None:
+    """Refuse a 2-qubit gate on a pair that the connectivity graph of the device does not list.
+
+    The importer reads gate records from twoQubitProperties, which can name a pair that the
+    graph leaves out. The device refuses such a gate in a verbatim box.
+    """
+    connectivity = (properties.get("paradigm") or {}).get("connectivity") or {}
+    graph = connectivity.get("connectivityGraph")
+    if connectivity.get("fullyConnected") or graph is None:
+        return
+    edges = {frozenset((int(a), int(b))) for a, targets in graph.items() for b in targets}
+    for circuit in planned:
+        for op in circuit.ops:
+            pair = tuple(circuit.qubits[q] for q in op.qubits)
+            if len(pair) == 2 and frozenset(pair) not in edges:
+                raise NoiseVaultError(
+                    f"circuit {circuit.name}: {op.name} on {qubit_loci(pair)} uses a pair that the"
+                    f" connectivity graph of {device} does not list. The script submitted nothing",
+                    hint="the device properties name the pair in twoQubitProperties but not in"
+                    " the graph. Run on other qubits, or save the device properties again",
+                )
 
 
 def _fits(limits: Mapping[str, Any], circuits: int, shots: int) -> bool:
@@ -438,8 +498,12 @@ def submit(target: Target, batch: Batch, record: Callable[[Any, tuple[str, ...]]
         task = target.device.run(programs, shots=programs.total_shots)
         record(task, tuple(c.name for c in batch.planned))
         return
+    # Rigetti can move a circuit to other qubits. The verbatim box should prevent that, and this
+    # option makes sure.
+    rigetti = "/qpu/rigetti/" in target.arn and target.local is None
+    options = {"disable_qubit_rewiring": True} if rigetti else {}
     for circuit, built in zip(batch.planned, batch.circuits, strict=True):
-        task = target.device.run(built, shots=batch.shots)
+        task = target.device.run(built, shots=batch.shots, **options)
         record(task, (circuit.name,))
 
 
@@ -447,31 +511,123 @@ def collect(tasks: Sequence[Any], submitted: Submitted) -> Ran:
     from braket.aws import AwsQuantumTask
 
     counts: dict[str, dict[str, int]] = {}
-    ended = []
+    times: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    probabilities: dict[str, dict[str, float]] = {}
     planned = {c.name: c for c in submitted.planned}
     for task, (task_id, names) in zip(tasks, submitted.tasks, strict=True):
         result = task.result()
         if result is None:
-            raise NoiseVaultError(f"task {task_id} gave no result ({task.state()})")
-        if submitted.program_set:
-            entries = [(e.entries[0].counts, e.entries[0].measured_qubits) for e in result.entries]
-        else:
-            entries = [(result.measurement_counts, result.measured_qubits)]
-        for name, (found, measured) in zip(names, entries, strict=True):
-            counts[name] = _clbit0_left(planned[name], found, measured)
+            # result() also gives None when its wait ends before the task does.
+            state = str(task.state())
+            if state not in NO_RESULT:
+                raise NoiseVaultError(f"task {task_id} has no result yet ({state})")
+            failed.extend({"circuit": name, "task": task_id, "reason": state} for name in names)
+            times.append(_times(task_id, *_metadata_times(task)))
+            continue
         metadata = result.task_metadata
-        ended.append(_utc(metadata.endedAt or metadata.createdAt))
+        times.append(_times(task_id, metadata.createdAt, metadata.endedAt))
+        if submitted.program_set:
+            entries = [e.entries[0] for e in result.entries]
+            found = [
+                (e.counts, e.measured_qubits, None) if hasattr(e, "counts") else (None, None, e)
+                for e in entries
+            ]
+        else:
+            found = [(result.measurement_counts, result.measured_qubits, None)]
+        for name, (got, measured, failure) in zip(names, found, strict=True):
+            if failure is not None:
+                failed.append({"circuit": name, "task": task_id, "reason": _failure(failure)})
+                continue
+            histogram = _clbit0_left(planned[name], got, measured)
+            if sum(histogram.values()) == 0:
+                failed.append({"circuit": name, "task": task_id, "reason": "no shots"})
+                continue
+            counts[name] = histogram
+        if not submitted.program_set and _from_probabilities(result):
+            probabilities[names[0]] = {
+                _clbit0_left_key(planned[names[0]], key, result.measured_qubits): float(p)
+                for key, p in result.measurement_probabilities.items()
+            }
+    if not counts:
+        reasons = "; ".join(f"{f['circuit']}: {f['reason']}" for f in failed)
+        raise NoiseVaultError(f"no circuit gave counts ({reasons})")
     hardware = all(isinstance(task, AwsQuantumTask) for task in tasks)
+    # The earliest creation time bounds the start from below. With no creation time, the
+    # earliest end time is the best bound that Braket gives.
+    created = [_utc(t["created_at"]) for t in times if t["created_at"]]
+    ended = [_utc(t["ended_at"]) for t in times if t["ended_at"]]
+    if not created and not ended:
+        raise NoiseVaultError("Braket gave no creation or end time for any task")
     return Ran(
         source="hardware" if hardware and not submitted.local else "simulated",
-        run_at=min(ended),
+        run_at=min(created or ended),
         counts=counts,
         task_ids=tuple(task_id for task_id, _ in submitted.tasks),
+        times=tuple(times),
+        failed=tuple(failed),
+        probabilities=probabilities,
     )
 
 
-def counts_file(profile: Profile, submitted: Submitted, ran: Ran, client: str) -> MeasuredCounts:
+NO_RESULT = {"FAILED", "CANCELLED"}
+
+
+def _times(task_id: str, created: Any, ended: Any) -> dict[str, Any]:
+    return {
+        "task": task_id,
+        "created_at": None if created is None else _utc(created).isoformat(),
+        "ended_at": None if ended is None else _utc(ended).isoformat(),
+    }
+
+
+def _metadata_times(task: Any) -> tuple[Any, Any]:
+    """The creation and end time of a task with no result, from GetQuantumTask."""
+    try:
+        metadata = task.metadata()
+    except Exception:
+        return None, None
+    return metadata.get("createdAt"), metadata.get("endedAt")
+
+
+def _from_probabilities(result: Any) -> bool:
+    """True when the device gave only probabilities, and Braket computed the counts from them."""
+    return bool(
+        getattr(result, "measurement_probabilities_copied_from_device", False)
+        and not getattr(result, "measurement_counts_copied_from_device", False)
+        and not getattr(result, "measurements_copied_from_device", False)
+    )
+
+
+def _failure(entry: Any) -> str:
+    """Why one executable of a program set gave no counts (a ProgramSetExecutableFailure)."""
+    metadata = getattr(entry, "failureMetadata", None)
+    reason = getattr(metadata, "failureReason", None) or metadata
+    return str(reason) if reason else type(entry).__name__
+
+
+def counts_file(
+    profile: Profile, submitted: Submitted, ran: Ran, client: str, check: str | None = None
+) -> MeasuredCounts:
+    """``check`` says why the binding to the planned calibration is inconclusive, or is None."""
     circuits = [c for c in submitted.planned if c.name in ran.counts]
+    recorded: dict[str, Any] = {}
+    if ran.times:
+        recorded["tasks"] = list(ran.times)
+    if ran.failed:
+        recorded["failed"] = list(ran.failed)
+    if ran.probabilities:
+        recorded["probabilities"] = {
+            "source": "the device gave probabilities, and Braket computed the counts from them",
+            "circuits": ran.probabilities,
+        }
+    if check is not None:
+        recorded["calibration_check"] = {"inconclusive": True, "reason": check}
+    if submitted.unconfirmed is not None:
+        recorded["unconfirmed"] = (
+            f"Braket did not answer the request after the last task ({submitted.unconfirmed}),"
+            " so Braket may have created one more task. The counts leave it out"
+        )
     return MeasuredCounts.model_validate(
         {
             "nv_counts": COUNTS_FORMAT,
@@ -490,6 +646,7 @@ def counts_file(profile: Profile, submitted: Submitted, ran: Ran, client: str) -
                     "shots": submitted.shots,
                     "verbatim": True,
                     "program_set": submitted.program_set,
+                    **recorded,
                 },
             },
             "circuits": [
@@ -506,28 +663,49 @@ def counts_file(profile: Profile, submitted: Submitted, ran: Ran, client: str) -
     )
 
 
-def recalibrated(target: Target, submitted: Submitted, run_at: datetime) -> str | None:
-    """A warning when the device has a new calibration from before the run, or None.
+def recalibrated(target: Target, submitted: Submitted, ended_at: datetime | None) -> str | None:
+    """Why the binding to the planned calibration is inconclusive, or None.
 
-    Braket gives no calibration history, so the counts always bind to the planned calibration.
+    ``target`` holds the device properties read after the run. Braket gives no calibration
+    history, so the counts always bind to the planned calibration. When the device now has
+    another calibration, from before the end of the run or with no date, some circuits may have
+    run on it.
     """
     if submitted.local:
         return None
     try:
         latest = calibration(target.properties, target.name)
-    except NoiseVaultError:
-        return None
+    except NoiseVaultError as exc:
+        return f"the script could not read the calibration of {target.name} after the run ({exc})"
     planned = submitted.profile
+    if latest.calibration_fingerprint == planned.calibration_fingerprint:
+        return None
     when = latest.device.calibrated_at
-    if latest.calibration_fingerprint == planned.calibration_fingerprint or when is None:
+    if when is not None and ended_at is not None and when > ended_at:
         return None
-    if when > run_at:
-        return None
-    return (
-        f"{target.name} has a calibration from {when:%Y-%m-%d %H:%MZ}, before the run, that is"
-        f" not the planned calibration {planned.short_fingerprint}. Braket gives no calibration"
-        " history, so the counts bind to the planned calibration"
+    date = "with no date" if when is None else f"from {when:%Y-%m-%d %H:%MZ}"
+    before = (
+        "before the end of the run"
+        if ended_at is not None
+        else "and the end of the run is not known"
     )
+    return (
+        f"{target.name} has a calibration {date}, {before}, that is not the"
+        f" planned calibration {planned.short_fingerprint}. Braket gives no calibration history,"
+        " so the counts bind to the planned calibration, and some circuits may have run on the"
+        " new one"
+    )
+
+
+def _check_after(open_target: Callable[[], Target], submitted: Submitted, ran: Ran) -> str | None:
+    """Read the device again after the run, and compare its calibration with the planned one."""
+    if submitted.local:
+        return None
+    try:
+        latest = open_target()
+    except Exception as exc:
+        return f"the script could not read the device after the run ({_reason(exc)})"
+    return recalibrated(latest, submitted, ran.ended_at)
 
 
 def run(
@@ -615,6 +793,16 @@ def run(
                 f"could not save {pending} ({_reason(exc)})",
                 hint="run the same command again. The script submitted nothing",
             ) from None
+        # Another run can have saved its counts and deleted its job file after the first check.
+        written = [path for path in _files(output) if path.exists()]
+        if written:
+            with contextlib.suppress(OSError):
+                record.drop()
+            raise NoiseVaultError(
+                f"{written[0]} exists, so another run saved its counts. The script submitted"
+                " nothing",
+                hint="give -o a new file name. The script never replaces a file",
+            )
         created: list[tuple[str, tuple[str, ...]]] = []
         tasks = []
 
@@ -685,7 +873,8 @@ def run(
                 hint=again,
             ) from None
         profile = submitted.profile
-        measured = counts_file(profile, submitted, ran, _client(submitted.local))
+        check = _check_after(open_target, submitted, ran)
+        measured = counts_file(profile, submitted, ran, _client(submitted.local), check)
         _, profile_path = _files(output)
         files = {
             output: measured.file_bytes(output),
@@ -723,9 +912,17 @@ def run(
             " so you can delete the job file",
             file=sys.stderr,
         )
-    warning = recalibrated(target, submitted, ran.run_at)
-    if warning:
-        print(f"warning: {warning}", file=sys.stderr)
+    if check:
+        print(
+            f"warning: {check}. The counts file marks the calibration check inconclusive",
+            file=sys.stderr,
+        )
+    for failure in ran.failed:
+        print(
+            f"warning: circuit {failure['circuit']} gave no counts ({failure['reason']}). The"
+            " counts file records it under execution.options.failed",
+            file=sys.stderr,
+        )
     if submitted.unconfirmed is not None:
         print(
             f"warning: Braket did not answer the request after {_tasks(submitted.tasks)}"
@@ -733,7 +930,10 @@ def run(
             f" {CONSOLE}. The counts leave it out",
             file=sys.stderr,
         )
-    missing = [c.name for c in submitted.planned if c.name not in ran.counts]
+    gave_none = {f["circuit"] for f in ran.failed}
+    missing = [
+        c.name for c in submitted.planned if c.name not in ran.counts and c.name not in gave_none
+    ]
     if missing:
         print(
             f"warning: the counts leave out {', '.join(missing)}, because Braket did not accept"
@@ -858,12 +1058,19 @@ def _end(
 
 def _refused(exc: BaseException) -> bool:
     """True when Braket surely created no task: the SDK refused the request before it sent it,
-    or the service answered with an error. A timeout or a lost connection is not a refusal."""
+    or the service answered with a client error. A timeout, a lost connection, a server error,
+    a 408 (request timeout) or a 409 (conflict) is not a refusal, because Braket can have
+    created the task."""
+    if isinstance(exc, ValueError | TypeError):
+        return True
     try:
         from botocore.exceptions import ClientError
     except ImportError:
-        return isinstance(exc, ValueError | TypeError)
-    return isinstance(exc, ClientError | ValueError | TypeError)
+        return False
+    if not isinstance(exc, ClientError):
+        return False
+    status = (exc.response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+    return isinstance(status, int) and 400 <= status < 500 and status not in (408, 409)
 
 
 def _resume(pending: Path, partial: bool = False) -> tuple[Owned, Submitted]:
@@ -976,12 +1183,16 @@ def _clbit0_left(
             f"circuit {circuit.name}: Braket measured {qubit_loci(tuple(measured))}, not the"
             f" planned {qubit_loci(circuit.qubits)}"
         )
-    position = {q: i for i, q in enumerate(measured)}
     counts: dict[str, int] = {}
     for key, n in found.items():
-        reordered = "".join(key[position[q]] for q in circuit.qubits)
+        reordered = _clbit0_left_key(circuit, key, measured)
         counts[reordered] = counts.get(reordered, 0) + int(n)
     return counts
+
+
+def _clbit0_left_key(circuit: PlannedCircuit, key: str, measured: Sequence[int]) -> str:
+    position = {q: i for i, q in enumerate(measured)}
+    return "".join(key[position[q]] for q in circuit.qubits)
 
 
 def _cents(amount: Decimal) -> Decimal:
@@ -1031,11 +1242,26 @@ def _reason(exc: BaseException) -> str:
     return exc.message if isinstance(exc, NoiseVaultError) else str(exc) or type(exc).__name__
 
 
+def region(arn: str) -> str:
+    """The AWS region of a device or task ARN, such as eu-north-1."""
+    parts = arn.split(":")
+    if len(parts) < 4 or not parts[3]:
+        raise NoiseVaultError(f"{arn} names no AWS region")
+    return parts[3]
+
+
+def _session(arn: str) -> Any:
+    import boto3
+    from braket.aws import AwsSession
+
+    return AwsSession(boto_session=boto3.Session(region_name=region(arn)))
+
+
 def open_aws(arn: str) -> Target:
     from braket.aws import AwsDevice
 
     try:
-        device = AwsDevice(arn)
+        device = AwsDevice(arn, aws_session=_session(arn))
         properties = json.loads(device.properties.json())
     except Exception as exc:
         raise NoiseVaultError(
@@ -1079,6 +1305,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     price = None if args.task_price is None else Price(args.task_price, args.shot_price)
     try:
         arn = arn_of(args.device)
+        known = PRICES.get(arn)
+        if (
+            price is not None
+            and known is not None
+            and (price.task < known.task or price.shot < known.shot)
+        ):
+            raise NoiseVaultError(
+                f"--task-price {price.task} and --shot-price {price.shot} are below the price of"
+                f" {device_name(arn)} (${known.task} a task, ${known.shot} a shot)",
+                hint="a lower price would show a cost below the bill. Leave out --task-price and"
+                f" --shot-price, or give the prices of {PRICING} if they rose",
+            )
         if collect_only and not pending.exists():
             raise NoiseVaultError(
                 f"no job file {pending}",
@@ -1125,7 +1363,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _open_task(task_id: str) -> Any:
     from braket.aws import AwsQuantumTask
 
-    return AwsQuantumTask(task_id)
+    return AwsQuantumTask(task_id, aws_session=_session(task_id))
 
 
 def _parser() -> argparse.ArgumentParser:

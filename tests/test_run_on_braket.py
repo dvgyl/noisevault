@@ -13,9 +13,10 @@ import math
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -62,7 +63,10 @@ def _load_script() -> ModuleType:
 
 script = _load_script()
 QUOTA = ClientError(
-    {"Error": {"Code": "ServiceQuotaExceededException", "Message": "too many tasks"}},
+    {
+        "Error": {"Code": "ServiceQuotaExceededException", "Message": "too many tasks"},
+        "ResponseMetadata": {"HTTPStatusCode": 402},
+    },
     "CreateQuantumTask",
 )
 REFUSED = (
@@ -79,10 +83,12 @@ class Hardware:
     tasks: dict[str, Any] = field(default_factory=dict)
     refuse_from: int | None = None
     failure: BaseException = field(default_factory=lambda: QUOTA)
+    options: list[dict[str, Any]] = field(default_factory=list)
 
-    def run(self, specification: Any, shots: int) -> Any:
+    def run(self, specification: Any, shots: int, **options: Any) -> Any:
         if self.refuse_from is not None and len(self.tasks) >= self.refuse_from:
             raise self.failure
+        self.options.append(options)
         task = self.emulator.run(specification, shots=shots)
         self.tasks[task.id] = task
         return task
@@ -139,7 +145,7 @@ def garnet(tmp_path: Path) -> Iterator[Run]:
     [
         (GARNET, 4000, True, "23.50"),
         (CEPHEUS, 4000, True, "7.10"),
-        (IBEX, 4000, True, "376.30"),
+        (IBEX, 2000, False, "189.20"),
         (FORTE, 4000, False, "1281.20"),
         (FORTE, 1000, False, "321.20"),
     ],
@@ -152,6 +158,15 @@ def test_one_run_costs_the_task_price_per_task_and_the_shot_price_per_shot(
     assert len(batch.planned) == 4
     assert batch.program_set is program_set
     assert batch.cost == Decimal(dollars)
+
+
+def test_aqt_takes_at_most_2000_shots_in_one_task(tmp_path: Path) -> None:
+    run = _run(tmp_path, IBEX)
+    with pytest.raises(NoiseVaultError, match="runs 1 to 2000 shots per task, not 4000"):
+        run(shots=4000, confirm_cost=None)
+    target, _ = _target(IBEX)
+    assert script.prepare(target, 500, script.PRICES[IBEX]).program_set is True
+    assert script.prepare(target, 600, script.PRICES[IBEX]).program_set is False
 
 
 def test_a_program_set_over_the_device_limits_becomes_one_task_per_circuit() -> None:
@@ -379,7 +394,9 @@ def test_a_budget_run_costs_at_most_the_budget_and_one_more_shot_costs_more(
     assert batch.cost == script.estimate(price, n, batch.shots, batch.program_set)
     assert batch.cost <= Decimal(budget)
     assert script.estimate(price, n, batch.shots + 1, batch.program_set) > Decimal(budget)
-    assert batch.program_set is (arn != FORTE)
+    # IonQ has no program set, and the 2,000-shot limit of AQT leaves its design one task per
+    # circuit.
+    assert batch.program_set is (arn not in (FORTE, IBEX))
     names = [c.name for c in batch.planned]
     assert {"readout", "readout_1"} <= set(names)
     assert [role(name) for name in names].count("test_near") == 1
@@ -622,6 +639,48 @@ def test_a_first_task_that_braket_did_not_confirm_keeps_the_job_file(
     assert not garnet.hardware.tasks
 
 
+def _client_error(status: int | None) -> ClientError:
+    response: dict[str, Any] = {"Error": {"Code": "Error", "Message": "no answer"}}
+    if status is not None:
+        response["ResponseMetadata"] = {"HTTPStatusCode": status}
+    return ClientError(response, "CreateQuantumTask")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("status", [408, 409, 500, 503, None])
+def test_a_service_error_that_can_follow_a_created_task_keeps_the_job_file(
+    garnet: Run, status: int | None
+) -> None:
+    garnet.hardware.refuse_from = 0
+    garnet.hardware.failure = _client_error(status)
+    with pytest.raises(NoiseVaultError) as caught:
+        garnet()
+    assert caught.value.message.endswith("Braket may have accepted it")
+    assert garnet.pending.exists()
+
+
+@pytest.mark.parametrize("status", [400, 402, 403, 429])
+def test_a_client_error_is_a_refusal(garnet: Run, status: int) -> None:
+    garnet.hardware.refuse_from = 0
+    garnet.hardware.failure = _client_error(status)
+    with pytest.raises(NoiseVaultError) as caught:
+        garnet()
+    assert caught.value.message.startswith("Braket refused the task (")
+    assert not garnet.pending.exists()
+
+
+def test_counts_that_another_run_saved_after_the_first_check_stop_the_submission(
+    garnet: Run,
+) -> None:
+    garnet.output.write_text("{}")
+    with pytest.raises(NoiseVaultError) as caught:
+        garnet()
+    assert caught.value.message == (
+        f"{garnet.output} exists, so another run saved its counts. The script submitted nothing"
+    )
+    assert not garnet.pending.exists()
+    assert not garnet.hardware.tasks
+
+
 def test_tasks_accepted_before_a_refusal_are_collected_by_the_same_command(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -656,6 +715,7 @@ def test_a_lost_connection_after_some_tasks_says_the_next_task_may_exist(
     run.hardware.refuse_from = None
     measured = run(shots=100)
     assert [c.name for c in measured.circuits] == ["ghz_chain"]
+    assert "connection reset" in measured.execution.options["unconfirmed"]
     (task_id,) = run.hardware.tasks
     assert (
         f"warning: Braket did not answer the request after task {task_id} (connection reset), so"
@@ -713,13 +773,22 @@ def test_a_job_file_without_the_end_of_its_submission_waits_for_the_submitting_r
     assert len(run.hardware.tasks) == 4
 
 
-def test_an_existing_counts_file_keeps_the_job_file_for_a_new_name(garnet: Run) -> None:
-    garnet.output.write_text("another program's file")
+def test_an_existing_counts_file_keeps_the_job_file_for_a_new_name(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    collect = script.collect
+
+    def written_during_the_wait(*args: Any) -> Any:
+        garnet.output.write_text("another program's file")
+        return collect(*args)
+
+    monkeypatch.setattr(script, "collect", written_during_the_wait)
     with pytest.raises(NoiseVaultError) as caught:
         garnet()
     assert caught.value.message == f"could not save the counts, because {garnet.output} exists"
     assert garnet.output.read_text() == "another program's file"
     assert garnet.pending.exists()
+    monkeypatch.undo()
     other = garnet.output.with_name("new.counts.json")
     measured = garnet(output=other, collect_only=True)
     assert measured is not None and other.exists()
@@ -795,8 +864,294 @@ def test_a_newer_calibration_from_before_the_run_gives_a_warning(
     capsys.readouterr()
     measured = garnet()
     err = capsys.readouterr().err
-    assert "warning: iqm_garnet has a calibration from 2026-10-20 06:00Z, before the run" in err
+    assert (
+        "warning: iqm_garnet has a calibration from 2026-10-20 06:00Z, before the end of the run"
+        in err
+    )
+    assert "The counts file marks the calibration check inconclusive" in err
+    assert measured.execution.options["calibration_check"]["inconclusive"] is True
     assert measured.profile.fingerprint != script.calibration(properties, "iqm_garnet").fingerprint
+
+
+def _submitted_and_stopped(run: Run, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> None:
+    monkeypatch.setattr(script, "collect", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(NoiseVaultError):
+        run(**kwargs)
+    monkeypatch.undo()
+
+
+@dataclass
+class _Failed:
+    id: str
+
+    def result(self) -> None:
+        return None
+
+    def state(self) -> str:
+        return "FAILED"
+
+
+def test_a_failed_task_keeps_the_counts_of_the_other_tasks_and_records_the_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = _run(tmp_path, FORTE)
+    _submitted_and_stopped(run, monkeypatch, shots=100)
+    second = list(run.hardware.tasks)[1]
+    run.hardware.tasks[second] = _Failed(second)
+    measured = run(shots=100)
+    assert [c.name for c in measured.circuits] == ["ghz_chain", "single_qubit", "readout"]
+    assert [dict(f) for f in measured.execution.options["failed"]] == [
+        {"circuit": "mirror", "task": second, "reason": "FAILED"}
+    ]
+    assert "warning: circuit mirror gave no counts (FAILED)" in capsys.readouterr().err
+    assert not run.pending.exists()
+
+
+def test_a_run_where_no_circuit_gave_counts_keeps_the_job_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _run(tmp_path, FORTE)
+    _submitted_and_stopped(run, monkeypatch, shots=100)
+    for task_id in list(run.hardware.tasks):
+        run.hardware.tasks[task_id] = _Failed(task_id)
+    with pytest.raises(NoiseVaultError, match="no circuit gave counts"):
+        run(shots=100)
+    assert run.pending.exists()
+    assert not run.output.exists()
+
+
+@dataclass
+class _OneEntryFailed:
+    task: Any
+
+    @property
+    def id(self) -> str:
+        return str(self.task.id)
+
+    def result(self) -> Any:
+        real = self.task.result()
+        entries = list(real.entries)
+        entries[1] = SimpleNamespace(entries=[SimpleNamespace(failureMetadata="device error")])
+        return SimpleNamespace(entries=entries, task_metadata=real.task_metadata)
+
+
+def test_a_failed_entry_of_a_program_set_keeps_the_counts_of_the_other_entries(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    ((task_id, task),) = garnet.hardware.tasks.items()
+    garnet.hardware.tasks[task_id] = _OneEntryFailed(task)
+    measured = garnet()
+    assert [c.name for c in measured.circuits] == ["ghz_chain", "single_qubit", "readout"]
+    assert [dict(f) for f in measured.execution.options["failed"]] == [
+        {"circuit": "mirror", "task": task_id, "reason": "device error"}
+    ]
+
+
+@dataclass
+class _FromProbabilities:
+    task: Any
+
+    @property
+    def id(self) -> str:
+        return str(self.task.id)
+
+    def result(self) -> Any:
+        real = self.task.result()
+        return SimpleNamespace(
+            measurement_counts=real.measurement_counts,
+            measured_qubits=real.measured_qubits,
+            measurement_probabilities=real.measurement_probabilities,
+            task_metadata=real.task_metadata,
+            measurements_copied_from_device=False,
+            measurement_counts_copied_from_device=False,
+            measurement_probabilities_copied_from_device=True,
+        )
+
+
+def test_counts_that_braket_computed_from_probabilities_keep_the_probabilities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _run(tmp_path, FORTE)
+    _submitted_and_stopped(run, monkeypatch, shots=100)
+    for task_id, task in list(run.hardware.tasks.items()):
+        run.hardware.tasks[task_id] = _FromProbabilities(task)
+    measured = run(shots=100)
+    kept = measured.execution.options["probabilities"]
+    assert set(kept["circuits"]) == {c.name for c in measured.circuits}
+    for circuit in measured.circuits:
+        probabilities = kept["circuits"][circuit.name]
+        assert set(probabilities) == set(circuit.counts)
+        assert sum(probabilities.values()) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    ("arn", "options"), [(CEPHEUS, {"disable_qubit_rewiring": True}), (FORTE, {})]
+)
+def test_a_rigetti_task_turns_off_qubit_rewiring(
+    tmp_path: Path, arn: str, options: dict[str, Any]
+) -> None:
+    properties = _properties(arn)
+    properties["action"].pop(script.PROGRAM_SET, None)
+    target, hardware = _target(arn, properties)
+    run = Run(tmp_path / "t.counts.json", tmp_path / "t.job.json", hardware, target)
+    run(shots=100)
+    assert len(hardware.options) == 4 and all(o == options for o in hardware.options)
+
+
+@pytest.mark.parametrize(
+    ("theta", "wrapped"),
+    [
+        (0.5, 0.5),
+        (math.pi, math.pi),
+        (-math.pi, math.pi),
+        (4.0, 4.0 - 2 * math.pi),
+        (-7.0, -7.0 + 2 * math.pi),
+    ],
+)
+def test_a_rotation_angle_is_wrapped_into_minus_pi_to_pi(theta: float, wrapped: float) -> None:
+    assert script._wrap(theta) == pytest.approx(wrapped)
+
+
+def test_a_large_rx_angle_still_runs_as_one_native_gate_with_the_same_matrix() -> None:
+    op = Op("rx", (0,), (5.0,))
+    gate = script.native_gate(op, ["rx"])
+    assert gate is not None and -math.pi < gate.angle <= math.pi
+
+
+def test_the_region_comes_from_the_arn() -> None:
+    assert script.region(GARNET) == "eu-north-1"
+    assert script.region("arn:aws:braket:us-west-1:123456789012:quantum-task/abc") == "us-west-1"
+    with pytest.raises(NoiseVaultError):
+        script.region("not-an-arn")
+
+
+@dataclass
+class _Waiting:
+    id: str
+
+    def result(self) -> None:
+        return None
+
+    def state(self) -> str:
+        return "RUNNING"
+
+
+def test_a_task_still_running_after_the_wait_keeps_the_job_file_and_saves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _run(tmp_path, FORTE)
+    _submitted_and_stopped(run, monkeypatch, shots=100)
+    second = list(run.hardware.tasks)[1]
+    run.hardware.tasks[second] = _Waiting(second)
+    with pytest.raises(NoiseVaultError, match=f"task {second} has no result yet \\(RUNNING\\)"):
+        run(shots=100)
+    assert run.pending.exists()
+    assert not run.output.exists()
+
+
+@dataclass
+class _NoShots:
+    task: Any
+
+    @property
+    def id(self) -> str:
+        return str(self.task.id)
+
+    def result(self) -> Any:
+        real = self.task.result()
+        return SimpleNamespace(
+            measurement_counts={},
+            measured_qubits=real.measured_qubits,
+            task_metadata=real.task_metadata,
+        )
+
+
+def test_a_circuit_with_no_shots_is_a_failure_and_the_others_are_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _run(tmp_path, FORTE)
+    _submitted_and_stopped(run, monkeypatch, shots=100)
+    first = list(run.hardware.tasks)[0]
+    run.hardware.tasks[first] = _NoShots(run.hardware.tasks[first])
+    measured = run(shots=100)
+    assert [c.name for c in measured.circuits] == ["mirror", "single_qubit", "readout"]
+    assert dict(measured.execution.options["failed"][0])["reason"] == "no shots"
+
+
+def test_an_unknown_end_of_the_run_makes_a_new_calibration_inconclusive() -> None:
+    run_at = datetime(2026, 12, 1, tzinfo=UTC)
+    ran = script.Ran(
+        "hardware", run_at, {}, ("t",), ({"task": "t", "created_at": None, "ended_at": None},)
+    )
+    assert ran.ended_at is None
+    target, _ = _target(GARNET)
+    profile = script.calibration(target.properties, target.name)
+    properties = _properties(GARNET)
+    properties["standardized"]["oneQubitProperties"]["1"]["T1"]["value"] = 12.0
+    later = script.Target(GARNET, "iqm_garnet", None, properties)
+    submitted = script.Submitted(GARNET, False, profile, plan(profile), 100, True, (("t", ()),))
+    found = script.recalibrated(later, submitted, ran.ended_at)
+    assert found is not None and "the end of the run is not known" in found
+
+
+def test_a_local_rigetti_run_of_single_tasks_runs_on_the_emulator(tmp_path: Path) -> None:
+    properties = _properties(CEPHEUS)
+    properties["action"].pop(script.PROGRAM_SET, None)
+    path = tmp_path / "cepheus.json"
+    path.write_text(json.dumps(properties))
+    target = script.open_local(CEPHEUS, path)
+    run = Run(tmp_path / "c.counts.json", tmp_path / "c.job.json", Hardware(None), target)
+    measured = run(shots=100, open_task=lambda task_id: pytest.fail("no task to open"))
+    assert measured.source == "simulated" and len(measured.circuits) == 4
+
+
+def test_a_pair_missing_from_the_connectivity_graph_is_refused_before_anything_is_saved() -> None:
+    properties = _properties(GARNET)
+    profile = script.calibration(properties, "iqm_garnet")
+    planned = plan(profile)
+    pair = next(
+        tuple(c.qubits[q] for q in op.qubits)
+        for c in planned
+        for op in c.ops
+        if len(op.qubits) == 2
+    )
+    graph = properties["paradigm"]["connectivity"]["connectivityGraph"]
+    a, b = (str(q) for q in pair)
+    graph[a] = [t for t in graph.get(a, []) if t != b]
+    graph[b] = [t for t in graph.get(b, []) if t != a]
+    with pytest.raises(NoiseVaultError, match="does not list. The script submitted nothing"):
+        script._check_pairs(planned, properties, "iqm_garnet")
+
+
+def test_an_angle_just_above_minus_pi_stays_where_it_is() -> None:
+    theta = -math.pi + 1e-12
+    assert script._wrap(theta) == theta
+
+
+def test_the_calibration_check_reads_the_device_again_after_the_run(
+    garnet: Run, capsys: pytest.CaptureFixture[str]
+) -> None:
+    planned = garnet.target
+    properties = _properties(GARNET)
+    properties["standardized"]["oneQubitProperties"]["1"]["T1"]["value"] = 12.0
+    later = script.Target(GARNET, "iqm_garnet", garnet.hardware, properties)
+    opened = iter([planned, later])
+    measured = garnet(open_target=lambda: next(opened))
+    assert measured.execution.options["calibration_check"]["inconclusive"] is True
+    assert "before the end of the run" in capsys.readouterr().err
+
+
+def test_an_unchanged_calibration_leaves_no_check_and_each_task_has_its_times(
+    garnet: Run,
+) -> None:
+    measured = garnet()
+    options = measured.execution.options
+    assert "calibration_check" not in options
+    (task,) = options["tasks"]
+    assert set(task) == {"task", "created_at", "ended_at"}
+    created = task["created_at"] or task["ended_at"]
+    assert measured.run_at == script._utc(created)
 
 
 # The command line ------------------------------------------------------------------------------
@@ -906,6 +1261,11 @@ def test_a_missing_braket_extra_gives_the_install_command(
         (
             ["iqm_garnet", "--budget", "35", "--shots", "100"],
             "error: give --budget or --shots, not both",
+        ),
+        (
+            ["iqm_garnet", "--task-price", "0.30", "--shot-price", "0.001"],
+            "error: --task-price 0.30 and --shot-price 0.001 are below the price of iqm_garnet"
+            " ($0.30 a task, $0.00145 a shot)",
         ),
     ],
 )

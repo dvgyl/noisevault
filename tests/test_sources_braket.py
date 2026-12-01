@@ -794,3 +794,58 @@ def test_a_dict_with_a_key_that_is_not_a_string_names_the_key() -> None:
         "the dict passed in: a key of oneQubitProperties is 5, not a string",
         "correct that value in the dict passed in",
     )
+
+
+def _garnet_run() -> dict[str, Any]:
+    data: dict[str, Any] = json.loads((FIXTURES / "iqm_garnet_run.json").read_text("utf-8"))
+    return data
+
+
+def test_a_time_of_zero_or_less_is_left_out_and_named_in_the_notes() -> None:
+    data = _garnet_run()
+    one = data["standardized"]["oneQubitProperties"]
+    one["1"]["T1"]["value"] = 0.0
+    one["2"]["T2"]["value"] = -3.0
+    profile = from_braket(data, device="garnet")
+    assert profile.table.qubit(1).t1_ns is None
+    assert profile.table.qubit(2).t2_ns is None
+    assert profile.table.qubit(3).t1_ns is not None
+    notes = " ".join(profile.provenance.notes)
+    assert "left out T1 = 0 us of qubit 1" in notes
+    assert "left out T2 = -3 us of qubit 2" in notes
+
+
+def test_a_gate_at_full_depolarization_is_disabled_and_its_qubits_are_unusable() -> None:
+    data = _garnet_run()
+    pair = next(iter(data["standardized"]["twoQubitProperties"]))
+    data["standardized"]["twoQubitProperties"][pair]["twoQubitGateFidelity"][0]["fidelity"] = 0.2
+    one = data["standardized"]["oneQubitProperties"]
+    lone = next(q for q in one if q not in pair.split("-"))
+    for entry in one[lone]["oneQubitFidelity"]:
+        if entry["fidelityType"]["name"] != "READOUT":
+            entry["fidelity"] = 0.4
+    profile = from_braket(data, device="garnet")
+    a, b = (int(q) for q in pair.split("-"))
+    assert profile.table.gate("cz", (a, b)).state == "disabled"
+    assert f"cz on [{a}, {b}]" in " ".join(profile.provenance.notes)
+    unusable = profile.unusable_qubits()
+    assert "calibrated 1-qubit gates" in unusable[int(lone)]
+
+
+def test_a_qubit_connected_to_no_other_qubit_is_unusable() -> None:
+    data = _garnet_run()
+    graph = data["paradigm"]["connectivity"]["connectivityGraph"]
+    del graph["1"]
+    del data["standardized"]["twoQubitProperties"]["1-2"]
+    profile = from_braket(data, device="garnet")
+    assert profile.unusable_qubits()[1] == "it is connected to no other qubit"
+    assert 2 not in profile.unusable_qubits()
+
+
+def test_a_device_wide_gate_at_full_depolarization_is_disabled_on_every_qubit() -> None:
+    data = json.loads(IONQ.read_text("utf-8"))
+    data["standardized"]["twoQubitGateFidelity"][0]["fidelity"] = 0.2
+    profile = from_braket(data)
+    (two,) = profile.table.natives(2)
+    assert profile.table.gate(two, (0, 1)).state == "disabled"
+    assert f"disabled {two} on every qubit" in " ".join(profile.provenance.notes)

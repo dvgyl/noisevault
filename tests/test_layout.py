@@ -220,7 +220,7 @@ def test_suggest_layout_on_all_to_all_skips_a_disabled_pair() -> None:
 @pytest.mark.parametrize("connectivity", ["all_to_all", {"edges": [[0, 1], [1, 2]]}])
 def test_missing_calibration_ranks_after_calibrated_qubits(connectivity) -> None:
     gates = {"rz": {"virtual": True}, "x": {}, "cz": {"avg_infidelity": 1e-2}}
-    calibrations = [{"gate": "x", "qubits": [1], "avg_infidelity": 0.5}]
+    calibrations = [{"gate": "x", "qubits": [1], "avg_infidelity": 0.4}]
     profile = _ions(gates=gates, calibrations=calibrations, connectivity=connectivity)
     assert suggest_layout(profile, 1) == {0: 1}
     readout = _ions(qubits=[{"index": 2, "readout": {"error": 0.4}}], connectivity=connectivity)
@@ -524,9 +524,10 @@ def test_nv_show_lists_the_unusable_qubits() -> None:
     runner = CliRunner()
     text = runner.invoke(app, ["show", "ibm_kingston@2026-04-15"], env={"COLUMNS": "120"})
     assert text.exit_code == 0, text.output
-    assert "unusable      qubits 96, 120, 132, 146" in text.stdout
+    assert "unusable      qubits 96, 112, 113, 120, 131, 132, 146" in text.stdout
     data = json.loads(runner.invoke(app, ["show", "ibm_kingston@2026-04-15", "--json"]).stdout)
-    assert [entry["qubit"] for entry in data["unusable_qubits"]] == [96, 120, 132, 146]
-    assert data["unusable_qubits"][2]["reason"] == (
+    unusable = [96, 112, 113, 120, 131, 132, 146]
+    assert [entry["qubit"] for entry in data["unusable_qubits"]] == unusable
+    assert data["unusable_qubits"][5]["reason"] == (
         "its readout is no better than chance for a prepared 1 (P(0|1) = 0.719)"
     )

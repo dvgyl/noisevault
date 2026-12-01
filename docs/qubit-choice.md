@@ -33,17 +33,21 @@ import noisevault as nv
 kingston = nv.load("ibm_kingston@2026-04-15")
 for qubit, reason in kingston.unusable_qubits().items():
     print(qubit, reason)
+# 112 each of its calibrated 1-qubit gates is disabled or at or past full depolarization
 # 120 each of its 2-qubit gates is disabled or at or past full depolarization
 # 132 its readout is no better than chance for a prepared 1 (P(0|1) = 0.719)
 ```
 
-A qubit is unusable for one of three reasons:
+A qubit is unusable for one of five reasons:
 
 - The profile disables the qubit.
 - Its stated P(1|0) or P(0|1) is 0.5 or more. The qubit then reads a prepared 0, or a
   prepared 1, wrong in at least half of the shots.
 - It has 2-qubit gates, and the profile disables each one or gives it an error at or past full
   depolarization. A gate at full depolarization gives a random state.
+- The device has 2-qubit gates, but the qubit is connected to no other qubit.
+- Each of its calibrated 1-qubit gates is disabled or at or past full depolarization, while
+  other qubits have a usable one. A virtual gate such as `rz` does not count.
 
 `suggest_layout` never puts these qubits in the chain. It also does not join two qubits with a
 2-qubit gate at or past full depolarization.

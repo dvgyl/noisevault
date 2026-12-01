@@ -134,13 +134,23 @@ def has_chain(profile: Profile, n: int) -> bool:
 def unusable_qubits(profile: Profile) -> dict[int, str]:
     """Each qubit that a circuit should not use, with the reason, from the stated values.
 
-    A qubit is unusable for one of three reasons. The profile disables it. Its P(1|0) or P(0|1)
+    A qubit is unusable for one of five reasons. The profile disables it. Its P(1|0) or P(0|1)
     is 0.5 or more. It has 2-qubit gates, and none is usable: the profile disables each one or
-    gives it an error at or past full depolarization.
+    gives it an error at or past full depolarization. The device has 2-qubit gates, but the
+    qubit is connected to no other qubit. It has calibrated 1-qubit gates, and none is usable
+    while another qubit has a usable one.
     """
     table = profile.uncorrected().table
     others = _neighbors(table, list(range(table.num_qubits)))
     natives = table.natives(2)
+    singles = table.natives(1)
+    enabled = [q for q in range(table.num_qubits) if not table.qubit(q).disabled]
+    # A 1-qubit gate that no qubit can use is a choice of the profile, which plan and check
+    # report on their own. Only a qubit whose gates fail where other qubits' gates work is
+    # unusable.
+    dead = {q for q in enabled if _no_single_works(table, q, singles)}
+    if dead == set(enabled):
+        dead = set()
     found: dict[int, str] = {}
     for q in range(table.num_qubits):
         if table.qubit(q).disabled:
@@ -157,9 +167,27 @@ def unusable_qubits(profile: Profile) -> dict[int, str]:
             reasons.append(
                 "each of its 2-qubit gates is disabled or at or past full depolarization"
             )
+        elif natives and len(enabled) > 1 and not table.all_to_all and not others[q]:
+            reasons.append("it is connected to no other qubit")
+        if q in dead:
+            reasons.append(
+                "each of its calibrated 1-qubit gates is disabled or at or past full depolarization"
+            )
         if reasons:
             found[q] = "; ".join(reasons)
     return found
+
+
+def _no_single_works(table: NoiseTable, q: int, natives: Iterable[str]) -> bool:
+    """True when the qubit has 1-qubit gates that are not virtual, and none works."""
+    has_gate = False
+    for name in natives:
+        found = table.gate(name, (q,))
+        if isinstance(found, GateNoise) and found.state != "ideal":
+            if _works(found):
+                return False
+            has_gate = True
+    return has_gate
 
 
 def _no_pair_works(

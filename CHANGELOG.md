@@ -14,8 +14,38 @@ This file lists all notable changes to NoiseVault. Versions follow
   `ecr_gate_error` as 2-qubit errors. It gives their regression to the mean when the file holds
   them.
 
+### Changed
+
+- **`Profile.unusable_qubits()` names two more kinds of qubit.** A qubit is now also unusable
+  when the device has 2-qubit gates but the qubit is connected to no other qubit, and when each
+  of its calibrated 1-qubit gates is disabled or at or past full depolarization while other
+  qubits have a usable one. `suggest_layout` and `nv show` follow. On `ibm_kingston@2026-04-15`
+  this adds qubits 112, 113 and 131, whose 1-qubit gates IBM disables.
+- **The Braket importer disables a gate at or past full depolarization** and leaves out a T1 or
+  T2 of 0 or less. For standardized v3, a device-wide default at or past full depolarization
+  disables that gate on every qubit. The notes of the profile name each one.
+
 ### Fixed
 
+- **`scripts/run_on_braket.py` keeps the counts of a partly failed run.** A failed task or a
+  failed entry of a program set no longer loses the counts of the other circuits. The counts
+  file records each failure under `execution.options.failed`. A circuit with no shots counts as
+  a failure. A task that is still running when the wait ends keeps the job file, and so does a
+  run with no counts.
+- **`scripts/run_on_braket.py` checks the calibration after the run.** It reads the device
+  again after the run. A new calibration from before the end of the run, or with no date, marks
+  the check inconclusive under `execution.options.calibration_check`. `run_at` is now the
+  earliest creation time of a task, and each task's creation and end time is saved.
+- **`scripts/run_on_braket.py` treats only a client error as a refusal.** A server error, a
+  timeout, a 408 or a 409 keeps the job file, because Braket may have created the task. The
+  script also refuses a price below its own price of a known device, and stops before it
+  submits when another run saved the counts first. A request that Braket did not answer stays
+  in the counts file under `execution.options.unconfirmed`.
+- **`scripts/run_on_braket.py` fits each device better.** A Rigetti single task turns off
+  qubit rewiring. Rotation angles go into (-pi, pi]. Each AWS call uses the region of the device
+  ARN. AQT IBEX-Q1 takes at most 2,000 shots in one task, as the AWS quotas say. A 2-qubit gate
+  on a pair that the connectivity graph does not list stops the run before it submits. IonQ
+  counts that Braket computed from probabilities keep those probabilities.
 - **A row with no value is not a row of the archive statistics.** `study.archive` and
   `study.archive_zeros` now drop a row whose value is NaN. Before, such a row counted as a
   value and as a change.
