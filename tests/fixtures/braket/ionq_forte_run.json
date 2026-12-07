@@ -38,7 +38,8 @@
     "rz",
     "x",
     "y",
-    "z"
+    "z",
+    "zz"
    ],
    "supportedModifiers": [],
    "supportedPragmas": [
@@ -82,7 +83,7 @@
   "nativeGateSet": [
    "GPI",
    "GPI2",
-   "MS"
+   "ZZ"
   ],
   "connectivity": {
    "fullyConnected": true,

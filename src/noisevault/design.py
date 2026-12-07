@@ -2,10 +2,10 @@
 
 A device with a price for each shot cannot run every circuit of ``noisevault.suite.suite``.
 ``design`` takes the circuits that tell the most about the gate factor for the money. The
-measure is the Fisher information: how much one shot of a circuit narrows the estimate of the
-gate factor and of the readout factor, when the profile with assumed factors is the device.
+measure is Fisher information. It measures how much one shot narrows the gate and readout
+estimates under the profile with assumed factors.
 
-The result always holds the readout circuits and at least one test circuit. Every circuit gets
+The result holds the readout circuits and the requested test circuits. Every circuit gets
 the same number of shots.
 """
 
@@ -52,11 +52,12 @@ class Price:
 
 @dataclass(frozen=True)
 class Design:
-    """The circuits of a run, the shots for each circuit, and what the run is predicted to give.
+    """The circuits of a run, the shots per circuit, and the predicted standard errors.
 
     ``gate_error`` and ``readout_error`` are the predicted relative standard errors of the gate
-    factor and of the readout factor. Each one is None when the circuits do not identify the
-    factor.
+    factor and of the readout factor. Each one is None when the full training set does not
+    identify that factor. ``gate_circuits`` and ``readout_circuits`` name the training circuits
+    with positive information on each factor.
     """
 
     circuits: tuple[PlannedCircuit, ...]
@@ -64,6 +65,13 @@ class Design:
     cost: float
     gate_error: float | None
     readout_error: float | None
+    gate_circuits: tuple[str, ...] = ()
+    readout_circuits: tuple[str, ...] = ()
+
+    @property
+    def identified(self) -> bool:
+        """True when the full training set identifies both factors."""
+        return self.gate_error is not None and self.readout_error is not None
 
     def summary(self) -> str:
         lines = [f"{len(self.circuits)} circuits, {self.shots} shots each, cost {self.cost:.2f}"]
@@ -81,11 +89,11 @@ def information(
     gate_factor: float = ASSUMED_GATE_FACTOR,
     readout_factor: float = 1.0,
 ) -> np.ndarray:
-    """The Fisher information of one shot of ``circuit`` on the log gate factor and the log
-    readout factor, as a 2 by 2 matrix, when the device is ``profile`` with the two factors.
+    """The 2 by 2 Fisher information matrix of one shot of ``circuit``.
 
-    A profile that states no error of a kind has no factor for that kind, and that axis gets
-    zero information.
+    The axes are the log gate factor and the log readout factor. The calculation uses
+    ``profile`` scaled by ``gate_factor`` and ``readout_factor``. A profile that states no error
+    of a kind has no factor for that kind, so that axis gets zero information.
     """
     base = profile.uncorrected()
     has_gates = _states_gate_error(base)
@@ -169,15 +177,19 @@ def design(
             shots = min(shots, max_total_shots // total)
         if shots < min_shots:
             break
-        errors = _errors([*fits, *chosen], info, shots)
+        selected = tuple(c for c in circuits if c in fixed or c in chosen)
+        train = [c for c in selected if role(c.name) == "train"]
+        errors = _errors(train, info, shots)
         found = Design(
-            circuits=tuple(c for c in circuits if c in fixed or c in chosen),
+            circuits=selected,
             shots=shots,
             cost=price.cost(total, shots),
             gate_error=errors[0],
             readout_error=errors[1],
+            gate_circuits=tuple(c.name for c in train if info[c.name][0, 0] > 0),
+            readout_circuits=tuple(c.name for c in train if info[c.name][1, 1] > 0),
         )
-        if best is None or _below(found.gate_error, best.gate_error):
+        if best is None or _better(found, best):
             best = found
     if best is None:
         least = price.cost(len(fixed) + 1, min_shots)
@@ -201,14 +213,36 @@ def _states_gate_error(profile: Profile) -> bool:
 
 
 def _tests(circuits: Sequence[PlannedCircuit], count: int) -> list[PlannedCircuit]:
-    """``count`` test circuits: first the deep circuits of the test seed, from the middle depth
-    out, then the other test circuits of ``MAX_QUBITS`` qubits or fewer in their order."""
+    """Return ``count`` distinct test circuits of ``MAX_QUBITS`` qubits or fewer.
+
+    Deep circuits of the test seed come first, from the middle depth out. Other test circuits
+    follow in their order. Raises NoiseVaultError when fewer than ``count`` distinct test
+    circuits exist.
+    """
+    if count < 0:
+        raise NoiseVaultError(
+            f"tests is {count}, which is negative",
+            hint="give tests=0 or a positive number",
+        )
+    if count == 0:
+        return []
     circuits = [c for c in circuits if len(c.qubits) <= MAX_QUBITS]
     near = [c for c in circuits if role(c.name) == "test_near"]
     middle = (len(near) - 1) / 2
     from_middle = sorted(enumerate(near), key=lambda found: abs(found[0] - middle))
     far = [c for c in circuits if role(c.name) == "test_far"]
-    return [*(c for _, c in from_middle), *far][:count]
+    available: list[PlannedCircuit] = []
+    seen: set[str] = set()
+    for circuit in (*(c for _, c in from_middle), *far):
+        if circuit.name not in seen:
+            seen.add(circuit.name)
+            available.append(circuit)
+    if len(available) < count:
+        raise NoiseVaultError(
+            f"the circuits hold only {len(available)} test circuits, fewer than tests={count}",
+            hint="give fewer test circuits with tests, or pass the full suite",
+        )
+    return available[:count]
 
 
 def _shots(budget: float, price: Price, circuits: int, max_shots: int | None) -> int:
@@ -263,3 +297,9 @@ def _variances(matrix: np.ndarray) -> tuple[float | None, float | None]:
 
 def _below(a: float | None, b: float | None) -> bool:
     return a is not None and (b is None or a < b)
+
+
+def _better(found: Design, best: Design) -> bool:
+    if found.identified != best.identified:
+        return found.identified
+    return _below(found.gate_error, best.gate_error)

@@ -150,10 +150,61 @@ def test_max_shots_limits_the_shots_of_each_circuit(device, circuits):
 
 def test_a_design_leaves_out_each_circuit_above_10_qubits(device, circuits):
     wide = PlannedCircuit(name="clifford_n20_d3", qubits=tuple(range(20)), ops=())
+    narrow_tests = sum(role(c.name) in ("test_near", "test_far") for c in circuits)
     price = Price(task=0.30, shot=0.08)
 
-    found = design(device, (*circuits, wide), budget=320.0, price=price, tests=100)
+    found = design(device, (*circuits, wide), budget=320.0, price=price, tests=narrow_tests)
 
     assert role(wide.name) == "test_far"
     assert wide.name not in [c.name for c in found.circuits]
     assert any(role(c.name) == "test_far" for c in found.circuits)
+    with pytest.raises(NoiseVaultError, match=f"fewer than tests={narrow_tests + 1}"):
+        design(device, (*circuits, wide), budget=320.0, price=price, tests=narrow_tests + 1)
+
+
+def test_tests_shortfall_raises_and_zero_tests_is_preserved(device, circuits):
+    price = Price(task=0.30, shot=0.01, one_task=True)
+
+    zero = design(device, circuits, budget=50.0, price=price, tests=0)
+    assert all(role(c.name) == "train" for c in zero.circuits)
+    assert zero.identified
+
+    with pytest.raises(NoiseVaultError, match="negative"):
+        design(device, circuits, budget=50.0, price=price, tests=-1)
+
+    only_one_test = [c for c in circuits if role(c.name) == "train" or c.name == "ghz_chain"]
+    duplicated = [*only_one_test, next(c for c in circuits if c.name == "ghz_chain")]
+    with pytest.raises(NoiseVaultError, match="only 1 test circuits, fewer than tests=2"):
+        design(device, duplicated, budget=50.0, price=price, tests=2)
+
+
+def test_full_training_set_identifies_both_factors_and_records_factor_circuits(device, circuits):
+    price = Price(task=0.30, shot=0.01, one_task=True)
+    found = design(device, circuits, budget=100.0, price=price, tests=2)
+
+    assert found.identified
+    assert found.gate_error is not None and found.readout_error is not None
+    assert "readout" in found.readout_circuits
+    assert "readout" not in found.gate_circuits
+    assert any(name.startswith("deep_") for name in found.gate_circuits)
+
+    no_readout = Profile.uniform(
+        "no_ro",
+        technology="superconducting",
+        num_qubits=2,
+        one_qubit_error=1e-3,
+        two_qubit_error=1e-2,
+    )
+    partial = design(no_readout, suite(no_readout), budget=100.0, price=price, tests=1)
+    assert partial.gate_error is not None
+    assert partial.readout_error is None
+    assert not partial.identified
+    assert partial.readout_circuits == ()
+
+    one = Profile.uniform(
+        "one", technology="superconducting", num_qubits=1, one_qubit_error=0.01, readout_error=0.01
+    )
+    xs = PlannedCircuit(name="pair0_d2_s0", qubits=(0,), ops=(Op("x", (0,)), Op("x", (0,))))
+    rank1 = design(one, (xs,), budget=50.0, price=price, tests=0)
+    assert rank1.gate_error is None and rank1.readout_error is None
+    assert not rank1.identified

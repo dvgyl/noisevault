@@ -13,11 +13,12 @@ extra, run ``python scripts/run_on_braket.py`` with the same arguments.
 
 The script reads the device properties through your AWS account and plans the circuits with
 ``noisevault.counts.plan``. Each circuit runs in a verbatim box, so the device runs the native
-gates as planned, on the planned physical qubits. The script shows the cost in US dollars and
-then stops. To submit, run the same command with ``--confirm-cost`` and the dollar amount that
-you accept. When the device supports a program set, all circuits go in one task. Otherwise each
-circuit is one task. The script saves the task ids before it waits. If the wait stops, run the
-same command again. The script then collects the saved tasks and submits nothing.
+gates as planned, on the planned physical qubits. The script writes a review manifest, shows
+the cost in US dollars, and stops. To submit, run the same command with ``--confirm-cost``,
+the dollar amount, and the 12-hex manifest hash. When the device supports a program set, all
+circuits go in one task. Otherwise each circuit is one task. The script saves the task ids
+before it waits. If the wait stops, run the same command again. The script then collects the
+saved tasks and submits nothing.
 
 Braket has no gate-level delay op. Thus the script plans from the calibration without its gate
 durations, and the plan holds no delay. The counts bind to that calibration, which the script
@@ -25,22 +26,23 @@ saves beside the counts file. Idle error during the gates of other qubits goes i
 factor that ``nv compare`` fits.
 
 ``--suite`` runs the deep circuit set of ``noisevault.suite.suite`` in place of the ``nv compare``
-circuits. ``--budget USD`` runs the circuits of that set and the shots that
-``noisevault.design.design`` chooses for at most USD, with the task price of the way that the
-script submits them.
+circuits. ``--budget USD`` runs the circuits and shots that ``noisevault.design.design`` picks
+for at most USD. It uses the task price of the selected submission layout.
 
 ``--local PROPERTIES`` runs the circuits on the free Braket ``LocalEmulator`` of a saved
-properties file, with no AWS account. The emulator refuses a gate that is not native and a pair
-that is not connected, as the device would.
+properties file, with no AWS account. The emulator refuses a non-native gate and an unconnected
+pair, as the device would.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import sys
 import warnings
@@ -76,16 +78,25 @@ from noisevault.errors import (  # noqa: E402
     plural,
     qubit_loci,
 )
-from noisevault.profile import Profile, file_bytes, ref_on_day  # noqa: E402
+from noisevault.profile import Profile, file_bytes, ref_on_day, write_atomically  # noqa: E402
 from noisevault.reference import MAX_QUBITS  # noqa: E402
 from noisevault.suite import role, suite  # noqa: E402
 
 DEFAULT_SHOTS = 4000
+DEFAULT_TESTS = 2
 LABEL = 16
 PROGRAM_SET = "braket.ir.openqasm.program_set"
 OPENQASM = "braket.ir.openqasm.program"
 PRICING = "https://aws.amazon.com/braket/pricing/"
 CONSOLE = "the Amazon Braket console"
+MANIFEST_SCHEMA = "nv_braket_manifest_1"
+ATTEMPT_SCHEMA = "nv_braket_attempt_1"
+
+GARNET = "arn:aws:braket:eu-north-1::device/qpu/iqm/Garnet"
+EMERALD = "arn:aws:braket:eu-north-1::device/qpu/iqm/Emerald"
+CEPHEUS = "arn:aws:braket:us-west-1::device/qpu/rigetti/Cepheus-1-108Q"
+IBEX = "arn:aws:braket:eu-north-1::device/qpu/aqt/Ibex-Q1"
+FORTE = "arn:aws:braket:us-east-1::device/qpu/ionq/Forte-1"
 
 
 @dataclass(frozen=True)
@@ -94,19 +105,58 @@ class Price:
     shot: Decimal
 
 
-# Amazon Braket on-demand prices in US dollars, from PRICING, read in October 2026.
+# Amazon Braket on-demand prices in US dollars, from PRICING.
 PRICES = {
-    "arn:aws:braket:eu-north-1::device/qpu/iqm/Garnet": Price(Decimal("0.30"), Decimal("0.00145")),
-    "arn:aws:braket:us-west-1::device/qpu/rigetti/Cepheus-1-108Q": Price(
-        Decimal("0.30"), Decimal("0.000425")
-    ),
-    "arn:aws:braket:eu-north-1::device/qpu/aqt/Ibex-Q1": Price(Decimal("0.30"), Decimal("0.0235")),
-    "arn:aws:braket:us-east-1::device/qpu/ionq/Forte-1": Price(Decimal("0.30"), Decimal("0.08")),
+    GARNET: Price(Decimal("0.30"), Decimal("0.00145")),
+    EMERALD: Price(Decimal("0.30"), Decimal("0.00160")),
+    CEPHEUS: Price(Decimal("0.30"), Decimal("0.000425")),
+    IBEX: Price(Decimal("0.30"), Decimal("0.0235")),
+    FORTE: Price(Decimal("0.30"), Decimal("0.08")),
 }
 
-# The most shots of one task, from https://docs.aws.amazon.com/braket/latest/developerguide/braket-quotas.html,
-# where the device properties allow more. The limit also holds for all circuits of a program set.
-TASK_SHOTS = {"arn:aws:braket:eu-north-1::device/qpu/aqt/Ibex-Q1": 2000}
+# The most shots of one task or program set, from Braket quotas, when device properties allow more.
+TASK_SHOTS = {
+    GARNET: 20_000,
+    EMERALD: 20_000,
+    IBEX: 2_000,
+}
+
+PINNED_SINGLE_TASK: frozenset[str] = frozenset({IBEX})
+MAX_NATIVE_GATES: Mapping[str, int] = {FORTE: 2_000}
+
+_MISSING = object()
+_HASH12 = re.compile(r"^[0-9a-f]{12}$")
+_MEASURE_ASSIGN = re.compile(r"=\s*measure\b")
+_NON_GATE_PREFIXES = frozenset(
+    {
+        "openqasm",
+        "include",
+        "bit",
+        "qubit",
+        "qreg",
+        "creg",
+        "input",
+        "output",
+        "const",
+        "int",
+        "uint",
+        "float",
+        "angle",
+        "bool",
+        "duration",
+        "stretch",
+        "gate",
+        "def",
+        "defcal",
+        "measure",
+        "reset",
+        "barrier",
+        "delay",
+        "#pragma",
+        "pragma",
+        "box",
+    }
+)
 
 # A NoiseVault gate and the Braket gates that can run it as one native gate. Each entry gives
 # the Braket gate's parameters from the NoiseVault parameters. The script checks the matrices.
@@ -156,6 +206,10 @@ class Target:
     device: Any
     properties: dict[str, Any]
     local: Path | None = None
+    raw_device: Mapping[str, Any] | None = None
+    retrieved_at: datetime | None = None
+    raw_sha256: str | None = None
+    device_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +225,10 @@ class Batch:
     design: Design | None = None
     budget: Decimal | None = None
     left_out: int = 0
+    tests: int = DEFAULT_TESTS
+    max_circuits: int | None = None
+    gate_filtered: tuple[tuple[str, int], ...] = ()
+    program_sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -184,14 +242,19 @@ class Submitted:
     tasks: tuple[tuple[str, tuple[str, ...]], ...]
     ended: bool = False
     unconfirmed: str | None = None
+    manifest_sha256: str | None = None
+    pre_capture: Mapping[str, Any] | None = None
+    attempt_path: Path | None = None
 
 
 @dataclass(frozen=True)
 class Ran:
-    """``run_at`` is the earliest creation time of a task, because Braket gives no start time.
-    ``times`` holds the creation and end time of each task, ``failed`` each circuit with no
-    counts, and ``probabilities`` the probabilities of each circuit whose counts Braket computed
-    from probabilities that the device gave (IonQ)."""
+    """Collected task counts, timings, entry provenance, and raw results.
+
+    ``run_at`` holds the earliest task creation time. ``times`` holds each task's creation and end
+    time. ``failed`` lists each circuit with no counts. ``probabilities`` stores device
+    probabilities when Braket derived counts from probabilities.
+    """
 
     source: str
     run_at: datetime
@@ -200,6 +263,9 @@ class Ran:
     times: tuple[dict[str, Any], ...] = ()
     failed: tuple[dict[str, Any], ...] = ()
     probabilities: dict[str, dict[str, float]] = field(default_factory=dict)
+    entries: tuple[dict[str, Any], ...] = ()
+    raw_results: tuple[dict[str, Any], ...] = ()
+    mapping_mismatches: tuple[str, ...] = ()
 
     @property
     def ended_at(self) -> datetime | None:
@@ -331,6 +397,86 @@ def estimate(price: Price, circuits: int, shots: int, program_set: bool) -> Deci
     return tasks * price.task + circuits * shots * price.shot
 
 
+def _route(program_set: bool) -> str:
+    return "braket_program_set" if program_set else "braket_single_task"
+
+
+def _require_online(target: Target) -> None:
+    """Allow live submission only when the raw device status is ONLINE."""
+    if target.local is not None:
+        return
+    status = target.device_status
+    if status != "ONLINE":
+        shown = "missing" if status is None else repr(status)
+        raise NoiseVaultError(
+            f"{target.name} status is {shown}, not 'ONLINE'. The script submitted nothing",
+            hint="wait until Amazon Braket reports the device ONLINE",
+        )
+
+
+def _program_set_limits(arn: str, properties: Mapping[str, Any]) -> dict[str, Any]:
+    """Return program-set limits from device properties, or empty when pinned to single tasks."""
+    if arn in PINNED_SINGLE_TASK:
+        return {}
+    action = properties.get("action") or {}
+    return dict(action.get(PROGRAM_SET) or {})
+
+
+def _min_optional(*values: int | None) -> int | None:
+    present = [v for v in values if v is not None]
+    return min(present) if present else None
+
+
+def _native_gate_count(source: str) -> int:
+    """Count native gate statements in a serialized OpenQASM program."""
+    cleaned = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+    cleaned = re.sub(r"//.*", "", cleaned)
+    lines = [
+        raw_line for raw_line in cleaned.splitlines() if not raw_line.lstrip().startswith("#pragma")
+    ]
+    body = "\n".join(lines).replace("box{", ";").replace("{", ";").replace("}", ";")
+    count = 0
+    for statement in body.split(";"):
+        stmt = statement.strip()
+        if not stmt or _MEASURE_ASSIGN.search(stmt):
+            continue
+        head = stmt.split(None, 1)[0].split("(")[0].split("[")[0].lower()
+        if head in _NON_GATE_PREFIXES:
+            continue
+        count += 1
+    return count
+
+
+def _check_native_gate_limit(arn: str, names: Sequence[str], sources: Sequence[str]) -> None:
+    """Refuse any serialized circuit whose native gate count exceeds the device limit."""
+    limit = MAX_NATIVE_GATES.get(arn)
+    if limit is None:
+        return
+    for name, source in zip(names, sources, strict=True):
+        count = _native_gate_count(source)
+        if count > limit:
+            raise NoiseVaultError(
+                f"circuit {name} has {count} native gates, above the {limit} limit."
+                " The script submitted nothing",
+                hint="drop circuits above the native gate limit before submission",
+            )
+
+
+def _check_identified(chosen: Design) -> None:
+    """Refuse a design when the full training set leaves a factor unidentified."""
+    missing = [
+        name
+        for name, error in (("gate", chosen.gate_error), ("readout", chosen.readout_error))
+        if error is None
+    ]
+    if missing:
+        joined = " and ".join(missing)
+        raise NoiseVaultError(
+            f"the design does not identify the {joined} factor. The script submitted nothing",
+            hint="give a larger --budget or a profile with gate and readout errors",
+        )
+
+
 def prepare(
     target: Target,
     shots: int,
@@ -338,14 +484,16 @@ def prepare(
     *,
     deep: bool = False,
     budget: Decimal | None = None,
+    tests: int = DEFAULT_TESTS,
+    max_circuits: int | None = None,
 ) -> Batch:
-    """The circuits, the shots and the cost of a run.
+    """Plan circuits, shots, and cost for one run.
 
-    ``deep`` runs ``suite`` in place of ``plan``. ``budget`` runs the circuits and the shots of
-    ``noisevault.design.design`` for that budget, from the circuits of ``suite``. The run leaves
-    out each circuit of ``suite`` on more than ``MAX_QUBITS`` qubits, because ``nv compare``
-    cannot score it.
+    ``deep`` runs ``suite`` in place of ``plan``. ``budget`` runs ``noisevault.design.design``
+    on ``suite`` for that budget. The run drops circuits on more than ``MAX_QUBITS`` qubits,
+    because ``nv compare`` cannot score them.
     """
+    _require_online(target)
     properties = target.properties
     profile = calibration(properties, target.name)
     action = properties.get("action") or {}
@@ -357,22 +505,63 @@ def prepare(
         )
     natives = [g.lower() for g in (properties.get("paradigm") or {}).get("nativeGateSet") or []]
     low, high = (properties.get("service") or {}).get("shotsRange") or (1, math.inf)
-    limits = dict(action.get(PROGRAM_SET) or {})
+    limits = _program_set_limits(target.arn, properties)
     cap = TASK_SHOTS.get(target.arn)
     if cap is not None:
         high = min(high, cap)
         if limits:
-            limits["maximumTotalShots"] = min(limits.get("maximumTotalShots", cap), cap)
+            live_total = limits.get("maximumTotalShots")
+            limits["maximumTotalShots"] = cap if live_total is None else min(live_total, cap)
     chosen = None
     made = suite(profile) if deep or budget is not None else plan(profile)
     narrow = tuple(c for c in made if len(c.qubits) <= MAX_QUBITS)
-    if budget is None:
-        planned = narrow
+    gate_limit = MAX_NATIVE_GATES.get(target.arn)
+    built_cache: dict[str, tuple[Any, str]] = {}
+    gate_filtered: list[tuple[str, int]] = []
+    if gate_limit is not None:
+        eligible: list[PlannedCircuit] = []
+        for candidate in narrow:
+            built = braket_circuit(candidate, natives, target.name)
+            source = built.to_ir("OPENQASM").source
+            count = _native_gate_count(source)
+            if count > gate_limit:
+                gate_filtered.append((candidate.name, count))
+            else:
+                eligible.append(candidate)
+                built_cache[candidate.name] = (built, source)
+        pool = tuple(eligible)
     else:
-        chosen = _design(profile, narrow, budget, price, limits, (low, high))
+        pool = narrow
+    if budget is None:
+        planned = pool
+    else:
+        chosen = _design(
+            profile,
+            pool,
+            budget,
+            price,
+            limits,
+            (low, high),
+            tests=tests,
+            max_circuits=max_circuits,
+        )
+        _check_identified(chosen)
         planned, shots = chosen.circuits, chosen.shots
     _check_pairs(planned, properties, target.name)
-    circuits = tuple(braket_circuit(c, natives, target.name) for c in planned)
+    circuits_list: list[Any] = []
+    sources_list: list[str] = []
+    for circuit in planned:
+        cached = built_cache.get(circuit.name)
+        if cached is not None:
+            built, source = cached
+        else:
+            built = braket_circuit(circuit, natives, target.name)
+            source = built.to_ir("OPENQASM").source
+        circuits_list.append(built)
+        sources_list.append(source)
+    circuits = tuple(circuits_list)
+    sources = tuple(sources_list)
+    _check_native_gate_limit(target.arn, [c.name for c in planned], sources)
     if not low <= shots <= high:
         raise NoiseVaultError(
             f"{target.name} runs {low} to {high} shots per task, not {shots}",
@@ -391,6 +580,10 @@ def prepare(
         design=chosen,
         budget=budget,
         left_out=len(made) - len(narrow),
+        tests=tests,
+        max_circuits=max_circuits,
+        gate_filtered=tuple(gate_filtered),
+        program_sources=sources,
     )
 
 
@@ -434,13 +627,15 @@ def _design(
     price: Price,
     limits: Mapping[str, Any],
     shots_range: tuple[int, float],
+    *,
+    tests: int = DEFAULT_TESTS,
+    max_circuits: int | None = None,
 ) -> Design:
-    """The design with the smallest predicted error of the gate factor that costs at most
-    ``budget``, with the task price of the way that the run submits it.
+    """Pick the design with the smallest predicted gate error within ``budget``.
 
-    The design for one program set task keeps to ``maximumExecutables`` and
-    ``maximumTotalShots`` while it selects the circuits. A design for one task per circuit is
-    also made, and the design with the smaller predicted error is taken.
+    The program-set branch honors ``maximumExecutables``, ``maximumTotalShots``, and
+    ``max_circuits``. The single-task branch honors ``max_circuits``. The script picks the design
+    with the smaller predicted gate error.
     """
     low, high = shots_range
     least = max(MIN_SHOTS, int(low))
@@ -448,6 +643,8 @@ def _design(
 
     def make(one_task: bool, spend: Decimal) -> Design:
         task_price = DesignPrice(float(price.task), float(price.shot), one_task)
+        ps_cap = limits.get("maximumExecutables", 0) if one_task else None
+        circuit_cap = _min_optional(max_circuits, ps_cap)
         shots = most
         while True:
             found = design(
@@ -455,9 +652,10 @@ def _design(
                 circuits,
                 budget=float(spend),
                 price=task_price,
+                tests=tests,
                 min_shots=least,
                 max_shots=shots,
-                max_circuits=limits.get("maximumExecutables", 0) if one_task else None,
+                max_circuits=circuit_cap,
                 max_total_shots=limits.get("maximumTotalShots", 0) if one_task else None,
             )
             exact = estimate(price, len(found.circuits), found.shots, one_task)
@@ -483,14 +681,21 @@ def _design(
         failure = failure or exc
     if not designs:
         assert failure is not None
-        raise NoiseVaultError(
-            f"{failure.message}. The script submitted nothing", hint="give a larger --budget"
-        )
-    return min(designs, key=lambda d: math.inf if d.gate_error is None else d.gate_error)
+        hint = "give a larger --budget" if "budget" in failure.message else failure.hint
+        raise NoiseVaultError(f"{failure.message}. The script submitted nothing", hint=hint)
+    return min(
+        designs,
+        key=lambda d: (not d.identified, math.inf if d.gate_error is None else d.gate_error),
+    )
 
 
 def submit(target: Target, batch: Batch, record: Callable[[Any, tuple[str, ...]], None]) -> None:
-    """Create the tasks. ``record`` saves each task before the next task is created."""
+    """Create the tasks and record each task before creating the next one."""
+    _require_online(target)
+    if batch.design is not None:
+        _check_identified(batch.design)
+    sources = tuple(c.to_ir("OPENQASM").source for c in batch.circuits)
+    _check_native_gate_limit(target.arn, [c.name for c in batch.planned], sources)
     if batch.program_set:
         from braket.program_sets import ProgramSet
 
@@ -507,6 +712,268 @@ def submit(target: Target, batch: Batch, record: Callable[[Any, tuple[str, ...]]
         record(task, (circuit.name,))
 
 
+def _attr(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _compiled_program(metadata: Any) -> str | None:
+    if metadata is None:
+        return None
+    for key in ("rigettiMetadata", "iqmMetadata", "aqtMetadata", "oqcMetadata"):
+        provider = _attr(metadata, key)
+        program = _attr(provider, "compiledProgram")
+        if isinstance(program, str) and program:
+            return program
+    return None
+
+
+def _parse_compiled_qubits(compiled: str) -> tuple[tuple[int, ...] | None, set[int]]:
+    """Extract ordered measured physical qubits and all physical qubits from compiled IR."""
+    qasm_assign = re.findall(r"\b\w+\[(\d+)\]\s*=\s*measure\s+\$(\d+)", compiled)
+    if qasm_assign:
+        ordered = [int(phys) for _, phys in sorted(qasm_assign, key=lambda pair: int(pair[0]))]
+        used = {int(q) for q in re.findall(r"\$(\d+)", compiled)}
+        return tuple(ordered), used
+    qasm_arrow = re.findall(r"measure\s+\$(\d+)\s*->\s*\w+\[(\d+)\]", compiled)
+    if qasm_arrow:
+        ordered = [int(phys) for phys, _ in sorted(qasm_arrow, key=lambda pair: int(pair[1]))]
+        used = {int(q) for q in re.findall(r"\$(\d+)", compiled)}
+        return tuple(ordered), used
+    quil_meas = re.findall(r"(?im)^\s*MEASURE\s+(\d+)\s+\w+\[(\d+)\]", compiled)
+    if quil_meas:
+        ordered = [int(phys) for phys, _ in sorted(quil_meas, key=lambda pair: int(pair[1]))]
+        used = set(ordered)
+        for raw_line in compiled.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.upper().startswith(("#", "PRAGMA", "DECLARE", "MEASURE")):
+                continue
+            tokens = re.sub(r"\([^)]*\)", "", stripped).split()[1:]
+            for token in tokens:
+                if token.isdigit():
+                    used.add(int(token))
+        return tuple(ordered), used
+    dollar = {int(q) for q in re.findall(r"\$(\d+)", compiled)}
+    return None, dollar
+
+
+def _executed_mapping(
+    *,
+    circuit: PlannedCircuit,
+    metadata: Any,
+    measured: Sequence[int],
+    rigetti_program_set: bool,
+    local: bool,
+) -> tuple[list[int] | None, bool]:
+    """Resolve executed physical qubits and whether they disagree with planned qubits."""
+    planned = tuple(circuit.qubits)
+    compiled = _compiled_program(metadata)
+    rigetti_meta = _attr(metadata, "rigettiMetadata")
+    nqm = _attr(rigetti_meta, "nativeQuilMetadata")
+    swaps = _attr(nqm, "topologicalSwaps") or 0
+    if compiled is not None:
+        measured_phys, used_phys = _parse_compiled_qubits(compiled)
+        if measured_phys is not None:
+            extra = bool(used_phys and not used_phys <= set(planned))
+            mismatch = (measured_phys != planned) or bool(swaps) or extra
+            return list(measured_phys), mismatch
+        if used_phys and not used_phys <= set(planned):
+            return sorted(used_phys), True
+    final_rewiring = _attr(nqm, "finalRewiring")
+    if isinstance(final_rewiring, Sequence) and not isinstance(final_rewiring, str | bytes):
+        rewired = [int(q) for q in final_rewiring]
+        if len(rewired) == len(planned):
+            return rewired, (tuple(rewired) != planned) or bool(swaps)
+        if rewired and max(planned) < len(rewired):
+            mapped = [rewired[q] for q in planned]
+            return mapped, (tuple(mapped) != planned) or bool(swaps)
+    if rigetti_program_set:
+        return None, True
+    if local:
+        return [int(q) for q in measured], False
+    return None, False
+
+
+def _mitigation_status(task_metadata: Any, additional_metadata: Any) -> str:
+    params = _attr(task_metadata, "deviceParameters")
+    error_mitigation = _attr(params, "errorMitigation")
+    if error_mitigation:
+        return str(error_mitigation)
+    ionq_meta = _attr(additional_metadata, "ionqMetadata")
+    if _attr(ionq_meta, "sharpenedProbabilities"):
+        return "sharpening"
+    return "off"
+
+
+def _entry_provenance(
+    *,
+    circuit: PlannedCircuit,
+    task_id: str,
+    requested_shots: int,
+    acquired_shots: int,
+    measured: Sequence[int],
+    is_program_set: bool,
+    entry: Any,
+    task_metadata: Any,
+    additional_metadata: Any,
+    rigetti_program_set: bool,
+    local: bool,
+) -> dict[str, Any]:
+    """Classify count origin and physical mapping for one collected circuit entry."""
+    if is_program_set:
+        m_flag = getattr(entry, "measurements_from_device", _MISSING)
+        p_flag = getattr(entry, "probabilities_from_device", _MISSING)
+        if m_flag is True:
+            origin = "per_shot"
+        elif m_flag is False and p_flag is True:
+            origin = "probabilities"
+        else:
+            origin = "unknown"
+        flags = {
+            "measurements_from_device": None if m_flag is _MISSING else m_flag,
+            "probabilities_from_device": None if p_flag is _MISSING else p_flag,
+        }
+    else:
+        m_flag = getattr(entry, "measurements_copied_from_device", _MISSING)
+        c_flag = getattr(entry, "measurement_counts_copied_from_device", _MISSING)
+        p_flag = getattr(entry, "measurement_probabilities_copied_from_device", _MISSING)
+        if m_flag is True or c_flag is True:
+            origin = "per_shot"
+        elif p_flag is True and m_flag is False and c_flag is False:
+            origin = "probabilities"
+        else:
+            origin = "unknown"
+        flags = {
+            "measurements_copied_from_device": None if m_flag is _MISSING else m_flag,
+            "measurement_counts_copied_from_device": None if c_flag is _MISSING else c_flag,
+            "measurement_probabilities_copied_from_device": None if p_flag is _MISSING else p_flag,
+        }
+    executed, mismatch = _executed_mapping(
+        circuit=circuit,
+        metadata=additional_metadata,
+        measured=measured,
+        rigetti_program_set=rigetti_program_set,
+        local=local,
+    )
+    return {
+        "circuit": circuit.name,
+        "task": task_id,
+        "count_origin": origin,
+        "requested_shots": requested_shots,
+        "acquired_shots": acquired_shots,
+        "mitigation": _mitigation_status(task_metadata, additional_metadata),
+        "measured_qubits": [int(q) for q in measured],
+        "executed_qubits": executed,
+        "mapping_mismatch": mismatch,
+        "flags": flags,
+    }
+
+
+def _dump_obj(value: Any) -> Any:
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    if isinstance(value, datetime):
+        return _utc(value).isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.ndarray):
+        return {"ndarray_shape": list(value.shape), "dtype": str(value.dtype)}
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, Mapping):
+        return {str(k): _dump_obj(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_dump_obj(v) for v in value]
+    if hasattr(value, "model_dump"):
+        return _dump_obj(value.model_dump(mode="json"))
+    if hasattr(value, "dict"):
+        with contextlib.suppress(Exception):
+            return _dump_obj(value.dict())
+    if hasattr(value, "__dict__"):
+        return {k: _dump_obj(v) for k, v in vars(value).items() if not k.startswith("_")}
+    return str(value)
+
+
+def _serialize_result(
+    result: Any,
+    *,
+    task_id: str,
+    names: tuple[str, ...],
+    program_set: bool,
+) -> dict[str, Any]:
+    """Serialize one Braket task result to a JSON-safe provenance record."""
+    payload: dict[str, Any] = {
+        "task": task_id,
+        "circuits": list(names),
+        "program_set": program_set,
+        "task_metadata": _dump_obj(getattr(result, "task_metadata", None)),
+    }
+    if program_set:
+        dumped_entries: list[dict[str, Any]] = []
+        for name, composite in zip(names, result.entries, strict=True):
+            sub = composite.entries[0]
+            comp_meta = getattr(composite, "additional_metadata", None)
+            if hasattr(sub, "counts"):
+                dumped_entries.append(
+                    {
+                        "circuit": name,
+                        "counts": _dump_obj(sub.counts),
+                        "probabilities": _dump_obj(getattr(sub, "probabilities", None)),
+                        "measured_qubits": _dump_obj(sub.measured_qubits),
+                        "measurements_from_device": getattr(sub, "measurements_from_device", None),
+                        "probabilities_from_device": getattr(
+                            sub, "probabilities_from_device", None
+                        ),
+                        "compiled_program": _compiled_program(comp_meta),
+                        "additional_metadata": _dump_obj(comp_meta),
+                    }
+                )
+            else:
+                dumped_entries.append(
+                    {
+                        "circuit": name,
+                        "failure": _failure(sub),
+                        "additional_metadata": _dump_obj(comp_meta),
+                    }
+                )
+        payload["entries"] = dumped_entries
+    else:
+        add_meta = getattr(result, "additional_metadata", None)
+        compiled = (
+            result.get_compiled_circuit()
+            if hasattr(result, "get_compiled_circuit")
+            else _compiled_program(add_meta)
+        )
+        payload.update(
+            {
+                "measurement_counts": _dump_obj(result.measurement_counts),
+                "measurement_probabilities": _dump_obj(
+                    getattr(result, "measurement_probabilities", None)
+                ),
+                "measured_qubits": _dump_obj(result.measured_qubits),
+                "measurements_copied_from_device": getattr(
+                    result, "measurements_copied_from_device", None
+                ),
+                "measurement_counts_copied_from_device": getattr(
+                    result, "measurement_counts_copied_from_device", None
+                ),
+                "measurement_probabilities_copied_from_device": getattr(
+                    result, "measurement_probabilities_copied_from_device", None
+                ),
+                "compiled_program": compiled,
+                "additional_metadata": _dump_obj(add_meta),
+            }
+        )
+    return payload
+
+
 def collect(tasks: Sequence[Any], submitted: Submitted) -> Ran:
     from braket.aws import AwsQuantumTask
 
@@ -514,7 +981,11 @@ def collect(tasks: Sequence[Any], submitted: Submitted) -> Ran:
     times: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     probabilities: dict[str, dict[str, float]] = {}
+    provenance_entries: list[dict[str, Any]] = []
+    raw_results: list[dict[str, Any]] = []
+    mapping_mismatches: list[str] = []
     planned = {c.name: c for c in submitted.planned}
+    rigetti_ps = "/qpu/rigetti/" in submitted.arn and submitted.program_set and not submitted.local
     for task, (task_id, names) in zip(tasks, submitted.tasks, strict=True):
         result = task.result()
         if result is None:
@@ -524,31 +995,71 @@ def collect(tasks: Sequence[Any], submitted: Submitted) -> Ran:
                 raise NoiseVaultError(f"task {task_id} has no result yet ({state})")
             failed.extend({"circuit": name, "task": task_id, "reason": state} for name in names)
             times.append(_times(task_id, *_metadata_times(task)))
+            raw_results.append(
+                {
+                    "task": task_id,
+                    "circuits": list(names),
+                    "program_set": submitted.program_set,
+                    "state": state,
+                }
+            )
             continue
         metadata = result.task_metadata
         times.append(_times(task_id, metadata.createdAt, metadata.endedAt))
+        raw_results.append(
+            _serialize_result(
+                result, task_id=task_id, names=names, program_set=submitted.program_set
+            )
+        )
         if submitted.program_set:
-            entries = [e.entries[0] for e in result.entries]
-            found = [
-                (e.counts, e.measured_qubits, None) if hasattr(e, "counts") else (None, None, e)
-                for e in entries
-            ]
+            found: list[tuple[Any, Any, Any, Any, Any]] = []
+            for composite in result.entries:
+                sub = composite.entries[0]
+                comp_meta = getattr(composite, "additional_metadata", None)
+                if hasattr(sub, "counts"):
+                    found.append((sub.counts, sub.measured_qubits, None, sub, comp_meta))
+                else:
+                    found.append((None, None, sub, sub, comp_meta))
         else:
-            found = [(result.measurement_counts, result.measured_qubits, None)]
-        for name, (got, measured, failure) in zip(names, found, strict=True):
+            add_meta = getattr(result, "additional_metadata", None)
+            found = [(result.measurement_counts, result.measured_qubits, None, result, add_meta)]
+        for name, (got, measured, failure, entry_obj, add_meta) in zip(names, found, strict=True):
             if failure is not None:
                 failed.append({"circuit": name, "task": task_id, "reason": _failure(failure)})
                 continue
             histogram = _clbit0_left(planned[name], got, measured)
-            if sum(histogram.values()) == 0:
+            acquired = sum(histogram.values())
+            if acquired == 0:
                 failed.append({"circuit": name, "task": task_id, "reason": "no shots"})
                 continue
             counts[name] = histogram
-        if not submitted.program_set and _from_probabilities(result):
-            probabilities[names[0]] = {
-                _clbit0_left_key(planned[names[0]], key, result.measured_qubits): float(p)
-                for key, p in result.measurement_probabilities.items()
-            }
+            entry_prov = _entry_provenance(
+                circuit=planned[name],
+                task_id=task_id,
+                requested_shots=submitted.shots,
+                acquired_shots=acquired,
+                measured=measured,
+                is_program_set=submitted.program_set,
+                entry=entry_obj,
+                task_metadata=metadata,
+                additional_metadata=add_meta,
+                rigetti_program_set=rigetti_ps,
+                local=submitted.local,
+            )
+            provenance_entries.append(entry_prov)
+            if entry_prov["mapping_mismatch"]:
+                mapping_mismatches.append(name)
+            if entry_prov["count_origin"] == "probabilities":
+                raw_probs = (
+                    getattr(entry_obj, "probabilities", None)
+                    if submitted.program_set
+                    else getattr(entry_obj, "measurement_probabilities", None)
+                )
+                if raw_probs:
+                    probabilities[name] = {
+                        _clbit0_left_key(planned[name], key, measured): float(p)
+                        for key, p in raw_probs.items()
+                    }
     if not counts:
         reasons = "; ".join(f"{f['circuit']}: {f['reason']}" for f in failed)
         raise NoiseVaultError(f"no circuit gave counts ({reasons})")
@@ -567,6 +1078,9 @@ def collect(tasks: Sequence[Any], submitted: Submitted) -> Ran:
         times=tuple(times),
         failed=tuple(failed),
         probabilities=probabilities,
+        entries=tuple(provenance_entries),
+        raw_results=tuple(raw_results),
+        mapping_mismatches=tuple(mapping_mismatches),
     )
 
 
@@ -590,15 +1104,6 @@ def _metadata_times(task: Any) -> tuple[Any, Any]:
     return metadata.get("createdAt"), metadata.get("endedAt")
 
 
-def _from_probabilities(result: Any) -> bool:
-    """True when the device gave only probabilities, and Braket computed the counts from them."""
-    return bool(
-        getattr(result, "measurement_probabilities_copied_from_device", False)
-        and not getattr(result, "measurement_counts_copied_from_device", False)
-        and not getattr(result, "measurements_copied_from_device", False)
-    )
-
-
 def _failure(entry: Any) -> str:
     """Why one executable of a program set gave no counts (a ProgramSetExecutableFailure)."""
     metadata = getattr(entry, "failureMetadata", None)
@@ -606,8 +1111,177 @@ def _failure(entry: Any) -> str:
     return str(reason) if reason else type(entry).__name__
 
 
+def _canonical_json(data: Any) -> bytes:
+    return (json.dumps(data, sort_keys=True, default=_dump_obj) + "\n").encode("utf-8")
+
+
+def _stable_device_payload(target: Target) -> dict[str, Any]:
+    if target.raw_device is not None:
+        return {
+            key: value
+            for key, value in target.raw_device.items()
+            if key not in ("ResponseMetadata", "deviceQueueInfo")
+        }
+    return {
+        "deviceArn": target.arn,
+        "deviceStatus": target.device_status,
+        "deviceCapabilities": target.properties,
+    }
+
+
+def _capture_envelope(target: Target) -> tuple[dict[str, Any], bytes, dict[str, Any]]:
+    """Build a raw device capture envelope, its JSON bytes, and its metadata summary."""
+    raw_payload = (
+        dict(target.raw_device) if target.raw_device is not None else dict(target.properties)
+    )
+    raw_bytes = _canonical_json(raw_payload)
+    raw_sha256 = target.raw_sha256 or hashlib.sha256(raw_bytes).hexdigest()
+    device_sha256 = hashlib.sha256(_canonical_json(_stable_device_payload(target))).hexdigest()
+    retrieved_at = (
+        _utc(target.retrieved_at) if target.retrieved_at is not None else datetime.now(UTC)
+    )
+    envelope = {
+        "retrieved_at": retrieved_at.isoformat(),
+        "sha256": raw_sha256,
+        "device_sha256": device_sha256,
+        "device_status": target.device_status,
+        "response": raw_payload,
+    }
+    meta = {
+        "retrieved_at": retrieved_at.isoformat(),
+        "sha256": raw_sha256,
+        "device_sha256": device_sha256,
+        "status": target.device_status,
+    }
+    return envelope, _canonical_json(envelope), meta
+
+
+def build_manifest(batch: Batch, target: Target) -> tuple[dict[str, Any], bytes, str]:
+    """Build the canonical review manifest, its JSON bytes, and its SHA-256 hex digest."""
+    sources = batch.program_sources or tuple(c.to_ir("OPENQASM").source for c in batch.circuits)
+    device_sha256 = hashlib.sha256(_canonical_json(_stable_device_payload(target))).hexdigest()
+    manifest: dict[str, Any] = {
+        "schema": MANIFEST_SCHEMA,
+        "device_arn": target.arn,
+        "device_name": target.name,
+        "route": _route(batch.program_set),
+        "program_set": batch.program_set,
+        "tasks": 1 if batch.program_set else len(batch.planned),
+        "shots": batch.shots,
+        "total_shots": batch.shots * len(batch.planned),
+        "cost_net_usd": str(batch.cost),
+        "tests": batch.tests if batch.budget is not None else None,
+        "max_circuits": batch.max_circuits,
+        "device_capture": {
+            "sha256": device_sha256,
+            "status": target.device_status,
+        },
+        "profile": {
+            "id": batch.profile.id,
+            "fingerprint": batch.profile.calibration_fingerprint,
+        },
+        "circuits": [
+            {
+                "name": circuit.name,
+                "role": role(circuit.name),
+                "qubits": list(circuit.qubits),
+                "native_gate_count": _native_gate_count(source),
+                "program_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+            }
+            for circuit, source in zip(batch.planned, sources, strict=True)
+        ],
+        "predicted_se": {
+            "gates": None if batch.design is None else batch.design.gate_error,
+            "readout": None if batch.design is None else batch.design.readout_error,
+        },
+        "identifies": {
+            "gates": [] if batch.design is None else list(batch.design.gate_circuits),
+            "readout": [] if batch.design is None else list(batch.design.readout_circuits),
+        },
+        "filtered_over_gate_limit": [
+            {"name": name, "native_gate_count": count} for name, count in batch.gate_filtered
+        ],
+    }
+    manifest_bytes = _canonical_json(manifest)
+    return manifest, manifest_bytes, hashlib.sha256(manifest_bytes).hexdigest()
+
+
+def _attempt_record(
+    *,
+    batch: Batch,
+    target: Target,
+    manifest_sha256: str,
+    manifest_path: Path,
+    pre_meta: Mapping[str, Any],
+    pre_path: Path,
+    planned_at: datetime,
+) -> dict[str, Any]:
+    return {
+        "schema": ATTEMPT_SCHEMA,
+        "attempt_id": manifest_sha256,
+        "device": target.name,
+        "device_arn": target.arn,
+        "vendor": batch.profile.device.vendor,
+        "technology": batch.profile.device.technology,
+        "date": planned_at.date().isoformat(),
+        "planned_at": planned_at.isoformat(),
+        "manifest_sha256": manifest_sha256,
+        "manifest_file": manifest_path.name,
+        "pre_capture_sha256": pre_meta["sha256"],
+        "pre_capture_file": pre_path.name,
+        "pre_capture_retrieved_at": pre_meta["retrieved_at"],
+        "profile_id": batch.profile.id,
+        "profile_fingerprint": batch.profile.calibration_fingerprint,
+        "route": _route(batch.program_set),
+        "requested_shots": batch.shots,
+        "total_requested_shots": batch.shots * len(batch.planned),
+        "cost_net_usd": str(batch.cost),
+        "circuits": [
+            {"name": c.name, "role": role(c.name), "qubits": list(c.qubits)} for c in batch.planned
+        ],
+        "status": "submitted",
+    }
+
+
+def _update_attempt(path: Path | None, updates: Mapping[str, Any]) -> None:
+    if path is None:
+        return
+    with contextlib.suppress(OSError):
+        current = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        current.update(updates)
+        write_atomically(path, _canonical_json(current))
+
+
+def _overall_origin(entries: Sequence[Mapping[str, Any]]) -> str:
+    if not entries:
+        return "unknown"
+    origins = {entry.get("count_origin", "unknown") for entry in entries}
+    if origins == {"per_shot"}:
+        return "per_shot"
+    if origins <= {"per_shot", "probabilities"}:
+        return "probabilities"
+    return "unknown"
+
+
+def _overall_mitigation(entries: Sequence[Mapping[str, Any]]) -> str:
+    if not entries:
+        return "unknown"
+    states = {str(entry.get("mitigation", "unknown")) for entry in entries}
+    if states == {"off"}:
+        return "off"
+    return ", ".join(sorted(states))
+
+
 def counts_file(
-    profile: Profile, submitted: Submitted, ran: Ran, client: str, check: str | None = None
+    profile: Profile,
+    submitted: Submitted,
+    ran: Ran,
+    client: str,
+    check: str | None = None,
+    *,
+    calibration_binding: str | None = None,
+    raw_results: Mapping[str, Any] | None = None,
+    device_capture: Mapping[str, Any] | None = None,
 ) -> MeasuredCounts:
     """``check`` says why the binding to the planned calibration is inconclusive, or is None."""
     circuits = [c for c in submitted.planned if c.name in ran.counts]
@@ -621,8 +1295,29 @@ def counts_file(
             "source": "the device gave probabilities, and Braket computed the counts from them",
             "circuits": ran.probabilities,
         }
+    if ran.entries:
+        recorded["entries"] = list(ran.entries)
+        recorded["count_origin"] = _overall_origin(ran.entries)
+        recorded["mitigation"] = _overall_mitigation(ran.entries)
+    if "/qpu/rigetti/" in submitted.arn and submitted.program_set and not submitted.local:
+        recorded["mapping_check"] = {
+            "checked": True,
+            "ok": not ran.mapping_mismatches,
+            "mismatched": list(ran.mapping_mismatches),
+        }
+    if submitted.manifest_sha256 is not None:
+        recorded["manifest_sha256"] = submitted.manifest_sha256
+    if raw_results is not None:
+        recorded["raw_results"] = dict(raw_results)
+    if device_capture is not None:
+        recorded["device_capture"] = dict(device_capture)
+    if calibration_binding is not None:
+        recorded["calibration_binding"] = calibration_binding
     if check is not None:
-        recorded["calibration_check"] = {"inconclusive": True, "reason": check}
+        info: dict[str, Any] = {"inconclusive": True, "reason": check}
+        if calibration_binding == "transition":
+            info["changed"] = True
+        recorded["calibration_check"] = info
     if submitted.unconfirmed is not None:
         recorded["unconfirmed"] = (
             f"Braket did not answer the request after the last task ({submitted.unconfirmed}),"
@@ -642,6 +1337,7 @@ def counts_file(
                 "job_ids": list(ran.task_ids),
                 "options": {
                     "device": submitted.arn,
+                    "route": _route(submitted.program_set),
                     "emulator": "LocalEmulator" if submitted.local else None,
                     "shots": submitted.shots,
                     "verbatim": True,
@@ -697,15 +1393,30 @@ def recalibrated(target: Target, submitted: Submitted, ended_at: datetime | None
     )
 
 
-def _check_after(open_target: Callable[[], Target], submitted: Submitted, ran: Ran) -> str | None:
-    """Read the device again after the run, and compare its calibration with the planned one."""
+def _check_after(
+    open_target: Callable[[], Target],
+    submitted: Submitted,
+    ran: Ran,
+    pending: Path,
+) -> tuple[str | None, str | None, Target | None]:
+    """Read the device after collection without gating on ONLINE status."""
     if submitted.local:
-        return None
+        return None, None, None
     try:
         latest = open_target()
     except Exception as exc:
-        return f"the script could not read the device after the run ({_reason(exc)})"
-    return recalibrated(latest, submitted, ran.ended_at)
+        return f"inconclusive (device read failed): {_reason(exc)}", "inconclusive", None
+    if latest.arn != submitted.arn:
+        raise NoiseVaultError(
+            f"{pending} records tasks on {submitted.arn}, not on {latest.arn}",
+            hint=f"run the command with {device_name(submitted.arn)} to collect them",
+        )
+    reason = recalibrated(latest, submitted, ran.ended_at)
+    if reason is None:
+        return None, "bound", latest
+    if "could not read the calibration" in reason:
+        return reason, "inconclusive", latest
+    return reason, "transition", latest
 
 
 def run(
@@ -717,27 +1428,30 @@ def run(
     open_task: Callable[[str], Any],
     price: Price | None,
     confirm_cost: Decimal | None,
+    confirm_hash: str | None = None,
+    device_arn: str | None = None,
     collect_only: bool = False,
     partial: bool = False,
     deep: bool = False,
     budget: Decimal | None = None,
+    tests: int = DEFAULT_TESTS,
+    max_circuits: int | None = None,
 ) -> MeasuredCounts | None:
-    """Plan, show the cost, submit and collect. Returns None when the script submits nothing.
+    """Plan, write a manifest, submit, and collect. Returns None when nothing submits.
 
-    ``deep`` and ``budget`` choose the circuits as ``prepare`` does.
+    ``deep``, ``budget``, ``tests``, and ``max_circuits`` choose the circuits as ``prepare``
+    does.
     """
     tasks: list[Any]
+    manifest_path = beside(output, ".manifest.json")
+    pre_path = beside(output, ".device-pre.json")
+    attempt_path = beside(output, ".attempt.json")
     if collect_only or pending.exists():
         record, submitted = _resume(pending, partial)
-        try:
-            target = open_target()
-        except BaseException:
-            os.close(record.fd)
-            raise
-        if target.arn != submitted.arn:
+        if device_arn is not None and device_arn != submitted.arn:
             os.close(record.fd)
             raise NoiseVaultError(
-                f"{pending} records tasks on {submitted.arn}, not on {target.arn}",
+                f"{pending} records tasks on {submitted.arn}, not on {device_arn}",
                 hint=f"run the command with {device_name(submitted.arn)} to collect them",
             )
         try:
@@ -753,22 +1467,58 @@ def run(
         target = open_target()
         if price is None:
             price = _price(target.arn)
-        batch = prepare(target, shots, price, deep=deep, budget=budget)
-        print(summary(batch, target, output))
+        batch = prepare(
+            target,
+            shots,
+            price,
+            deep=deep,
+            budget=budget,
+            tests=tests,
+            max_circuits=max_circuits,
+        )
+        _, manifest_bytes, manifest_sha256 = build_manifest(batch, target)
+        hash12 = manifest_sha256[:12]
+        _, pre_bytes, pre_meta = _capture_envelope(target)
+        print(summary(batch, target, output, manifest_hash=hash12))
         print()
         if target.local is None:
             if confirm_cost is None:
+                write_atomically(manifest_path, manifest_bytes)
+                write_atomically(pre_path, pre_bytes)
                 print(
                     f"nothing submitted. To submit, run the same command with --confirm-cost"
-                    f" {_cents(batch.cost)}"
+                    f" {_cents(batch.cost)} {hash12}"
                 )
                 return None
             if confirm_cost < batch.cost:
                 raise NoiseVaultError(
                     f"the run costs about ${_cents(batch.cost)}, more than --confirm-cost"
                     f" {confirm_cost}. The script submitted nothing",
-                    hint=f"give --confirm-cost {_cents(batch.cost)} to accept the cost",
+                    hint=f"give --confirm-cost {_cents(batch.cost)} {hash12} to accept the cost",
                 )
+            if confirm_hash is not None or manifest_path.exists():
+                given = None if confirm_hash is None else confirm_hash.lower()
+                if given != hash12:
+                    shown = "none" if given is None else given
+                    raise NoiseVaultError(
+                        f"manifest hash {shown} does not match recomputed {hash12}."
+                        " The script submitted nothing",
+                        hint="run a fresh preview and confirm with the new manifest hash",
+                    )
+            pre_profile_path = beside(output, ".profile.json")
+            pre_profile_sha = hashlib.sha256(
+                file_bytes(batch.profile, pre_profile_path)
+            ).hexdigest()
+            pre_record: dict[str, Any] | None = {
+                "file": pre_path.name,
+                **pre_meta,
+                "profile_file": pre_profile_path.name,
+                "profile_sha256": pre_profile_sha,
+                "profile_fingerprint": batch.profile.calibration_fingerprint,
+            }
+        else:
+            pre_record = None
+        sources = batch.program_sources or tuple(c.to_ir("OPENQASM").source for c in batch.circuits)
         plan_line = line(
             {
                 "device": target.arn,
@@ -777,7 +1527,10 @@ def run(
                 "planned": [c.model_dump(mode="json") for c in batch.planned],
                 "shots": batch.shots,
                 "program_set": batch.program_set,
-                "programs": [c.to_ir("OPENQASM").source for c in batch.circuits],
+                "programs": list(sources),
+                "manifest_sha256": manifest_sha256,
+                "pre_capture": pre_record,
+                "attempt_file": None if target.local is not None else str(attempt_path),
             }
         )
         try:
@@ -803,6 +1556,25 @@ def run(
                 " nothing",
                 hint="give -o a new file name. The script never replaces a file",
             )
+        write_atomically(manifest_path, manifest_bytes)
+        active_attempt: Path | None = None
+        if target.local is None:
+            write_atomically(pre_path, pre_bytes)
+            active_attempt = attempt_path
+            write_atomically(
+                attempt_path,
+                _canonical_json(
+                    _attempt_record(
+                        batch=batch,
+                        target=target,
+                        manifest_sha256=manifest_sha256,
+                        manifest_path=manifest_path,
+                        pre_meta=pre_meta,
+                        pre_path=pre_path,
+                        planned_at=datetime.now(UTC),
+                    )
+                ),
+            )
         created: list[tuple[str, tuple[str, ...]]] = []
         tasks = []
 
@@ -817,12 +1589,31 @@ def run(
         try:
             submit(target, batch, keep)
         except NoiseVaultError:
+            if not created:
+                with contextlib.suppress(OSError):
+                    record.drop()
+                _update_attempt(
+                    active_attempt,
+                    {
+                        "status": "failed",
+                        "completion": "failed",
+                        "failure_code": "pre_submit_guard",
+                    },
+                )
             raise
         except BaseException as exc:
             refused = _refused(exc)
             if target.local is not None or (refused and not created):
                 with contextlib.suppress(OSError):
                     record.drop()
+                _update_attempt(
+                    active_attempt,
+                    {
+                        "status": "failed",
+                        "completion": "failed",
+                        "failure_code": "submission_refused",
+                    },
+                )
                 if isinstance(exc, KeyboardInterrupt):
                     raise
                 raise NoiseVaultError(
@@ -831,6 +1622,16 @@ def run(
                 ) from None
             _end(record, created, None if refused else _reason(exc))
             os.close(record.fd)
+            _update_attempt(
+                active_attempt,
+                {
+                    "status": "failed" if not created else "partial",
+                    "completion": "failed" if not created else "partial",
+                    "failure_code": (
+                        "submission_unconfirmed" if not refused else "partial_submission_refused"
+                    ),
+                },
+            )
             maybe = "" if refused else ". Braket may also have accepted the next task"
             if not created:
                 raise NoiseVaultError(
@@ -855,10 +1656,13 @@ def run(
             batch.shots,
             batch.program_set,
             tuple(created),
+            manifest_sha256=manifest_sha256,
+            pre_capture=pre_record,
+            attempt_path=active_attempt,
         )
         where = target.name if target.local is None else "the local emulator"
         print(f"submitted {_tasks(created)} to {where}")
-    if target.local is None:
+    if not submitted.local:
         print("waiting for the tasks to run")
         print("Ctrl-C stops waiting. Run the same command again to collect the tasks")
     again = f"run the same command again to collect them. {_new_run(pending)}"
@@ -866,6 +1670,11 @@ def run(
         try:
             ran = collect(tasks, submitted)
         except NoiseVaultError as exc:
+            if exc.message.startswith("no circuit gave counts"):
+                _update_attempt(
+                    submitted.attempt_path,
+                    {"status": "failed", "completion": "failed", "failure_code": "no_counts"},
+                )
             raise NoiseVaultError(exc.message, hint=again) from None
         except Exception as exc:
             raise NoiseVaultError(
@@ -873,13 +1682,56 @@ def run(
                 hint=again,
             ) from None
         profile = submitted.profile
-        check = _check_after(open_target, submitted, ran)
-        measured = counts_file(profile, submitted, ran, _client(submitted.local), check)
-        _, profile_path = _files(output)
-        files = {
+        check, binding, latest = _check_after(open_target, submitted, ran, pending)
+        _, profile_path, raw_results_path = _files(output)
+        raw_results_bytes = _canonical_json(
+            {
+                "device": submitted.arn,
+                "route": _route(submitted.program_set),
+                "tasks": list(ran.raw_results),
+            }
+        )
+        raw_results_meta = {
+            "file": raw_results_path.name,
+            "sha256": hashlib.sha256(raw_results_bytes).hexdigest(),
+        }
+        post_path = beside(output, ".device-post.json")
+        post_bytes: bytes | None = None
+        post_record: dict[str, Any] | None = None
+        if latest is not None and not submitted.local:
+            _, post_bytes, post_meta = _capture_envelope(latest)
+            post_record = {"file": post_path.name, **post_meta}
+            with contextlib.suppress(NoiseVaultError):
+                post_profile = calibration(latest.properties, latest.name)
+                post_record["profile_sha256"] = hashlib.sha256(
+                    file_bytes(post_profile, profile_path)
+                ).hexdigest()
+                post_record["profile_fingerprint"] = post_profile.calibration_fingerprint
+        device_capture = (
+            None
+            if submitted.local
+            else {
+                "pre": None if submitted.pre_capture is None else dict(submitted.pre_capture),
+                "post": post_record,
+            }
+        )
+        measured = counts_file(
+            profile,
+            submitted,
+            ran,
+            _client(submitted.local),
+            check,
+            calibration_binding=binding,
+            raw_results=raw_results_meta,
+            device_capture=device_capture,
+        )
+        files: dict[Path, bytes] = {
             output: measured.file_bytes(output),
             profile_path: file_bytes(profile, profile_path),
+            raw_results_path: raw_results_bytes,
         }
+        if post_bytes is not None:
+            files[post_path] = post_bytes
         try:
             for owned in create(files).values():
                 os.close(owned.fd)
@@ -904,6 +1756,24 @@ def run(
                 "stopped before the script saved the counts", hint=again
             ) from None
         raise
+    _update_attempt(
+        submitted.attempt_path,
+        {
+            "status": "collected" if len(ran.counts) == len(submitted.planned) else "partial",
+            "completion": "complete" if len(ran.counts) == len(submitted.planned) else "partial",
+            "collected_at": datetime.now(UTC).isoformat(),
+            "counts_file": output.name,
+            "counts_sha256": measured.sha256,
+            "raw_results_file": raw_results_path.name,
+            "raw_results_sha256": raw_results_meta["sha256"],
+            "post_capture_file": None if post_record is None else post_record["file"],
+            "post_capture_sha256": None if post_record is None else post_record["sha256"],
+            "calibration_binding": binding,
+            "failed_circuits": [f["circuit"] for f in ran.failed],
+            "mapping_mismatches": list(ran.mapping_mismatches),
+            "task_count": len(submitted.tasks),
+        },
+    )
     try:
         record.drop()
     except OSError as exc:
@@ -915,6 +1785,11 @@ def run(
     if check:
         print(
             f"warning: {check}. The counts file marks the calibration check inconclusive",
+            file=sys.stderr,
+        )
+    for name in ran.mapping_mismatches:
+        print(
+            f"warning: circuit {name} did not verify the planned physical qubit mapping",
             file=sys.stderr,
         )
     for failure in ran.failed:
@@ -951,7 +1826,7 @@ def run(
     return measured
 
 
-def summary(batch: Batch, target: Target, output: Path) -> str:
+def summary(batch: Batch, target: Target, output: Path, *, manifest_hash: str | None = None) -> str:
     profile = batch.profile
     chain = tuple(dict.fromkeys(q for c in batch.planned for q in c.qubits))
     rows = [("circuit", "qubits", "gates", "role")] + [
@@ -994,6 +1869,18 @@ def summary(batch: Batch, target: Target, output: Path) -> str:
                 " nv compare cannot score",
             )
         )
+    if batch.gate_filtered:
+        limit = MAX_NATIVE_GATES.get(target.arn)
+        names = ", ".join(name for name, _ in batch.gate_filtered)
+        labels.append(
+            (
+                "gate limit",
+                f"dropped {plural(len(batch.gate_filtered), 'circuit')} above {limit} native gates"
+                f" ({names})",
+            )
+        )
+    if manifest_hash is not None:
+        labels.append(("manifest", manifest_hash))
     labels.append(("counts file", str(output)))
     return "\n".join(
         [
@@ -1057,12 +1944,11 @@ def _end(
 
 
 def _refused(exc: BaseException) -> bool:
-    """True when Braket surely created no task: the SDK refused the request before it sent it,
-    or the service answered with a client error. A timeout, a lost connection, a server error,
-    a 408 (request timeout) or a 409 (conflict) is not a refusal, because Braket can have
-    created the task."""
-    if isinstance(exc, ValueError | TypeError):
-        return True
+    """True only when AWS Braket answered with a definitive 4xx client refusal.
+
+    Timeouts, connection drops, server errors, HTTP 408 or 409, and local Python errors are not
+    refusals. Braket may still have accepted the task, so the script keeps the job file.
+    """
     try:
         from botocore.exceptions import ClientError
     except ImportError:
@@ -1156,10 +2042,23 @@ def _submitted(lines: list[bytes], partial: bool = False) -> Submitted:
     probe = Ran(
         "hardware", datetime.now(UTC), {c.name: {"0" * len(c.qubits): 1} for c in planned}, ()
     )
+    raw_manifest = first.get("manifest_sha256")
+    raw_pre = first.get("pre_capture")
+    raw_attempt = first.get("attempt_file")
     submitted = Submitted(
-        first["device"], first["local"] is not None, profile, planned, shots,
-        bool(first["program_set"]), tuple(tasks), ended, unconfirmed,
-    )  # fmt: skip
+        first["device"],
+        first["local"] is not None,
+        profile,
+        planned,
+        shots,
+        bool(first["program_set"]),
+        tuple(tasks),
+        ended,
+        unconfirmed,
+        manifest_sha256=raw_manifest if isinstance(raw_manifest, str) else None,
+        pre_capture=raw_pre if isinstance(raw_pre, Mapping) else None,
+        attempt_path=Path(raw_attempt) if isinstance(raw_attempt, str) else None,
+    )
     _bind(profile, counts_file(profile, submitted, probe, "check"))
     return submitted
 
@@ -1175,9 +2074,9 @@ def _task_ids_in(lines: list[bytes]) -> list[str]:
 
 
 def _clbit0_left(
-    circuit: PlannedCircuit, found: Mapping[str, int], measured: Sequence[int]
+    circuit: PlannedCircuit, found: Mapping[str, Any], measured: Sequence[int]
 ) -> dict[str, int]:
-    """Braket keys hold one bit per measured qubit, in the order of ``measured``."""
+    """Reorder Braket bitstrings into circuit qubit order after checking keys and counts."""
     if sorted(measured) != sorted(circuit.qubits):
         raise NoiseVaultError(
             f"circuit {circuit.name}: Braket measured {qubit_loci(tuple(measured))}, not the"
@@ -1185,12 +2084,21 @@ def _clbit0_left(
         )
     counts: dict[str, int] = {}
     for key, n in found.items():
+        if isinstance(n, bool) or not isinstance(n, int | np.integer) or int(n) < 0:
+            raise NoiseVaultError(
+                f"circuit {circuit.name}: count for {key!r} is {n!r}, not a non-negative integer"
+            )
         reordered = _clbit0_left_key(circuit, key, measured)
         counts[reordered] = counts.get(reordered, 0) + int(n)
     return counts
 
 
-def _clbit0_left_key(circuit: PlannedCircuit, key: str, measured: Sequence[int]) -> str:
+def _clbit0_left_key(circuit: PlannedCircuit, key: Any, measured: Sequence[int]) -> str:
+    width = len(measured)
+    if not isinstance(key, str) or len(key) != width or any(bit not in "01" for bit in key):
+        raise NoiseVaultError(
+            f"circuit {circuit.name}: bitstring {key!r} is not {width} bits of 0 and 1"
+        )
     position = {q: i for i, q in enumerate(measured)}
     return "".join(key[position[q]] for q in circuit.qubits)
 
@@ -1234,8 +2142,8 @@ def _new_run(pending: Path) -> str:
     return f"To submit a new run, delete {pending}. Then run the command without --collect"
 
 
-def _files(output: Path) -> tuple[Path, Path]:
-    return output, beside(output, ".profile.json")
+def _files(output: Path) -> tuple[Path, Path, Path]:
+    return output, beside(output, ".profile.json"), beside(output, ".raw-results.json")
 
 
 def _reason(exc: BaseException) -> str:
@@ -1261,14 +2169,55 @@ def open_aws(arn: str) -> Target:
     from braket.aws import AwsDevice
 
     try:
-        device = AwsDevice(arn, aws_session=_session(arn))
-        properties = json.loads(device.properties.json())
+        session = _session(arn)
+        captured: dict[str, Any] = {}
+        original_get_device = session.get_device
+
+        def capturing_get_device(arn: str, *, _target: str = arn) -> dict[str, Any]:
+            response = original_get_device(arn)
+            if arn == _target:
+                captured["raw"] = response
+                captured["at"] = datetime.now(UTC)
+            return response
+
+        session.get_device = capturing_get_device
+        try:
+            device = AwsDevice(arn, aws_session=session)
+        finally:
+            session.get_device = original_get_device
+        raw_device = captured.get("raw")
+        retrieved_at = captured.get("at") or datetime.now(UTC)
+        if isinstance(raw_device, Mapping) and isinstance(
+            raw_device.get("deviceCapabilities"), str
+        ):
+            properties = json.loads(raw_device["deviceCapabilities"])
+        else:
+            properties = json.loads(device.properties.json())
     except Exception as exc:
         raise NoiseVaultError(
             f"could not open {arn} through your AWS account ({_reason(exc)})",
             hint="set up AWS credentials for Amazon Braket. The script submitted nothing",
         ) from None
-    return Target(arn, device_name(arn), device, properties)
+    raw_status = (
+        raw_device.get("deviceStatus")
+        if isinstance(raw_device, Mapping)
+        else getattr(device, "status", None)
+    )
+    status = raw_status if isinstance(raw_status, str) else None
+    raw_payload = (
+        dict(raw_device) if isinstance(raw_device, Mapping) else {"deviceCapabilities": properties}
+    )
+    raw_sha256 = hashlib.sha256(_canonical_json(raw_payload)).hexdigest()
+    return Target(
+        arn=arn,
+        name=device_name(arn),
+        device=device,
+        properties=properties,
+        raw_device=raw_payload,
+        retrieved_at=retrieved_at,
+        raw_sha256=raw_sha256,
+        device_status=status,
+    )
 
 
 def open_local(arn: str, path: Path) -> Target:
@@ -1284,7 +2233,19 @@ def open_local(arn: str, path: Path) -> Target:
             f"{path} is not a Braket device properties file ({_reason(exc)})",
             hint="save the file with AwsDevice(arn).properties.json()",
         ) from None
-    return Target(arn, device_name(arn), device, json.loads(text), path)
+    properties = json.loads(text)
+    raw_sha256 = hashlib.sha256(_canonical_json(properties)).hexdigest()
+    return Target(
+        arn=arn,
+        name=device_name(arn),
+        device=device,
+        properties=properties,
+        local=path,
+        raw_device=properties,
+        retrieved_at=datetime.now(UTC),
+        raw_sha256=raw_sha256,
+        device_status=None,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1302,6 +2263,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "give --budget or --shots, not both",
             "--budget chooses the shots of each circuit",
         )
+    if args.max_circuits is not None and args.budget is None:
+        return _fail("--max-circuits needs --budget")
     price = None if args.task_price is None else Price(args.task_price, args.shot_price)
     try:
         arn = arn_of(args.device)
@@ -1346,10 +2309,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             open_task=_open_task,
             price=price,
             confirm_cost=args.confirm_cost,
+            confirm_hash=args.confirm_hash,
+            device_arn=arn,
             collect_only=collect_only,
             partial=args.partial,
             deep=args.suite,
             budget=args.budget,
+            tests=args.tests,
+            max_circuits=args.max_circuits,
         )
     except NoiseVaultError as exc:
         return _fail(exc.message, exc.hint)
@@ -1364,6 +2331,24 @@ def _open_task(task_id: str) -> Any:
     from braket.aws import AwsQuantumTask
 
     return AwsQuantumTask(task_id, aws_session=_session(task_id))
+
+
+class _ConfirmCostAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        amount_text, hash_text = values
+        try:
+            amount = _dollars(amount_text)
+            digest = _manifest_hash(hash_text)
+        except argparse.ArgumentTypeError as exc:
+            parser.error(str(exc))
+        namespace.confirm_cost = amount
+        namespace.confirm_hash = digest
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1397,15 +2382,31 @@ def _parser() -> argparse.ArgumentParser:
         "--budget",
         metavar="USD",
         type=_dollars,
-        help="run the circuits of the deep circuit set and the shots that give the smallest"
-        " predicted error of the gate factor for at most USD. Implies --suite",
+        help="choose circuits and shots from noisevault.suite for at most USD. Implies --suite",
+    )
+    parser.add_argument(
+        "--tests",
+        metavar="K",
+        type=_non_negative,
+        default=DEFAULT_TESTS,
+        help=f"number of held-out test circuits for --budget (default {DEFAULT_TESTS})",
+    )
+    parser.add_argument(
+        "--max-circuits",
+        metavar="M",
+        type=_positive,
+        default=None,
+        help="maximum number of circuits in a --budget design",
     )
     parser.add_argument(
         "--confirm-cost",
-        metavar="USD",
-        type=_dollars,
-        help="submit if the run costs at most USD. Without it, the script shows the cost and stops",
+        nargs=2,
+        metavar=("USD", "HASH12"),
+        action=_ConfirmCostAction,
+        default=None,
+        help="submit if cost is at most USD and manifest hash matches HASH12",
     )
+    parser.set_defaults(confirm_hash=None)
     parser.add_argument(
         "--local",
         metavar="PROPERTIES",
@@ -1436,6 +2437,23 @@ def _positive(text: str) -> int:
     if value < 1:
         raise argparse.ArgumentTypeError(f"{text!r} is not a positive whole number")
     return value
+
+
+def _non_negative(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = -1
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a non-negative whole number")
+    return value
+
+
+def _manifest_hash(text: str) -> str:
+    lower = text.lower()
+    if not _HASH12.fullmatch(lower):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a 12-character hex manifest hash")
+    return lower
 
 
 def _dollars(text: str) -> Decimal:

@@ -7,6 +7,7 @@ so the tests take the paid path (cost check, job file, collection) without a pai
 from __future__ import annotations
 
 import functools
+import hashlib
 import importlib.util
 import json
 import math
@@ -41,6 +42,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "run_on_braket.py"
 FIXTURES = ROOT / "tests" / "fixtures" / "braket"
 GARNET = "arn:aws:braket:eu-north-1::device/qpu/iqm/Garnet"
+EMERALD = "arn:aws:braket:eu-north-1::device/qpu/iqm/Emerald"
 CEPHEUS = "arn:aws:braket:us-west-1::device/qpu/rigetti/Cepheus-1-108Q"
 IBEX = "arn:aws:braket:eu-north-1::device/qpu/aqt/Ibex-Q1"
 FORTE = "arn:aws:braket:us-east-1::device/qpu/ionq/Forte-1"
@@ -99,11 +101,40 @@ def _properties(arn: str) -> dict[str, Any]:
     return data
 
 
-def _target(arn: str, properties: dict[str, Any] | None = None) -> tuple[Any, Hardware]:
+def _target(
+    arn: str,
+    properties: dict[str, Any] | None = None,
+    *,
+    device_status: str | None = "ONLINE",
+    raw_device: dict[str, Any] | None = None,
+) -> tuple[Any, Hardware]:
     properties = properties or _properties(arn)
     hardware = Hardware(LocalEmulator.from_json(json.dumps(properties)))
     name = script.device_name(arn)
-    return script.Target(arn, name, hardware, properties), hardware
+    envelope = (
+        raw_device
+        if raw_device is not None
+        else {
+            "deviceArn": arn,
+            "deviceName": name,
+            "deviceStatus": device_status,
+            "deviceCapabilities": json.dumps(properties, sort_keys=True),
+        }
+    )
+    raw_sha256 = hashlib.sha256(script._canonical_json(envelope)).hexdigest()
+    return (
+        script.Target(
+            arn,
+            name,
+            hardware,
+            properties,
+            raw_device=envelope,
+            retrieved_at=datetime(2026, 12, 6, 12, 0, tzinfo=UTC),
+            raw_sha256=raw_sha256,
+            device_status=device_status,
+        ),
+        hardware,
+    )
 
 
 @dataclass
@@ -122,6 +153,7 @@ class Run:
             "open_task": self.hardware.tasks.__getitem__,
             "price": None,
             "confirm_cost": Decimal("1000"),
+            "device_arn": self.target.arn,
         }
         return script.run(**(options | kwargs))
 
@@ -160,12 +192,14 @@ def test_one_run_costs_the_task_price_per_task_and_the_shot_price_per_shot(
     assert batch.cost == Decimal(dollars)
 
 
-def test_aqt_takes_at_most_2000_shots_in_one_task(tmp_path: Path) -> None:
+def test_aqt_takes_at_most_2000_shots_in_one_task_and_is_pinned_to_single_tasks(
+    tmp_path: Path,
+) -> None:
     run = _run(tmp_path, IBEX)
     with pytest.raises(NoiseVaultError, match="runs 1 to 2000 shots per task, not 4000"):
         run(shots=4000, confirm_cost=None)
     target, _ = _target(IBEX)
-    assert script.prepare(target, 500, script.PRICES[IBEX]).program_set is True
+    assert script.prepare(target, 500, script.PRICES[IBEX]).program_set is False
     assert script.prepare(target, 600, script.PRICES[IBEX]).program_set is False
 
 
@@ -183,9 +217,12 @@ def test_without_confirm_cost_the_script_shows_the_cost_and_submits_nothing(
 ) -> None:
     assert garnet(confirm_cost=None) is None
     out = capsys.readouterr().out
+    manifest_path = garnet.output.with_name("dev.manifest.json")
+    assert manifest_path.exists()
+    hash12 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()[:12]
     assert "about $2.62 ($0.30 a task, $0.00145 a shot)" in out
     assert out.endswith(
-        "nothing submitted. To submit, run the same command with --confirm-cost 2.62\n"
+        f"nothing submitted. To submit, run the same command with --confirm-cost 2.62 {hash12}\n"
     )
     assert not garnet.hardware.tasks
     assert not garnet.pending.exists()
@@ -197,7 +234,8 @@ def test_a_confirmed_cost_below_the_estimate_submits_nothing(garnet: Run) -> Non
     assert caught.value.message == (
         "the run costs about $2.62, more than --confirm-cost 2.61. The script submitted nothing"
     )
-    assert caught.value.hint == "give --confirm-cost 2.62 to accept the cost"
+    assert str(caught.value.hint).startswith("give --confirm-cost 2.62 ")
+    assert str(caught.value.hint).endswith(" to accept the cost")
     assert not garnet.hardware.tasks
     assert not garnet.pending.exists()
 
@@ -206,7 +244,9 @@ def test_a_device_without_a_known_price_needs_both_prices(tmp_path: Path) -> Non
     other = "arn:aws:braket:us-east-1::device/qpu/ionq/Tempo-1"
     target, hardware = _target(FORTE)
     run = Run(tmp_path / "t.counts.json", tmp_path / "t.job.json", hardware, target)
-    run.target = script.Target(other, script.device_name(other), hardware, target.properties)
+    run.target = script.Target(
+        other, script.device_name(other), hardware, target.properties, device_status="ONLINE"
+    )
     with pytest.raises(NoiseVaultError, match="the script has no price for " + other):
         run(confirm_cost=None)
     price = script.Price(Decimal("0.30"), Decimal("0.03"))
@@ -227,7 +267,15 @@ def test_each_planned_gate_runs_as_one_native_gate_in_a_verbatim_box(arn: str) -
 def test_each_gate_of_the_deep_circuit_set_runs_as_one_native_gate(arn: str) -> None:
     target, _ = _target(arn)
     batch = script.prepare(target, 100, script.PRICES[arn], deep=True)
-    assert [c.name for c in batch.planned] == _narrow(batch.profile)
+    dropped = {name for name, _ in batch.gate_filtered}
+    if arn == FORTE:
+        assert "qubits_d256" in dropped
+        assert all(len(c.ops) <= 2000 for c in batch.planned)
+    else:
+        assert not dropped
+    assert [c.name for c in batch.planned] == [
+        name for name in _narrow(batch.profile) if name not in dropped
+    ]
     assert len(batch.planned) > 20
     _assert_native(batch, target)
 
@@ -314,7 +362,9 @@ def test_a_native_gate_is_chosen_only_when_its_matrix_matches(
 def test_a_gate_that_is_not_native_is_refused_before_anything_is_saved(garnet: Run) -> None:
     properties = _properties(GARNET)
     properties["paradigm"]["nativeGateSet"] = ["cz", "gpi"]
-    garnet.target = script.Target(GARNET, "iqm_garnet", garnet.hardware, properties)
+    garnet.target = script.Target(
+        GARNET, "iqm_garnet", garnet.hardware, properties, device_status="ONLINE"
+    )
     with pytest.raises(NoiseVaultError) as caught:
         garnet()
     assert caught.value.message == (
@@ -327,7 +377,9 @@ def test_a_gate_that_is_not_native_is_refused_before_anything_is_saved(garnet: R
 def test_a_device_without_verbatim_compilation_is_refused(garnet: Run) -> None:
     properties = _properties(GARNET)
     properties["action"]["braket.ir.openqasm.program"]["supportedPragmas"] = []
-    garnet.target = script.Target(GARNET, "iqm_garnet", garnet.hardware, properties)
+    garnet.target = script.Target(
+        GARNET, "iqm_garnet", garnet.hardware, properties, device_status="ONLINE"
+    )
     with pytest.raises(NoiseVaultError, match="does not list verbatim compilation"):
         garnet()
 
@@ -373,7 +425,12 @@ def _reuse(monkeypatch: pytest.MonkeyPatch, arn: str, budget: str) -> Any:
     batch = _designed(arn, budget)
 
     def prepare(target: Any, shots: int, price: Any, **options: Any) -> Any:
-        assert options == {"deep": False, "budget": Decimal(budget)}
+        assert options == {
+            "deep": False,
+            "budget": Decimal(budget),
+            "tests": 2,
+            "max_circuits": None,
+        }
         return batch
 
     monkeypatch.setattr(script, "prepare", prepare)
@@ -381,7 +438,7 @@ def _reuse(monkeypatch: pytest.MonkeyPatch, arn: str, budget: str) -> Any:
 
 
 @pytest.mark.parametrize(
-    ("arn", "budget"), [(FORTE, "40"), (IBEX, "100"), (GARNET, "2"), (CEPHEUS, "10.50")]
+    ("arn", "budget"), [(FORTE, "50"), (IBEX, "100"), (GARNET, "2"), (CEPHEUS, "10.50")]
 )
 def test_a_budget_run_costs_at_most_the_budget_and_one_more_shot_costs_more(
     arn: str, budget: str
@@ -394,12 +451,10 @@ def test_a_budget_run_costs_at_most_the_budget_and_one_more_shot_costs_more(
     assert batch.cost == script.estimate(price, n, batch.shots, batch.program_set)
     assert batch.cost <= Decimal(budget)
     assert script.estimate(price, n, batch.shots + 1, batch.program_set) > Decimal(budget)
-    # IonQ has no program set, and the 2,000-shot limit of AQT leaves its design one task per
-    # circuit.
     assert batch.program_set is (arn not in (FORTE, IBEX))
     names = [c.name for c in batch.planned]
     assert {"readout", "readout_1"} <= set(names)
-    assert [role(name) for name in names].count("test_near") == 1
+    assert [role(name) for name in names].count("test_near") == 2
     assert names == [n for n in _narrow(batch.profile) if n in names]
 
 
@@ -426,17 +481,17 @@ def test_a_design_keeps_to_the_program_set_limits_or_pays_one_task_per_circuit(
 def test_the_design_for_one_task_keeps_to_the_limits_while_it_selects_the_circuits() -> None:
     properties = _properties(GARNET)
     limits = properties["action"]["braket.ir.openqasm.program_set"]
-    limits["maximumExecutables"] = 4
+    limits["maximumExecutables"] = 5
     target, _ = _target(GARNET, properties)
     price = script.PRICES[GARNET]
 
     batch = script.prepare(target, 0, price, budget=Decimal("2"))
 
     assert batch.program_set is True
-    assert len(batch.planned) == 4
+    assert len(batch.planned) == 5
     assert len(batch.planned) * batch.shots <= limits["maximumTotalShots"]
     assert batch.cost <= Decimal("2")
-    assert script.estimate(price, 4, batch.shots + 1, True) > Decimal("2")
+    assert script.estimate(price, 5, batch.shots + 1, True) > Decimal("2")
 
 
 def test_a_budget_run_shows_the_design_and_saves_exactly_its_circuits(
@@ -455,10 +510,12 @@ def test_a_budget_run_shows_the_design_and_saves_exactly_its_circuits(
     assert "readout factor  predicted standard error " in out
     shown = script._cents(batch.cost)
     assert shown <= Decimal("2")
-    assert out.endswith(f"run the same command with --confirm-cost {shown}\n")
+    manifest_path = garnet.output.with_name("dev.manifest.json")
+    hash12 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()[:12]
+    assert out.endswith(f"run the same command with --confirm-cost {shown} {hash12}\n")
     assert not garnet.hardware.tasks
 
-    measured = garnet(confirm_cost=shown, budget=Decimal("2"))
+    measured = garnet(confirm_cost=shown, confirm_hash=hash12, budget=Decimal("2"))
     assert load_counts(garnet.output) == measured
     assert [(c.name, c.qubits, c.ops) for c in measured.circuits] == [
         (c.name, c.qubits, c.ops) for c in batch.planned
@@ -472,8 +529,8 @@ def test_a_budget_run_on_a_device_without_program_sets_runs_one_task_per_circuit
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = _run(tmp_path, FORTE)
-    batch = _reuse(monkeypatch, FORTE, "40")
-    measured = run(budget=Decimal("40"))
+    batch = _reuse(monkeypatch, FORTE, "50")
+    measured = run(budget=Decimal("50"))
     assert [c.name for c in measured.circuits] == [c.name for c in batch.planned]
     assert len(run.hardware.tasks) == len(batch.planned)
     assert measured.execution.options["program_set"] is False
@@ -484,7 +541,7 @@ def test_a_budget_below_the_smallest_design_submits_nothing(garnet: Run) -> None
     with pytest.raises(NoiseVaultError) as caught:
         garnet(budget=Decimal("0.50"))
     assert caught.value.message == (
-        "a budget of 0.5 does not pay 100 shots of 4 circuits, which cost 0.88. The script"
+        "a budget of 0.5 does not pay 100 shots of 5 circuits, which cost 1.02. The script"
         " submitted nothing"
     )
     assert caught.value.hint == "give a larger --budget"
@@ -497,7 +554,7 @@ def test_a_suite_run_on_an_ion_trap_saves_every_suite_circuit(tmp_path: Path) ->
     measured = run(shots=10, deep=True)
     profile = nv.load(str(run.output.with_name("dev.profile.json")))
     assert [c.name for c in load_counts(run.output).circuits] == _narrow(profile)
-    assert len(run.hardware.tasks) == 1
+    assert len(run.hardware.tasks) == len(measured.circuits)
     assert all(c.shots == 10 for c in measured.circuits)
 
 
@@ -1172,19 +1229,32 @@ def test_a_local_run_writes_simulated_counts_with_no_aws_account(
         capsys, "aqt_ibex-q1", "--local", str(properties), "--shots", "200", "-o", str(out)
     )
     assert code == 0, stderr
-    assert "cost            none on the local emulator, about $19.10 ($0.30 a task" in stdout
+    assert "cost            none on the local emulator, about $20.00 ($0.30 a task" in stdout
     counts = load_counts(out)
     assert counts.source == "simulated"
     assert counts.execution.options["emulator"] == "LocalEmulator"
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["f.counts.json", "f.profile.json"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "f.counts.json",
+        "f.manifest.json",
+        "f.profile.json",
+        "f.raw-results.json",
+    ]
 
 
 @pytest.mark.parametrize(
-    ("args", "deep", "budget", "shots"),
+    ("args", "deep", "budget", "shots", "tests", "max_circuits"),
     [
-        ([], False, None, 4000),
-        (["--suite", "--shots", "20"], True, None, 20),
-        (["--budget", "35"], False, Decimal("35"), 4000),
+        ([], False, None, 4000, 2, None),
+        (["--suite", "--shots", "20"], True, None, 20, 2, None),
+        (["--budget", "35"], False, Decimal("35"), 4000, 2, None),
+        (
+            ["--budget", "94.70", "--tests", "1", "--max-circuits", "6"],
+            False,
+            Decimal("94.70"),
+            4000,
+            1,
+            6,
+        ),
     ],
 )
 def test_suite_and_budget_reach_the_run(
@@ -1194,12 +1264,20 @@ def test_suite_and_budget_reach_the_run(
     deep: bool,
     budget: Decimal | None,
     shots: int,
+    tests: int,
+    max_circuits: int | None,
 ) -> None:
     seen: dict[str, Any] = {}
     monkeypatch.setattr(script, "run", lambda **options: seen.update(options))
     out = str(tmp_path / "x.counts.json")
     assert script.main(["iqm_garnet", *args, "-o", out]) == 0
-    assert (seen["deep"], seen["budget"], seen["shots"]) == (deep, budget, shots)
+    assert (
+        seen["deep"],
+        seen["budget"],
+        seen["shots"],
+        seen["tests"],
+        seen["max_circuits"],
+    ) == (deep, budget, shots, tests, max_circuits)
 
 
 def test_a_gz_counts_file_from_a_local_run_is_gzip(
@@ -1284,20 +1362,494 @@ def test_command_line_mistakes_stop_before_any_account_opens(
 
 
 @pytest.mark.parametrize("amount", ["-1", "nan", "twenty", "inf"])
-@pytest.mark.parametrize("option", ["--confirm-cost", "--budget"])
-def test_confirm_cost_and_budget_take_only_an_amount_in_dollars(amount: str, option: str) -> None:
+def test_confirm_cost_and_budget_take_only_an_amount_in_dollars(amount: str) -> None:
     with pytest.raises(SystemExit):
-        script._parser().parse_args(["iqm_garnet", "-o", "x", option, amount])
+        script._parser().parse_args(["iqm_garnet", "-o", "x", "--budget", amount])
+    with pytest.raises(SystemExit):
+        script._parser().parse_args(
+            ["iqm_garnet", "-o", "x", "--confirm-cost", amount, "0123456789ab"]
+        )
     assert script._dollars("$23.50") == Decimal("23.50")
+
+
+@pytest.mark.parametrize("bad_hash", ["01234", "zzzzzzzzzzzz", "0123456789abc"])
+def test_confirm_cost_requires_amount_and_twelve_hex_manifest_hash(bad_hash: str) -> None:
+    with pytest.raises(SystemExit):
+        script._parser().parse_args(["iqm_garnet", "-o", "x", "--confirm-cost", "23.50"])
+    with pytest.raises(SystemExit):
+        script._parser().parse_args(["iqm_garnet", "-o", "x", "--confirm-cost", "23.50", bad_hash])
+    parsed = script._parser().parse_args(
+        ["iqm_garnet", "-o", "x", "--confirm-cost", "23.50", "0123456789AB"]
+    )
+    assert parsed.confirm_cost == Decimal("23.50")
+    assert parsed.confirm_hash == "0123456789ab"
 
 
 def test_the_known_devices_have_the_names_the_docs_give() -> None:
     assert [script.device_name(arn) for arn in script.PRICES] == [
         "iqm_garnet",
+        "iqm_emerald",
         "rigetti_cepheus-1-108q",
         "aqt_ibex-q1",
         "ionq_forte-1",
     ]
     docs = (ROOT / "docs" / "recipes.md").read_text(encoding="utf-8")
-    assert all(f"`{script.device_name(arn)}`" in docs for arn in script.PRICES)
+    documented = [arn for arn in script.PRICES if arn != EMERALD]
+    assert all(f"`{script.device_name(arn)}`" in docs for arn in documented)
     assert np.isclose(float(script.PRICES[GARNET].shot), 0.00145)
+    assert script.PRICES[EMERALD] == script.Price(Decimal("0.30"), Decimal("0.00160"))
+
+
+def test_iqm_garnet_and_emerald_enforce_20000_shot_cap_and_honor_lower_live_cap() -> None:
+    assert script.TASK_SHOTS[GARNET] == 20_000
+    assert script.TASK_SHOTS[EMERALD] == 20_000
+    assert script.arn_of("iqm_emerald") == EMERALD
+
+    properties = _properties(GARNET)
+    properties["service"]["shotsRange"] = [1, 100_000]
+    properties["action"][script.PROGRAM_SET]["maximumTotalShots"] = 200_000
+    target, _ = _target(GARNET, properties)
+    with pytest.raises(NoiseVaultError, match="runs 1 to 20000 shots per task, not 25000"):
+        script.prepare(target, 25_000, script.PRICES[GARNET])
+    assert script.prepare(target, 6_000, script.PRICES[GARNET]).program_set is False
+    assert script.prepare(target, 5_000, script.PRICES[GARNET]).program_set is True
+
+    properties["service"]["shotsRange"] = [1, 10_000]
+    properties["action"][script.PROGRAM_SET]["maximumTotalShots"] = 10_000
+    emerald = script.Target(
+        EMERALD, "iqm_emerald", target.device, properties, device_status="ONLINE"
+    )
+    with pytest.raises(NoiseVaultError, match="runs 1 to 10000 shots per task, not 12000"):
+        script.prepare(emerald, 12_000, script.PRICES[EMERALD])
+
+
+def test_aqt_pinned_single_task_matches_small_and_main_budget_layouts() -> None:
+    target, _ = _target(IBEX)
+    small = script.prepare(target, 0, script.PRICES[IBEX], budget=Decimal("10.60"), tests=1)
+    assert small.program_set is False
+    assert len(small.planned) == 4 and small.shots == 100
+    assert small.cost == Decimal("10.6000")
+
+    main = script.prepare(
+        target, 0, script.PRICES[IBEX], budget=Decimal("94.70"), tests=2, max_circuits=6
+    )
+    assert main.program_set is False
+    assert len(main.planned) == 6 and main.shots == 658
+    assert main.cost == Decimal("94.5780")
+
+
+def test_max_circuits_applies_to_both_program_set_and_single_task_branches() -> None:
+    garnet_target, _ = _target(GARNET)
+    ps_capped = script.prepare(
+        garnet_target, 0, script.PRICES[GARNET], budget=Decimal("10"), tests=2, max_circuits=6
+    )
+    assert ps_capped.program_set is True
+    assert len(ps_capped.planned) == 6
+
+    forte_target, _ = _target(FORTE)
+    single_capped = script.prepare(
+        forte_target, 0, script.PRICES[FORTE], budget=Decimal("160"), tests=2, max_circuits=6
+    )
+    assert single_capped.program_set is False
+    assert len(single_capped.planned) == 6 and single_capped.shots == 329
+    assert single_capped.cost == Decimal("159.72")
+    assert single_capped.design is not None
+    assert single_capped.design.gate_error == pytest.approx(0.056, abs=0.002)
+    assert single_capped.design.readout_error == pytest.approx(0.314, abs=0.005)
+
+
+def test_budget_design_refuses_shortfall_in_tests_and_unidentified_factor() -> None:
+    target, _ = _target(GARNET)
+    with pytest.raises(NoiseVaultError, match="fewer than tests=99"):
+        script.prepare(target, 0, script.PRICES[GARNET], budget=Decimal("10"), tests=99)
+
+    no_ro = _properties(GARNET)
+    for q in no_ro["standardized"]["oneQubitProperties"].values():
+        q["oneQubitFidelity"] = [
+            f for f in q["oneQubitFidelity"] if f["fidelityType"]["name"] != "READOUT"
+        ]
+    target_no_ro = script.Target(
+        GARNET, "iqm_garnet", Hardware(None), no_ro, device_status="ONLINE"
+    )
+    with pytest.raises(NoiseVaultError, match="does not identify the readout factor"):
+        script.prepare(target_no_ro, 0, script.PRICES[GARNET], budget=Decimal("10"), tests=2)
+
+
+def test_forte_2000_native_gate_guard_filters_pre_design_and_refuses_pre_submit() -> None:
+    target, hardware = _target(FORTE)
+    assert target.properties["paradigm"]["nativeGateSet"] == ["GPI", "GPI2", "ZZ"]
+    batch = script.prepare(
+        target, 0, script.PRICES[FORTE], budget=Decimal("160"), tests=2, max_circuits=6
+    )
+    assert any(name == "qubits_d256" and count > 2000 for name, count in batch.gate_filtered)
+    assert all(script._native_gate_count(src) <= 2000 for src in batch.program_sources)
+    assert (
+        script._native_gate_count(
+            "OPENQASM 3.0;\nbit[1] b;\n#pragma braket verbatim\nbox{\ngpi(0.0) $0;\n}\n"
+            "b[0]=measure $0;\n"
+        )
+        == 1
+    )
+
+    too_long = PlannedCircuit(
+        name="over_limit",
+        qubits=(0,),
+        ops=tuple(Op("r", (0,), (math.pi / 2, 0.0)) for _ in range(2001)),
+    )
+    built = script.braket_circuit(too_long, ["gpi", "gpi2", "zz"], "ionq_forte-1")
+    bad_batch = script.Batch(
+        profile=batch.profile,
+        planned=(too_long,),
+        circuits=(built,),
+        shots=100,
+        program_set=False,
+        cost=Decimal("8.30"),
+        price=script.PRICES[FORTE],
+    )
+    with pytest.raises(NoiseVaultError, match="has 2001 native gates, above the 2000 limit"):
+        script.submit(target, bad_batch, lambda *a: pytest.fail("should not submit"))
+    assert not hardware.tasks
+
+
+@pytest.mark.parametrize("bad_status", ["PAUSED", "OFFLINE", "RETIRED", None, "MAINTENANCE", ""])
+def test_online_guard_refuses_every_non_online_state_on_prepare_and_submit(
+    bad_status: str | None,
+) -> None:
+    online_target, _ = _target(GARNET, device_status="ONLINE")
+    valid_batch = script.prepare(online_target, 100, script.PRICES[GARNET])
+
+    refused_target, hardware = _target(GARNET, device_status=bad_status)
+    with pytest.raises(NoiseVaultError, match="not 'ONLINE'"):
+        script.prepare(refused_target, 100, script.PRICES[GARNET])
+    with pytest.raises(NoiseVaultError, match="not 'ONLINE'"):
+        script.submit(refused_target, valid_batch, lambda *a: pytest.fail("should not submit"))
+    assert not hardware.tasks
+
+
+def test_open_aws_captures_raw_get_device_and_status_in_one_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    props = _properties(GARNET)
+    raw_response = {
+        "deviceArn": GARNET,
+        "deviceName": "Garnet",
+        "providerName": "IQM",
+        "deviceType": "QPU",
+        "deviceStatus": "PAUSED",
+        "deviceCapabilities": json.dumps(props),
+        "ResponseMetadata": {"RequestId": "req-1", "HTTPStatusCode": 200},
+    }
+    calls: list[str] = []
+
+    class FakeSession:
+        region = "eu-north-1"
+
+        def get_device(self, arn: str) -> dict[str, Any]:
+            calls.append(arn)
+            return raw_response
+
+    monkeypatch.setattr(script, "_session", lambda arn: FakeSession())
+    target = script.open_aws(GARNET)
+    assert calls == [GARNET]
+    assert target.device_status == "PAUSED"
+    assert target.raw_device == raw_response
+    assert target.raw_sha256 is not None and len(target.raw_sha256) == 64
+    assert target.retrieved_at is not None
+    with pytest.raises(NoiseVaultError, match="'PAUSED', not 'ONLINE'"):
+        script.prepare(target, 100, script.PRICES[GARNET])
+
+
+@pytest.mark.parametrize("post_status", ["PAUSED", "OFFLINE", "RETIRED", None])
+def test_collect_never_blocks_on_non_online_device_status(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch, post_status: str | None
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    garnet.target, _ = _target(GARNET, device_status=post_status)
+    measured = garnet(confirm_cost=None, collect_only=True)
+    assert measured is not None
+    assert load_counts(garnet.output) == measured
+    assert measured.execution.options["calibration_binding"] == "bound"
+
+
+def test_collect_recovers_tasks_when_device_endpoint_fails(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    capsys.readouterr()
+
+    def failing_device() -> Any:
+        raise ConnectionError("braket endpoint unreachable")
+
+    measured = garnet(confirm_cost=None, collect_only=True, open_target=failing_device)
+    assert measured is not None
+    assert load_counts(garnet.output) == measured
+    assert not garnet.pending.exists()
+    check = measured.execution.options["calibration_check"]
+    assert check["inconclusive"] is True
+    assert "inconclusive (device read failed)" in check["reason"]
+    assert measured.execution.options["calibration_binding"] == "inconclusive"
+    assert measured.execution.options["device_capture"]["post"] is None
+    assert not garnet.output.with_name("dev.device-post.json").exists()
+    assert garnet.output.with_name("dev.raw-results.json").exists()
+    attempt = json.loads(garnet.output.with_name("dev.attempt.json").read_text(encoding="utf-8"))
+    assert attempt["status"] == "collected"
+    assert attempt["calibration_binding"] == "inconclusive"
+    assert attempt["counts_sha256"] == measured.sha256
+
+
+@pytest.mark.parametrize("exc", [ValueError("sdk parse error"), TypeError("bad response field")])
+def test_ambiguous_python_exceptions_keep_the_pending_job_file(
+    garnet: Run, exc: BaseException
+) -> None:
+    garnet.hardware.refuse_from = 0
+    garnet.hardware.failure = exc
+    with pytest.raises(NoiseVaultError) as caught:
+        garnet()
+    assert caught.value.message.endswith("Braket may have accepted it")
+    assert garnet.pending.exists()
+    attempt = json.loads(garnet.output.with_name("dev.attempt.json").read_text(encoding="utf-8"))
+    assert attempt["status"] == "failed"
+    assert attempt["failure_code"] == "submission_unconfirmed"
+
+
+@pytest.mark.parametrize(
+    "found",
+    [
+        {"0": 1},
+        {"000": 1},
+        {"02": 1},
+        {10: 1},
+        {"00": True},
+        {"00": 1.5},
+        {"00": -1},
+        {"00": "3"},
+    ],
+)
+def test_clbit0_left_rejects_malformed_bitstrings_and_non_integer_counts(
+    found: dict[Any, Any],
+) -> None:
+    circuit = PlannedCircuit(name="c", qubits=(2, 3), ops=())
+    with pytest.raises(NoiseVaultError):
+        script._clbit0_left(circuit, found, [2, 3])
+
+
+def test_manifest_binding_and_private_attempt_ledger_lifecycle(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert garnet(confirm_cost=None) is None
+    capsys.readouterr()
+    manifest_path = garnet.output.with_name("dev.manifest.json")
+    pre_path = garnet.output.with_name("dev.device-pre.json")
+    attempt_path = garnet.output.with_name("dev.attempt.json")
+    assert manifest_path.exists()
+    assert pre_path.exists()
+    assert not attempt_path.exists()
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    hash12 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()[:12]
+    assert manifest["schema"] == "nv_braket_manifest_1"
+    assert manifest["route"] == "braket_program_set"
+    assert len(manifest["circuits"]) == 4
+    assert all(len(c["program_sha256"]) == 64 for c in manifest["circuits"])
+
+    with pytest.raises(NoiseVaultError, match=f"does not match recomputed {hash12}"):
+        garnet(confirm_cost=Decimal("2.62"), confirm_hash=None)
+
+    with pytest.raises(NoiseVaultError, match=f"deadbeef0000 does not match recomputed {hash12}"):
+        garnet(confirm_cost=Decimal("2.62"), confirm_hash="deadbeef0000")
+
+    changed = _properties(GARNET)
+    changed["standardized"]["oneQubitProperties"]["1"]["T1"]["value"] = 14.0
+    changed_target, _ = _target(GARNET, changed)
+    with pytest.raises(NoiseVaultError) as caught:
+        garnet(
+            confirm_cost=Decimal("2.62"), confirm_hash=hash12, open_target=lambda: changed_target
+        )
+    assert hash12 in caught.value.message and "does not match recomputed" in caught.value.message
+
+    later_envelope = dict(garnet.target.raw_device)
+    later_envelope["ResponseMetadata"] = {"RequestId": "different-request-id"}
+    later_envelope["deviceQueueInfo"] = [{"queue": "QUANTUM_TASKS_QUEUE", "queueSize": "99"}]
+    same_target = script.Target(
+        GARNET,
+        "iqm_garnet",
+        garnet.hardware,
+        garnet.target.properties,
+        raw_device=later_envelope,
+        retrieved_at=datetime(2026, 12, 6, 12, 5, tzinfo=UTC),
+        raw_sha256=hashlib.sha256(script._canonical_json(later_envelope)).hexdigest(),
+        device_status="ONLINE",
+    )
+
+    seen_before_submit: list[dict[str, Any]] = []
+    original_run = garnet.hardware.run
+
+    def spy_run(spec: Any, shots: int, **options: Any) -> Any:
+        assert attempt_path.exists()
+        seen_before_submit.append(json.loads(attempt_path.read_text(encoding="utf-8")))
+        return original_run(spec, shots, **options)
+
+    monkeypatch.setattr(garnet.hardware, "run", spy_run)
+    measured = garnet(
+        confirm_cost=Decimal("2.62"), confirm_hash=hash12, open_target=lambda: same_target
+    )
+    assert seen_before_submit and seen_before_submit[0]["status"] == "submitted"
+    assert seen_before_submit[0]["manifest_sha256"].startswith(hash12)
+
+    attempt = json.loads(attempt_path.read_text(encoding="utf-8"))
+    assert attempt["status"] == "collected"
+    assert attempt["completion"] == "complete"
+    assert attempt["counts_sha256"] == measured.sha256
+    assert attempt["calibration_binding"] == "bound"
+    assert garnet.output.with_name("dev.device-post.json").exists()
+    assert garnet.output.with_name("dev.raw-results.json").exists()
+    capture = measured.execution.options["device_capture"]
+    assert capture["pre"]["sha256"] and capture["pre"]["retrieved_at"]
+    assert capture["pre"]["profile_sha256"]
+    assert capture["post"]["sha256"] and capture["post"]["retrieved_at"]
+    assert measured.execution.options["manifest_sha256"].startswith(hash12)
+
+
+def test_program_set_entry_origin_classification_and_unknown_default(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    ((task_id, real_task),) = garnet.hardware.tasks.items()
+    real = real_task.result()
+
+    entries = []
+    for idx, comp in enumerate(real.entries):
+        me = comp.entries[0]
+        if idx == 0:
+            sub = SimpleNamespace(
+                counts=me.counts,
+                probabilities=me.probabilities,
+                measured_qubits=me.measured_qubits,
+                measurements_from_device=True,
+                probabilities_from_device=False,
+            )
+        elif idx == 1:
+            sub = SimpleNamespace(
+                counts=me.counts,
+                probabilities=me.probabilities,
+                measured_qubits=me.measured_qubits,
+                measurements_from_device=False,
+                probabilities_from_device=True,
+            )
+        elif idx == 2:
+            sub = SimpleNamespace(
+                counts=me.counts,
+                probabilities=me.probabilities,
+                measured_qubits=me.measured_qubits,
+            )
+        else:
+            sub = SimpleNamespace(
+                counts=me.counts,
+                probabilities=me.probabilities,
+                measured_qubits=me.measured_qubits,
+                measurements_from_device=False,
+                probabilities_from_device=False,
+            )
+        entries.append(SimpleNamespace(entries=[sub], additional_metadata=None))
+
+    wrapped = SimpleNamespace(
+        id=task_id,
+        result=lambda: SimpleNamespace(entries=entries, task_metadata=real.task_metadata),
+    )
+    garnet.hardware.tasks[task_id] = wrapped
+    measured = garnet()
+    by_circuit = {e["circuit"]: e for e in measured.execution.options["entries"]}
+    names = [c.name for c in measured.circuits]
+    assert by_circuit[names[0]]["count_origin"] == "per_shot"
+    assert by_circuit[names[1]]["count_origin"] == "probabilities"
+    assert by_circuit[names[2]]["count_origin"] == "unknown"
+    assert by_circuit[names[3]]["count_origin"] == "unknown"
+    assert measured.execution.options["count_origin"] == "unknown"
+    assert names[1] in measured.execution.options["probabilities"]["circuits"]
+
+
+def test_rigetti_program_set_checks_executed_physical_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run_ok = _run(tmp_path / "ok", CEPHEUS)
+    (tmp_path / "ok").mkdir()
+    _submitted_and_stopped(run_ok, monkeypatch, shots=100)
+    ((tid, real_task),) = run_ok.hardware.tasks.items()
+    real = real_task.result()
+    planned = plan(script.calibration(run_ok.target.properties, "rigetti_cepheus-1-108q"))
+
+    def with_quil(rewire_second: bool, drop_meta: bool = False) -> Any:
+        wrapped_entries = []
+        for idx, (comp, circ) in enumerate(zip(real.entries, planned, strict=True)):
+            if drop_meta:
+                meta = None
+            else:
+                qubits = (
+                    tuple(q + 10 for q in circ.qubits)
+                    if rewire_second and idx == 1
+                    else circ.qubits
+                )
+                quil = "\n".join(f"MEASURE {q} ro[{i}]" for i, q in enumerate(qubits))
+                meta = SimpleNamespace(
+                    rigettiMetadata=SimpleNamespace(
+                        compiledProgram=quil,
+                        nativeQuilMetadata=SimpleNamespace(
+                            finalRewiring=list(qubits), topologicalSwaps=0
+                        ),
+                    )
+                )
+            wrapped_entries.append(SimpleNamespace(entries=comp.entries, additional_metadata=meta))
+        return SimpleNamespace(
+            id=tid,
+            result=lambda: SimpleNamespace(
+                entries=wrapped_entries, task_metadata=real.task_metadata
+            ),
+        )
+
+    run_ok.hardware.tasks[tid] = with_quil(rewire_second=False)
+    measured_ok = run_ok(shots=100)
+    assert measured_ok.execution.options["mapping_check"] == {
+        "checked": True,
+        "ok": True,
+        "mismatched": (),
+    }
+    assert all(not e["mapping_mismatch"] for e in measured_ok.execution.options["entries"])
+
+    run_bad = _run(tmp_path / "bad", CEPHEUS)
+    (tmp_path / "bad").mkdir()
+    _submitted_and_stopped(run_bad, monkeypatch, shots=100)
+    ((tid2, _),) = run_bad.hardware.tasks.items()
+    run_bad.hardware.tasks[tid2] = with_quil(rewire_second=True)
+    capsys.readouterr()
+    measured_bad = run_bad(shots=100)
+    assert measured_bad.execution.options["mapping_check"] == {
+        "checked": True,
+        "ok": False,
+        "mismatched": (planned[1].name,),
+    }
+    assert f"circuit {planned[1].name} did not verify" in capsys.readouterr().err
+
+    run_miss = _run(tmp_path / "miss", CEPHEUS)
+    (tmp_path / "miss").mkdir()
+    _submitted_and_stopped(run_miss, monkeypatch, shots=100)
+    ((tid3, _),) = run_miss.hardware.tasks.items()
+    run_miss.hardware.tasks[tid3] = with_quil(rewire_second=False, drop_meta=True)
+    measured_miss = run_miss(shots=100)
+    assert measured_miss.execution.options["mapping_check"]["ok"] is False
+    assert all(
+        e["executed_qubits"] is None and e["mapping_mismatch"]
+        for e in measured_miss.execution.options["entries"]
+    )
+    lower_meta = SimpleNamespace(
+        rigettiMetadata=SimpleNamespace(
+            compiledProgram="declare ro bit[2]\npragma foo 99\nmeasure 5 ro[0]\nmeasure 6 ro[1]\n",
+            nativeQuilMetadata=None,
+        )
+    )
+    assert script._executed_mapping(
+        circuit=PlannedCircuit(name="m", qubits=(5, 6), ops=()),
+        metadata=lower_meta,
+        measured=[5, 6],
+        rigetti_program_set=True,
+        local=False,
+    ) == ([5, 6], False)
