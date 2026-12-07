@@ -28,8 +28,10 @@ from .errors import (
     qubit_loci,
 )
 from .profile import POOR_FIT_P_VALUE, Bound, ErrorFactor, UnmodeledError, iso_z, ref_on_day
-from .reference import charged_as, outcome_bits
+from .qualification import ClassBAttestation, Qualification, qualify_run
+from .reference import MAX_QUBITS, charged_as, outcome_bits
 from .report import Report
+from .suite import role, train_names
 from .table import GateNoise, refuse_disabled, unscaled_phrases
 
 if TYPE_CHECKING:
@@ -106,6 +108,63 @@ class SummaryLine(NamedTuple):
     bold_end: int
 
 
+HeldOutRole = Literal["test_near", "test_far"]
+
+
+@dataclass(frozen=True)
+class HeldOutCircuit:
+    name: str
+    role: HeldOutRole
+    qubits: tuple[int, ...]
+    shots: int
+    tvd_profile: float
+    tvd_fitted: float
+    log_loss_profile: float | None
+    log_loss_fitted: float | None
+    brier_profile: float
+    brier_fitted: float
+    impossible_shots: int = 0
+    unresolved_shots: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "role": self.role,
+            "qubits": list(self.qubits),
+            "shots": self.shots,
+            "tvd_profile": self.tvd_profile,
+            "tvd_fitted": self.tvd_fitted,
+            "log_loss_profile": self.log_loss_profile,
+            "log_loss_fitted": self.log_loss_fitted,
+            "brier_profile": self.brier_profile,
+            "brier_fitted": self.brier_fitted,
+            "impossible_shots": self.impossible_shots,
+            "unresolved_shots": self.unresolved_shots,
+        }
+
+
+@dataclass(frozen=True)
+class HeldOutSummary:
+    circuits: tuple[HeldOutCircuit, ...]
+    mean_tvd_profile: float
+    mean_tvd_fitted: float
+    mean_log_loss_profile: float | None
+    mean_log_loss_fitted: float | None
+    mean_brier_profile: float
+    mean_brier_fitted: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "circuits": [c.to_dict() for c in self.circuits],
+            "mean_tvd_profile": self.mean_tvd_profile,
+            "mean_tvd_fitted": self.mean_tvd_fitted,
+            "mean_log_loss_profile": self.mean_log_loss_profile,
+            "mean_log_loss_fitted": self.mean_log_loss_fitted,
+            "mean_brier_profile": self.mean_brier_profile,
+            "mean_brier_fitted": self.mean_brier_fitted,
+        }
+
+
 @dataclass(frozen=True)
 class CircuitScore:
     name: str
@@ -129,10 +188,19 @@ class Comparison:
     p_value: float | None
     ruled_out: tuple[str, ...]
     notes: tuple[LociText, ...]
+    fit_on: Literal["train", "all"] = "all"
+    split_note: str | None = None
+    held_out: HeldOutSummary | None = None
+    qualification: Qualification | None = None
+    unresolved_shots: int = 0
 
     @property
     def impossible_shots(self) -> int:
         return sum(score.impossible for score in self.circuits)
+
+    @property
+    def _suppressed(self) -> bool:
+        return self.qualification is not None and self.qualification.suppress_inference
 
     @property
     def dispersion(self) -> float:
@@ -147,6 +215,11 @@ class Comparison:
 
     def fitted_profile(self) -> Profile:
         """The calibration with an ``unmodeled_error`` block that records this fit."""
+        if self._suppressed:
+            raise NoiseVaultError(
+                "hardware class C counts give descriptive factors only, with no intervals to save",
+                hint="use class A or attested class B counts to save a fitted profile",
+            )
         if isinstance(self.gates, NoEstimate):
             if isinstance(self.readout, NoEstimate):
                 raise NoiseVaultError(
@@ -228,6 +301,11 @@ class Comparison:
             "p_value": self.p_value,
             "resamples": RESAMPLES,
             "impossible_shots": self.impossible_shots,
+            "unresolved_shots": self.unresolved_shots,
+            "fit_on": self.fit_on,
+            "split_note": self.split_note,
+            "held_out": None if self.held_out is None else self.held_out.to_dict(),
+            "qualification": None if self.qualification is None else self.qualification.to_dict(),
             "ruled_out": list(self.ruled_out),
             "notes": [note.full for note in self.notes],
             "note": " ".join(NOTE) if self._fitted else None,
@@ -271,11 +349,16 @@ class Comparison:
 
     def _table_rows(self, dropped: Sequence[str]) -> list[SummaryLine]:
         impossible = self.impossible_shots > 0
+        suppressed = self._suppressed
         cells: dict[str, Callable[[CircuitScore], str]] = {
             "shots": lambda s: str(s.shots),
             "profile TVD": lambda s: f"{s.tvd_profile:.{_TVD_DIGITS}f}",
             "fitted TVD": lambda s: f"{s.tvd_fitted:.{_TVD_DIGITS}f}",
-            "noise TVD 95%": lambda s: f"{s.shot_noise_95:.{_TVD_DIGITS}f}",
+            **(
+                {}
+                if suppressed
+                else {"noise TVD 95%": lambda s: f"{s.shot_noise_95:.{_TVD_DIGITS}f}"}
+            ),
             **({"impossible shots": lambda s: str(s.impossible)} if impossible else {}),
         }
         columns = {
@@ -289,7 +372,7 @@ class Comparison:
         rows = [SummaryLine(head, len(head))]
         for i, s in enumerate(self.circuits):
             row = s.name.ljust(name) + "".join(f"  {v[i]:>{widths[t]}}" for t, v in columns.items())
-            if not impossible and _beyond_noise(s):
+            if not impossible and not suppressed and _beyond_noise(s):
                 row += "  beyond noise"
             rows.append(SummaryLine(row, 0))
         return rows
@@ -298,11 +381,41 @@ class Comparison:
         gate, readout = self.gates, self.readout
         gate_reason, readout_reason = _reason(gate), _reason(readout)
         shared = gate_reason is not None and gate_reason == readout_reason
-        entries = [
+        entries: list[tuple[str, list[str]]] = [
             ("gate errors", [_say(gate), *([gate_reason] if gate_reason and not shared else [])]),
             ("readout errors", [_say(readout), *([readout_reason] if readout_reason else [])]),
             ("fit", self._verdict()),
         ]
+        if self.qualification is not None:
+            entries.append(("evidence", [_evidence_text(self.qualification)]))
+        if self.held_out is not None:
+            h = self.held_out
+            entries.append(
+                (
+                    "split",
+                    [
+                        f"train fit ({plural(len(self.circuits), 'circuit')}),"
+                        f" held-out ({plural(len(h.circuits), 'circuit')})"
+                    ],
+                )
+            )
+            detail = f"Brier {h.mean_brier_profile:.4f} -> {h.mean_brier_fitted:.4f}"
+            if h.mean_log_loss_profile is not None and h.mean_log_loss_fitted is not None:
+                detail += (
+                    f", log loss {h.mean_log_loss_profile:.4f} -> {h.mean_log_loss_fitted:.4f}"
+                )
+            entries.append(
+                (
+                    "held-out",
+                    [
+                        f"profile TVD {h.mean_tvd_profile:.4f} -> fitted TVD"
+                        f" {h.mean_tvd_fitted:.4f}",
+                        detail,
+                    ],
+                )
+            )
+        elif self.split_note is not None:
+            entries.append(("split", [self.split_note]))
         if _SAME_WAY in (gate_reason, readout_reason):
             entries.append(("next", list(NEXT_READOUT)))
         if self.notes:
@@ -319,6 +432,12 @@ class Comparison:
     def _verdict(self) -> list[str]:
         flagged = [s.name for s in self.circuits if _beyond_noise(s)]
         impossible = self.impossible_shots
+        if self._suppressed:
+            lines = ["descriptive only (hardware class C)"]
+            if impossible:
+                lines.append(f"the profile gives {plural(impossible, 'shot')} probability 0")
+                lines += list(self.ruled_out)
+            return lines
         if impossible:
             total = sum(s.shots for s in self.circuits)
             lines = [
@@ -357,20 +476,43 @@ def _wrap(text: str, width: int, indent: str = "") -> list[str]:
     return lines or [""]
 
 
-def compare(profile: Profile, counts: MeasuredCounts) -> Comparison:
+def compare(
+    profile: Profile,
+    counts: MeasuredCounts,
+    *,
+    attestation: ClassBAttestation | None = None,
+) -> Comparison:
     """Score ``profile`` on ``counts`` and fit its gate and readout factors.
 
-    Raises CountsError when the counts come from a plan for a different calibration or ran
-    before the calibration. Raises CountsError also when the counts contain an op that the
-    profile does not calibrate on its qubits, or a circuit on more qubits than the reference
-    simulator holds.
+    When ``counts`` carry suite circuit names, the fit uses only ``train`` circuits and scores
+    held-out circuits on the fixed forecast. Files without a suite split keep an all-circuit fit
+    labelled "no held-out split". Hardware Class C counts keep descriptive values only and
+    suppress inferential intervals and multinomial p-values.
     """
     base = _bind(profile, counts)
-    refuse_wide(counts.circuits, "nv compare can simulate")
-    circuits = counts.circuits
+    names = [c.name for c in counts.circuits]
+    train = train_names(names)
+    if train:
+        train_set = set(train)
+        circuits = tuple(c for c in counts.circuits if c.name in train_set)
+        held_circuits = tuple(
+            c
+            for c in counts.circuits
+            if role(c.name) in ("test_near", "test_far") and len(c.qubits) <= MAX_QUBITS
+        )
+        fit_on: Literal["train", "all"] = "train"
+        split_note: str | None = None if held_circuits else "no held-out split"
+    else:
+        circuits = counts.circuits
+        held_circuits = ()
+        fit_on = "all"
+        split_note = "no held-out split"
+    refuse_wide(circuits, "nv compare can simulate")
+
     surface = _Surface.cached(base, circuits)
     measured = np.concatenate([c.vector() for c in circuits]).astype(float)
-    observed = np.where(surface.supported, measured, 0.0)
+    observed = np.where(surface.viable, measured, 0.0)
+    unresolved_shots = int(np.where(surface.unresolved, measured, 0.0).sum())
     shots = np.array([observed[part].sum() for part in surface.slices])
 
     surface, values, peaks = surface.refined(observed, CHI2_95)
@@ -383,12 +525,18 @@ def compare(profile: Profile, counts: MeasuredCounts) -> Comparison:
     unfitted = _identify(surface, observed, info)
     rank = _rank(info)
     used = [part for part, n in zip(surface.slices, shots, strict=True) if n]
-    dof = sum(int(surface.supported[part].sum()) - 1 for part in used) - rank
+    active = surface.supported | (surface.unresolved & (measured > 0))
+    dof = sum(int(active[part].sum()) - 1 for part in used) - rank
     deviance = _deviance(observed, fitted, surface.slices)
     dispersion = _dispersion(deviance, dof)
     surface, values, peaks = surface.refined(observed, CHI2_95 * dispersion, values, peaks)
 
-    seed = int(counts.sha256[7:23], 16)
+    fit_sha = (
+        counts.sha256
+        if len(circuits) == len(counts.circuits)
+        else counts.select([c.name for c in circuits]).sha256
+    )
+    seed = int(fit_sha[7:23], 16)
     fit = _Fit(surface, values, observed, estimate, peaks, shots, dispersion, seed)
     results = {axis: unfitted[axis] or fit.interval(axis) for axis in _AXES}
 
@@ -406,6 +554,21 @@ def compare(profile: Profile, counts: MeasuredCounts) -> Comparison:
     else:
         exceed = np.sum(surface_deviance[1:] >= surface_deviance[0])
         p_value = float((1 + exceed) / (1 + RESAMPLES))
+
+    factors_identified = isinstance(results["gate"], ErrorFactor) and isinstance(
+        results["readout"], ErrorFactor
+    )
+    qualification = qualify_run(
+        counts,
+        attestation=attestation,
+        factors_identified=factors_identified,
+    )
+    if qualification.suppress_inference:
+        for axis in _AXES:
+            est = results[axis]
+            if isinstance(est, ErrorFactor):
+                results[axis] = ErrorFactor(factor=est.factor)
+        p_value = None
 
     as_given = _exact(profile, circuits, None, None)
     scores = []
@@ -427,6 +590,23 @@ def compare(profile: Profile, counts: MeasuredCounts) -> Comparison:
                 impossible=int(impossible[part].sum()),
             )
         )
+
+    held_out: HeldOutSummary | None = None
+    if held_circuits:
+        fixed_gate = results["gate"].factor if isinstance(results["gate"], ErrorFactor) else None
+        fixed_readout = (
+            results["readout"].factor if isinstance(results["readout"], ErrorFactor) else None
+        )
+        held_out = _score_held_out(profile, base, held_circuits, fixed_gate, fixed_readout)
+
+    notes = list(_notes(base, circuits))
+    if unresolved_shots:
+        notes.append(
+            LociText(
+                f"{plural(unresolved_shots, 'shot')} fell in the unresolved probability range"
+                " and stayed in the fit"
+            )
+        )
     return Comparison(
         profile=profile,
         counts=counts,
@@ -437,7 +617,12 @@ def compare(profile: Profile, counts: MeasuredCounts) -> Comparison:
         dof=dof,
         p_value=p_value,
         ruled_out=_ruled_out(surface, circuits, impossible),
-        notes=_notes(base, circuits),
+        notes=tuple(notes),
+        fit_on=fit_on,
+        split_note=split_note,
+        held_out=held_out,
+        qualification=qualification,
+        unresolved_shots=unresolved_shots,
     )
 
 
@@ -467,7 +652,11 @@ class _Surface:
         self.floors = floors
         reads = _grid(readout)
         peaks = [self.probs_at(np.full(len(reads), x), reads).max(axis=0) for x in gate_nodes]
-        self.supported = np.max(peaks, axis=0) > rounding
+        max_prob = np.max(peaks, axis=0)
+        self.proven_zero = max_prob <= 0.0
+        self.supported = max_prob > rounding
+        self.unresolved = (~self.proven_zero) & (~self.supported)
+        self.viable = ~self.proven_zero
 
     @classmethod
     def cached(cls, base: Profile, circuits: Sequence[PlannedCircuit]) -> _Surface:
@@ -845,7 +1034,9 @@ class _Fit:
             return True
         nuisance, _ = self.restricted(axis, held)
         point = _point(axis, held, np.array([nuisance]))
-        probs = np.where(self.surface.supported, self.surface.probs_at(*point)[0], 0.0)
+        probs = np.where(
+            self.surface.viable, np.maximum(self.surface.probs_at(*point)[0], 0.0), 0.0
+        )
         outcomes = _enumerated(probs, self.surface.slices, self.shots) or _Outcomes(
             self.draw(probs, np.random.default_rng(self.seed)),
             np.full(RESAMPLES, 1 / (1 + RESAMPLES)),
@@ -862,7 +1053,7 @@ class _Fit:
         return bool(outcomes.unlisted + outcomes.weights[extreme].sum() > 1 - LEVEL)
 
     def draw(self, probs: ByCell, rng: np.random.Generator) -> ByCellByDraw:
-        probs = np.where(self.surface.supported, probs, 0.0)
+        probs = np.where(self.surface.viable, np.maximum(probs, 0.0), 0.0)
         parts: list[np.ndarray] = []
         for part, shots in zip(self.surface.slices, self.shots, strict=True):
             cell = probs[part]
@@ -1718,6 +1909,92 @@ def _rounding(circuits: Sequence[PlannedCircuit]) -> ByCell:
 
 def _tvd(p: np.ndarray, q: np.ndarray) -> float:
     return 0.5 * float(np.abs(np.asarray(p) - np.asarray(q)).sum())
+
+
+def _log_loss(counts: np.ndarray, probs: np.ndarray, shots: int) -> float | None:
+    seen = counts > 0
+    if (probs[seen] <= 0.0).any():
+        return None
+    return -float(counts[seen] @ np.log(probs[seen])) / shots
+
+
+def _brier(frequencies: np.ndarray, probs: np.ndarray) -> float:
+    return float(1.0 - (2.0 * (frequencies @ probs) - (probs @ probs)))
+
+
+def _score_held_out(
+    profile: Profile,
+    base: Profile,
+    held_circuits: Sequence[Any],
+    gate: float | None,
+    readout: float | None,
+) -> HeldOutSummary:
+    as_given = _exact(profile, held_circuits, None, None)
+    fitted = _exact(base, held_circuits, gate, readout)
+    rounding = _rounding(held_circuits)
+    sizes = [2**c.width for c in held_circuits]
+    starts = np.cumsum([0, *sizes])
+    slices = [slice(int(a), int(b)) for a, b in zip(starts[:-1], starts[1:], strict=True)]
+    scored: list[HeldOutCircuit] = []
+    for c, part in zip(held_circuits, slices, strict=True):
+        vec = c.vector().astype(float)
+        freq = vec / c.shots
+        p_prof = np.maximum(as_given[part], 0.0)
+        p_fit = np.maximum(fitted[part], 0.0)
+        circuit_role = role(c.name)
+        assert circuit_role in ("test_near", "test_far")
+        scored.append(
+            HeldOutCircuit(
+                name=c.name,
+                role=circuit_role,
+                qubits=tuple(c.qubits),
+                shots=c.shots,
+                tvd_profile=_tvd(freq, p_prof),
+                tvd_fitted=_tvd(freq, p_fit),
+                log_loss_profile=_log_loss(vec, p_prof, c.shots),
+                log_loss_fitted=_log_loss(vec, p_fit, c.shots),
+                brier_profile=_brier(freq, p_prof),
+                brier_fitted=_brier(freq, p_fit),
+                impossible_shots=int(vec[p_fit <= 0.0].sum()),
+                unresolved_shots=int(vec[(p_fit > 0.0) & (p_fit <= rounding[part])].sum()),
+            )
+        )
+    total_shots = sum(c.shots for c in scored)
+    mean_tvd_profile = sum(c.shots * c.tvd_profile for c in scored) / total_shots
+    mean_tvd_fitted = sum(c.shots * c.tvd_fitted for c in scored) / total_shots
+    mean_brier_profile = sum(c.shots * c.brier_profile for c in scored) / total_shots
+    mean_brier_fitted = sum(c.shots * c.brier_fitted for c in scored) / total_shots
+    if any(c.log_loss_profile is None for c in scored):
+        mean_log_loss_profile: float | None = None
+    else:
+        mean_log_loss_profile = (
+            sum(c.shots * (c.log_loss_profile or 0.0) for c in scored) / total_shots
+        )
+    if any(c.log_loss_fitted is None for c in scored):
+        mean_log_loss_fitted: float | None = None
+    else:
+        mean_log_loss_fitted = (
+            sum(c.shots * (c.log_loss_fitted or 0.0) for c in scored) / total_shots
+        )
+    return HeldOutSummary(
+        circuits=tuple(scored),
+        mean_tvd_profile=mean_tvd_profile,
+        mean_tvd_fitted=mean_tvd_fitted,
+        mean_log_loss_profile=mean_log_loss_profile,
+        mean_log_loss_fitted=mean_log_loss_fitted,
+        mean_brier_profile=mean_brier_profile,
+        mean_brier_fitted=mean_brier_fitted,
+    )
+
+
+def _evidence_text(qualification: Qualification) -> str:
+    if qualification.device_type == "simulator":
+        return "simulated"
+    if qualification.evidence_class == "A":
+        return "class A (per-shot)"
+    if qualification.evidence_class == "B":
+        return "class B (recovered from provider frequencies)"
+    return "class C, descriptive only (intervals and p-value suppressed)"
 
 
 def _saved(estimate: ErrorFactor) -> dict[str, Any]:

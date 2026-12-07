@@ -22,6 +22,7 @@ from .compare import _duration, _wrap
 from .counts import outcome_probabilities, refuse_wide
 from .errors import CountsError, NoiseVaultError, did_you_mean, joined, plural, qubit_loci
 from .profile import iso_z, ref_on_day
+from .qualification import ClassBAttestation, EvidenceClass, Qualification, qualify_run
 from .reference import MAX_QUBITS
 from .suite import ideal_result, role
 
@@ -38,7 +39,7 @@ _DROPPABLE = ("fingerprint", "noise 95%", "age")
 
 Rule = Literal["log", "quadratic"]
 Choice = Literal["a", "b", "neither"]
-Outcome = Literal["tested", "identical", "ruled_out", "both_ruled_out", "unbounded"]
+Outcome = Literal["tested", "identical", "ruled_out", "both_ruled_out", "unbounded", "descriptive"]
 Reason = Literal["probe", "too_wide", "no_ideal_result"]
 # The most names that a "left out" line shows. A run of the deep circuit set leaves out 3 of
 # each kind.
@@ -49,9 +50,9 @@ _SHOWN_NAMES = 4
 class LeftOut:
     """A circuit of the counts that a result does not use, and the reason.
 
-    ``reason`` is "probe" (a ``probe`` circuit of the deep circuit set), "too_wide" (more qubits
-    than the reference simulator holds) or "no_ideal_result" (a probe circuit with no certain
-    result).
+    ``reason`` is "probe" for a ``probe`` circuit of the deep circuit set. It is "too_wide" for a
+    circuit above the simulator qubit limit, or "no_ideal_result" for a probe with no certain
+    result.
     """
 
     name: str
@@ -97,10 +98,19 @@ class Forecast:
     quadratic_score: float
     ruled_out: int
     excess: float
-    excess_noise_mean: float
-    excess_noise_95: float
-    p_value: float
+    excess_noise_mean: float | None
+    excess_noise_95: float | None
+    p_value: float | None
     left_out: tuple[LeftOut, ...] = ()
+    qualification: Qualification | None = None
+
+    @property
+    def evidence_class(self) -> EvidenceClass | None:
+        return None if self.qualification is None else self.qualification.evidence_class
+
+    @property
+    def _suppressed(self) -> bool:
+        return self.qualification is not None and self.qualification.suppress_inference
 
     @property
     def same_calibration(self) -> bool:
@@ -134,7 +144,7 @@ class Forecast:
         if not wanted:
             raise CountsError("select names no circuit", hint="give at least one circuit name")
         kept = [c for c in self.circuits if c.name in wanted]
-        return _total(self.profile, self.counts, kept)
+        return _total(self.profile, self.counts, kept, qualification=self.qualification)
 
     def summary(self, *, width: int = _WIDTH) -> str:
         """The scores as text, one row for each circuit and one row for the total."""
@@ -146,6 +156,8 @@ class Forecast:
             f" run {counts.run_at:%Y-%m-%d %H:%MZ} on {counts.backend}"
             f" {qubit_loci(_measured(self))}",
         ]
+        if self.qualification is not None and self.qualification.device_type == "qpu":
+            head.append(f"evidence {_evidence_text(self.qualification)}")
         lines = [part for text in head for part in _wrap(text, min(width, _WIDTH), "  ")]
         rows = [
             (c.name, str(c.shots), _number(c.log_score), _number(c.excess), str(c.ruled_out))
@@ -162,9 +174,21 @@ class Forecast:
         )
         titles = ("circuit", "shots", "log score", "excess", "ruled out")
         lines += ["", *_columns(titles, rows)]
-        if self.ruled_out:
+        if self._suppressed:
+            if self.ruled_out:
+                fit = (
+                    f"ruled out, {plural(self.ruled_out, 'shot')} have probability 0"
+                    " (hardware class C, p-value suppressed)"
+                )
+            else:
+                fit = (
+                    f"excess {_number(self.excess)}, descriptive only"
+                    " (hardware class C, p-value suppressed)"
+                )
+        elif self.ruled_out:
             fit = f"ruled out (p = 0), {plural(self.ruled_out, 'shot')} have probability 0"
         else:
+            assert self.excess_noise_95 is not None and self.p_value is not None
             fit = (
                 f"excess {_number(self.excess)}, shot noise {_number(self.excess_noise_95)}"
                 f" at 95% (p = {self.p_value:.2g})"
@@ -198,6 +222,8 @@ class Forecast:
             "excess_noise_95": self.excess_noise_95,
             "p_value": self.p_value,
             "draws": DRAWS,
+            "evidence_class": self.evidence_class,
+            "qualification": None if self.qualification is None else self.qualification.to_dict(),
             "circuits": [
                 {
                     "name": c.name,
@@ -219,11 +245,11 @@ class RuleTest:
     """The paired test of one scoring rule.
 
     ``difference`` is the mean score of model a minus the mean score of model b, per shot, and
-    ``standard_error`` is its standard error. ``outcome`` says why a value is None:
-    "identical" (the models give the same scores), "ruled_out" (one model gives a measured
-    shot probability 0), "both_ruled_out" or "unbounded" (the log rule only: one model gives
-    probability 0 to an outcome that the other model expects, so one more shot can change the
-    difference without limit).
+    ``standard_error`` is its standard error. ``outcome`` says why a value is None. "identical"
+    means both models give the same scores, and "ruled_out" or "both_ruled_out" marks probability
+    0 on a measured shot. "unbounded" applies to the log rule when one model gives probability 0
+    to an outcome that the other model expects. "descriptive" marks hardware Class C runs with
+    suppressed p-values.
     """
 
     rule: Rule
@@ -293,7 +319,12 @@ class PairedTest:
 
 
 def score(
-    profile: Profile, counts: MeasuredCounts, *, circuits: Iterable[str] | None = None
+    profile: Profile,
+    counts: MeasuredCounts,
+    *,
+    circuits: Iterable[str] | None = None,
+    attestation: ClassBAttestation | None = None,
+    qualification: Qualification | None = None,
 ) -> Forecast:
     """Score ``profile`` as a forecast of ``counts``, or of only the named ``circuits``.
 
@@ -301,9 +332,12 @@ def score(
     can run the circuits with it. The profile's ``unmodeled_error`` factors apply.
 
     With no ``circuits``, the score leaves out two kinds of circuits and records them in
-    ``Forecast.left_out``: the ``probe`` circuits of the deep circuit set (see
-    :func:`probe_report`), and each circuit on more qubits than the reference simulator holds.
+    ``Forecast.left_out``. Those are the ``probe`` circuits of the deep circuit set (see
+    :func:`probe_report`) and circuits wider than the reference simulator holds.
     Named ``circuits`` are scored as named, a probe circuit too.
+
+    Hardware Class C counts keep descriptive scores only and suppress multinomial p-values.
+    Simulated counts run normally.
 
     Raises CountsError for an unknown circuit name, for a circuit that the profile cannot
     simulate, and when the default selection leaves no circuit. A named circuit on more qubits
@@ -311,8 +345,9 @@ def score(
     """
     chosen, left_out = _chosen(counts, circuits)
     refuse_wide(chosen, "score can simulate")
+    qual = qualify_run(counts, attestation=attestation) if qualification is None else qualification
     forecasts = [_circuit(c, _probabilities(profile, c), c.vector()) for c in chosen]
-    return _total(profile, counts, forecasts, left_out)
+    return _total(profile, counts, forecasts, left_out, qualification=qual)
 
 
 def _total(
@@ -320,19 +355,29 @@ def _total(
     counts: MeasuredCounts,
     forecasts: Sequence[CircuitForecast],
     left_out: Sequence[LeftOut] = (),
+    *,
+    qualification: Qualification | None = None,
 ) -> Forecast:
     """The forecast of the circuits in ``forecasts``, with the shot-noise reference of its
     excess. The draws depend only on the counts and on these circuits."""
-    rng = np.random.default_rng(int(counts.sha256[7:23], 16))
-    noise = np.zeros(DRAWS)
-    for c in forecasts:
-        drawn = rng.multinomial(c.shots, _normalized(c.probabilities), size=DRAWS)
-        noise += c.shots * _excess(drawn, c.probabilities)
+    qual = qualify_run(counts) if qualification is None else qualification
     shots = sum(c.shots for c in forecasts)
-    noise /= shots
     ruled_out = sum(c.ruled_out for c in forecasts)
     excess = _mean([c.excess for c in forecasts], forecasts, shots)
-    p_value = 0.0 if ruled_out else float((1 + np.sum(noise >= excess)) / (1 + DRAWS))
+    if qual.suppress_inference:
+        excess_noise_mean: float | None = None
+        excess_noise_95: float | None = None
+        p_value: float | None = None
+    else:
+        rng = np.random.default_rng(int(counts.sha256[7:23], 16))
+        noise = np.zeros(DRAWS)
+        for c in forecasts:
+            drawn = rng.multinomial(c.shots, _normalized(c.probabilities), size=DRAWS)
+            noise += c.shots * _excess(drawn, c.probabilities)
+        noise /= shots
+        excess_noise_mean = float(noise.mean())
+        excess_noise_95 = float(np.percentile(noise, 95))
+        p_value = 0.0 if ruled_out else float((1 + np.sum(noise >= excess)) / (1 + DRAWS))
     return Forecast(
         profile=profile,
         counts=counts,
@@ -342,10 +387,11 @@ def _total(
         quadratic_score=_mean([c.quadratic_score for c in forecasts], forecasts, shots),
         ruled_out=ruled_out,
         excess=excess,
-        excess_noise_mean=float(noise.mean()),
-        excess_noise_95=float(np.percentile(noise, 95)),
+        excess_noise_mean=excess_noise_mean,
+        excess_noise_95=excess_noise_95,
         p_value=p_value,
         left_out=tuple(left_out),
+        qualification=qual,
     )
 
 
@@ -356,8 +402,8 @@ def paired(a: Forecast, b: Forecast) -> PairedTest:
     sum by its standard error. The two-sided p-value comes from the standard normal
     distribution. The variance of the difference in each circuit comes from the measured
     frequencies, plus a part for the outcomes that no shot showed. For the log rule, the test
-    first takes the rare outcomes of a circuit together as one outcome: the outcomes that no
-    shot showed and that each model expects less than one time.
+    first combines the rare outcomes of a circuit into one outcome. An outcome is rare when no
+    shot showed it and each model expects it under once.
 
     No test of this kind is safe against every possible device. A device can have an outcome
     that both models call almost impossible, with a very large score difference. The part for
@@ -380,6 +426,12 @@ def paired(a: Forecast, b: Forecast) -> PairedTest:
             f"the forecasts score different circuits, {joined(names_a)} and {joined(names_b)}",
             hint="give both forecasts the same circuits=",
         )
+    if a._suppressed or b._suppressed:
+        log_diff = None if a.ruled_out or b.ruled_out else _finite(a.log_score - b.log_score)
+        log = RuleTest("log", "descriptive", log_diff, None, None, None, "neither")
+        quad_diff = _finite(a.quadratic_score - b.quadratic_score)
+        quadratic = RuleTest("quadratic", "descriptive", quad_diff, None, None, None, "neither")
+        return PairedTest(a=a, b=b, log=log, quadratic=quadratic)
     measured = {c.name: c.vector() for c in a.counts.circuits if c.name in names_a}
     pairs = [
         (measured[x.name], x.probabilities, y.probabilities)
@@ -400,15 +452,19 @@ def ranking_dict(
     *,
     models: Sequence[Mapping[str, Any]] = (),
     paired: Sequence[Mapping[str, Any]] = (),
+    qualification: Qualification | None = None,
 ) -> dict[str, Any]:
     """The keys of ``Ranking.to_dict``. With no model, the output for counts with no circuit
     that the score simulates."""
+    qual = qualify_run(counts) if qualification is None else qualification
     return {
         "counts": counts.sha256,
         "source": counts.source,
         "backend": counts.backend,
         "run_at": iso_z(counts.run_at),
         "qubits": list(counts.qubits),
+        "evidence_class": qual.evidence_class,
+        "qualification": qual.to_dict(),
         "models": list(models),
         "paired": list(paired),
     }
@@ -430,14 +486,19 @@ class Ranking:
         """The text that ``nv score`` prints."""
         prose = min(width, _WIDTH)
         counts = self.models[0][1].counts
+        qual = self.models[0][1].qualification
         digest = counts.sha256.removeprefix("sha256:")[:12]
-        head = (
-            f"{counts.source} counts sha256:{digest}"
-            if counts_file is None
-            else f"counts {counts_file}, {counts.source}, sha256:{digest}",
+        head = [
+            (
+                f"{counts.source} counts sha256:{digest}"
+                if counts_file is None
+                else f"counts {counts_file}, {counts.source}, sha256:{digest}"
+            ),
             f"run {counts.run_at:%Y-%m-%d %H:%MZ} on {counts.backend},"
             f" {qubit_loci(_measured(self.models[0][1]))}",
-        )
+        ]
+        if qual is not None and qual.device_type == "qpu":
+            head.append(f"evidence {_evidence_text(qual)}")
         lines = [part for text in head for part in _wrap(text, prose, "  ")]
         lines += ["", *self._table(width)]
         lines += _left_out_lines(self.models[0][1].left_out, prose)
@@ -460,16 +521,26 @@ class Ranking:
                 {"best": best, "other": name, **test.to_dict()}
                 for (name, _), test in zip(self.models[1:], self.tests, strict=True)
             ],
+            qualification=self.models[0][1].qualification,
         )
 
     def _table(self, width: int) -> list[str]:
+        suppressed = any(f.excess_noise_95 is None for _, f in self.models)
         cells: dict[str, Callable[[str, Forecast], str]] = {
             "model": lambda name, f: name,
             "fingerprint": lambda name, f: f.profile.short_fingerprint,
             "age": lambda name, f: age_text(f),
             "log score": lambda name, f: _number(f.log_score),
             "excess": lambda name, f: _number(f.excess),
-            "noise 95%": lambda name, f: _number(f.excess_noise_95),
+            **(
+                {}
+                if suppressed
+                else {
+                    "noise 95%": lambda name, f: (
+                        "-" if f.excess_noise_95 is None else _number(f.excess_noise_95)
+                    )
+                }
+            ),
             "quadratic": lambda name, f: _number(f.quadratic_score),
         }
         if any(f.ruled_out for _, f in self.models):
@@ -503,9 +574,8 @@ def rank(models: Sequence[tuple[str, Forecast]]) -> Ranking:
 class ProbeQubit:
     """The wrong bits of one qubit in one probe circuit, as fractions of the shots.
 
-    A bit is wrong when it differs from ``ideal_bit``. ``baseline`` is the fraction of wrong bits
-    of the qubit in the ``readout`` circuit, or None when the counts have no such circuit with no
-    gate on the qubit.
+    A bit is wrong when it differs from ``ideal_bit``. ``baseline`` is the wrong-bit fraction of
+    the qubit in ``readout``. It is None when the counts have no gate-free ``readout`` circuit.
     """
 
     qubit: int
@@ -556,9 +626,8 @@ class Growth:
 
     ``ratios`` gives, for each qubit in ``qubits``, (wrong fraction minus baseline) of ``more``
     divided by the same of ``fewer``. A missing baseline counts as 0. A ratio is None when the
-    divisor is not above 0. With ``gates`` times more gates, a systematic rotation error gives a
-    ratio of about ``gates**2`` and an error with no direction about ``gates``, when the
-    fractions are small.
+    divisor is not above 0. With ``gates`` times more gates and small fractions, systematic error
+    gives about ``gates**2``. Unbiased error gives about ``gates``.
     """
 
     fewer: str
@@ -681,11 +750,10 @@ class ProbeReport:
 def probe_report(profile: Profile, counts: MeasuredCounts) -> ProbeReport | None:
     """The probe circuits of ``counts``, measured and forecast by ``profile``.
 
-    For each probe circuit (see :func:`noisevault.suite.role`), the report gives the measured
-    and the forecast probability of its ideal result, and the fraction of wrong bits of each
-    qubit. The circuit ``readout`` of the same counts gives the baseline of each qubit. For the
-    ``axis_*`` circuits, :class:`Growth` compares the circuit with the most gates and the one
-    with the fewest gates (the number after ``_d`` in the name).
+    For each probe circuit (see :func:`noisevault.suite.role`), the report gives the measured and
+    forecast ideal-result probability. It also gives the wrong-bit fraction of each qubit. The
+    circuit ``readout`` of the same counts gives the baseline of each qubit. For ``axis_*``
+    circuits, :class:`Growth` compares the deepest and shallowest circuits by the ``_d`` count.
 
     Returns None when the counts hold no probe circuit that the reference simulator can run.
     Raises CountsError for a probe circuit that the profile cannot simulate.
@@ -803,13 +871,23 @@ def rule_phrase(test: RuleTest, pair: PairedTest, a: str, b: str) -> str:
             "no test (one model gives probability 0 to an outcome that the other model"
             " expects), so the quadratic rule decides"
         )
+    if test.outcome == "descriptive":
+        if test.difference is None:
+            return "descriptive only (hardware class C, p-value suppressed)"
+        return (
+            f"mean difference {_number(test.difference)} per shot"
+            " (hardware class C, p-value suppressed)"
+        )
     if test.outcome == "identical":
         return "no difference (the models give the same scores)"
-    assert test.difference is not None and test.z is not None and test.p_value is not None
-    stats = (
-        f"z = {test.z:.2f}, p = {test.p_value:.2g},"
-        f" standard error {_number(test.standard_error or 0.0)}"
-    )
+    assert test.difference is not None and test.p_value is not None
+    if test.z is None:
+        stats = f"p = {test.p_value:.2g}, standard error {_number(test.standard_error or 0.0)}"
+    else:
+        stats = (
+            f"z = {test.z:.2f}, p = {test.p_value:.2g},"
+            f" standard error {_number(test.standard_error or 0.0)}"
+        )
     if test.better == "neither":
         return f"no difference at the 5% level ({stats})"
     winner, loser = (a, b) if test.better == "a" else (b, a)
@@ -962,13 +1040,15 @@ def rule_test(
     function, and a study can call it on probabilities that no profile gives.
 
     The variance of the score difference in a circuit has two parts. The first part comes from
-    the measured frequencies. The second part is for the outcomes that no shot showed: the
-    probability that they can have together, times the largest squared deviation of the score
-    difference among them. Without the second part, a rare outcome with a large score
-    difference gives no variance until a shot shows it, and the test rejects too often.
+    the measured frequencies. The second part covers outcomes that no shot showed. It multiplies
+    their upper probability bound by their largest squared score-difference deviation. Without
+    that part, an unseen rare outcome adds no variance and causes false rejections.
     """
     total, variance, scale, shots = 0.0, 0.0, 0.0, 0
+    raw_identical = True
     for measured, probs_a, probs_b in circuits:
+        if raw_identical:
+            raw_identical = _scores_identical(measured, probs_a, probs_b, rule_score)
         n = int(measured.sum())
         if group_rare:
             measured, probs_a, probs_b = _grouped(measured, probs_a, probs_b)
@@ -990,11 +1070,45 @@ def rule_test(
         shots += n
     error = math.sqrt(variance)
     if error <= 1e-12 * scale:
-        return RuleTest(rule, "identical", 0.0, 0.0, None, None, "neither")
+        if abs(total) <= 1e-12 * scale:
+            if raw_identical:
+                return RuleTest(rule, "identical", 0.0, 0.0, None, None, "neither")
+            return RuleTest(rule, "tested", 0.0, 0.0, 0.0, 1.0, "neither")
+        better = "a" if total > 0 else "b"
+        return RuleTest(rule, "tested", total / shots, 0.0, None, 0.0, better)
     z = total / error
     p_value = math.erfc(abs(z) / math.sqrt(2))
-    better: Choice = "neither" if p_value >= LEVEL else "a" if z > 0 else "b"
+    better = "neither" if p_value >= LEVEL else "a" if z > 0 else "b"
     return RuleTest(rule, "tested", total / shots, error / shots, z, p_value, better)
+
+
+def _scores_identical(
+    measured: np.ndarray,
+    probs_a: np.ndarray,
+    probs_b: np.ndarray,
+    rule_score: Callable[[np.ndarray], np.ndarray],
+) -> bool:
+    active = (measured > 0) | (probs_a > 0) | (probs_b > 0)
+    if not active.any():
+        return True
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sa = rule_score(probs_a)[active]
+        sb = rule_score(probs_b)[active]
+        diff = sa - sb
+    if not np.all(np.isfinite(diff)):
+        return False
+    ref = max(1.0, float(np.max(np.abs(sa))), float(np.max(np.abs(sb))))
+    return bool(float(np.max(np.abs(diff))) <= 1e-12 * ref)
+
+
+def _evidence_text(qualification: Qualification) -> str:
+    if qualification.device_type == "simulator":
+        return "simulated"
+    if qualification.evidence_class == "A":
+        return "class A (per-shot)"
+    if qualification.evidence_class == "B":
+        return "class B (recovered from provider frequencies)"
+    return "class C, descriptive only (p-values suppressed)"
 
 
 def _grouped(

@@ -1,6 +1,44 @@
 {
  "realism_table": "1",
  "note": "Factors multiply the profile's error rates, so x2 means about twice the errors. On these qubits, the factors absorb crosstalk, leakage, coherent error and idle error beyond T1 and T2. The profile from -o applies the factors to every qubit.",
+ "summary": {
+  "count_1_vendors": 0,
+  "count_1_vendor_names": [],
+  "count_2_vendors": 0,
+  "count_2_vendor_names": [],
+  "count_2_devices": 0,
+  "count_2_technologies": 0,
+  "distinct_dates": 4,
+  "distinct_runs": 4,
+  "distinct_devices": 3,
+  "distinct_vendors": 3,
+  "per_device": {
+   "google_weber": {
+    "attempted": 1,
+    "acquired": 1,
+    "qualified": 0,
+    "spare": 0,
+    "distinct_dates": 1,
+    "distinct_runs": 1
+   },
+   "ibm_kingston": {
+    "attempted": 2,
+    "acquired": 2,
+    "qualified": 0,
+    "spare": 0,
+    "distinct_dates": 2,
+    "distinct_runs": 2
+   },
+   "quantinuum_h1-1": {
+    "attempted": 1,
+    "acquired": 1,
+    "qualified": 0,
+    "spare": 0,
+    "distinct_dates": 1,
+    "distinct_runs": 1
+   }
+  }
+ },
  "rows": [
   {
    "device": "google_weber",
@@ -13,6 +51,8 @@
     "gates": 1.1,
     "readout": 1.5
    },
+   "scheduled_role": "scheduled",
+   "replaces_date": null,
    "calibration": {
     "id": "google_weber",
     "fingerprint": "3fe01c42646625b4d85f812438ce023c0013202f87b6cfd9e9d1fd8c888054be",
@@ -25,23 +65,42 @@
     13
    ],
    "shots": 16000,
+   "fit_on": "all",
+   "split_note": "no held-out split",
    "gates": {
     "factor": 1.14043,
-    "low": 1.04414,
-    "high": 1.24227,
+    "low": 1.04993,
+    "high": 1.24439,
     "bound": null
    },
    "readout": {
     "factor": 1.48539,
-    "low": 1.3899,
+    "low": 1.38805,
     "high": 1.58445,
     "bound": null
    },
-   "p_value": 0.209476,
+   "tvd_profile": 0.0293052,
+   "tvd_fitted": 0.00968035,
+   "held_out": null,
+   "p_value": 0.204489,
    "dispersion": 1.0,
    "deviance": 36.383,
    "dof": 38,
-   "counts": "sha256:37640b6e6a6f0f20c488698025a13e79b5ec6964fdd3290d976acb50468cf565"
+   "impossible_shots": 0,
+   "unresolved_shots": 0,
+   "counts": "sha256:a8df042e0b555da3b7d8c0024af2123f5702ad2967676024b15fc35594c5f4b3",
+   "run_counts": "sha256:a8df042e0b555da3b7d8c0024af2123f5702ad2967676024b15fc35594c5f4b3",
+   "count_origin": "per_shot",
+   "evidence_class": "A",
+   "route": "local_simulator",
+   "device_type": "simulator",
+   "calibration_binding": "bound",
+   "completion": "complete",
+   "split_valid": false,
+   "interval_eligible": false,
+   "ineligible_reasons": [
+    "no_held_out_split"
+   ]
   },
   {
    "device": "ibm_kingston",
@@ -54,6 +113,8 @@
     "gates": 1.6,
     "readout": 1.2
    },
+   "scheduled_role": "scheduled",
+   "replaces_date": null,
    "calibration": {
     "id": "ibm_kingston",
     "fingerprint": "609c845ed93458cb1f3999275b0925f6c2731a5fadb581c6d2adc6f2c81f13b4",
@@ -66,6 +127,8 @@
     151
    ],
    "shots": 16000,
+   "fit_on": "all",
+   "split_note": "no held-out split",
    "gates": {
     "factor": 1.9451,
     "low": 1.58622,
@@ -78,11 +141,28 @@
     "high": 1.39341,
     "bound": null
    },
-   "p_value": 0.508728,
+   "tvd_profile": 0.012995,
+   "tvd_fitted": 0.00756854,
+   "held_out": null,
+   "p_value": 0.518703,
    "dispersion": 1.0,
    "deviance": 29.5081,
    "dof": 38,
-   "counts": "sha256:b1e2d80aedb9014e604e22d9cc06974b88dc54f0d38a8a87954695b980c05efa"
+   "impossible_shots": 0,
+   "unresolved_shots": 0,
+   "counts": "sha256:80ea5191eed0cc42863c7e87b30b8e1aa08fe35dbf1c977dc99493d4bbe2de8c",
+   "run_counts": "sha256:80ea5191eed0cc42863c7e87b30b8e1aa08fe35dbf1c977dc99493d4bbe2de8c",
+   "count_origin": "per_shot",
+   "evidence_class": "A",
+   "route": "local_simulator",
+   "device_type": "simulator",
+   "calibration_binding": "bound",
+   "completion": "complete",
+   "split_valid": false,
+   "interval_eligible": false,
+   "ineligible_reasons": [
+    "no_held_out_split"
+   ]
   },
   {
    "device": "ibm_kingston",
@@ -95,6 +175,8 @@
     "gates": 2.2,
     "readout": 1.3
    },
+   "scheduled_role": "scheduled",
+   "replaces_date": null,
    "calibration": {
     "id": "ibm_kingston",
     "fingerprint": "609c845ed93458cb1f3999275b0925f6c2731a5fadb581c6d2adc6f2c81f13b4",
@@ -107,23 +189,42 @@
     151
    ],
    "shots": 16000,
+   "fit_on": "all",
+   "split_note": "no held-out split",
    "gates": {
     "factor": 2.26856,
-    "low": 1.86246,
+    "low": 1.85513,
     "high": 2.73018,
     "bound": null
    },
    "readout": {
     "factor": 1.38501,
-    "low": 1.20654,
+    "low": 1.19804,
     "high": 1.57659,
     "bound": null
    },
-   "p_value": 0.199501,
+   "tvd_profile": 0.016201,
+   "tvd_fitted": 0.00866889,
+   "held_out": null,
+   "p_value": 0.219451,
    "dispersion": 1.0,
    "deviance": 37.2312,
    "dof": 38,
-   "counts": "sha256:8a85b293d4d25041cc8dfcf77b99346416c08301ccf018abeeaf474b69e85420"
+   "impossible_shots": 0,
+   "unresolved_shots": 0,
+   "counts": "sha256:713c8cbf4e02e53966bc51609451a3e1ef8cec7b68b9e46336b57e556ae6317c",
+   "run_counts": "sha256:713c8cbf4e02e53966bc51609451a3e1ef8cec7b68b9e46336b57e556ae6317c",
+   "count_origin": "per_shot",
+   "evidence_class": "A",
+   "route": "local_simulator",
+   "device_type": "simulator",
+   "calibration_binding": "bound",
+   "completion": "complete",
+   "split_valid": false,
+   "interval_eligible": false,
+   "ineligible_reasons": [
+    "no_held_out_split"
+   ]
   },
   {
    "device": "quantinuum_h1-1",
@@ -136,6 +237,8 @@
     "gates": 1.3,
     "readout": 1.0
    },
+   "scheduled_role": "scheduled",
+   "replaces_date": null,
    "calibration": {
     "id": "quantinuum_h1-1",
     "fingerprint": "65b13386e214ea8515bc9bd9ac2eeeb5ab26464ea7fc0a8b85d3cb7ac3b7b04c",
@@ -148,23 +251,42 @@
     3
    ],
    "shots": 16000,
+   "fit_on": "all",
+   "split_note": "no held-out split",
    "gates": {
     "factor": 1.26339,
-    "low": 0.85413,
+    "low": 0.847468,
     "high": 1.7397,
     "bound": null
    },
    "readout": {
     "factor": 1.10836,
     "low": 0.873518,
-    "high": 1.3883,
+    "high": 1.37903,
     "bound": null
    },
-   "p_value": 0.0698254,
+   "tvd_profile": 0.00708877,
+   "tvd_fitted": 0.00646372,
+   "held_out": null,
+   "p_value": 0.0349127,
    "dispersion": 1.05395,
    "deviance": 40.0502,
    "dof": 38,
-   "counts": "sha256:7f9c9857e7f7a7479d021f6357514ac3c43c7f74c5029c4efffbdc3373abc718"
+   "impossible_shots": 0,
+   "unresolved_shots": 0,
+   "counts": "sha256:d7c14e3eaf1ad0d66a7003177888eccd2757135764856a32ad40ef60021ad87a",
+   "run_counts": "sha256:d7c14e3eaf1ad0d66a7003177888eccd2757135764856a32ad40ef60021ad87a",
+   "count_origin": "per_shot",
+   "evidence_class": "A",
+   "route": "local_simulator",
+   "device_type": "simulator",
+   "calibration_binding": "bound",
+   "completion": "complete",
+   "split_valid": false,
+   "interval_eligible": false,
+   "ineligible_reasons": [
+    "no_held_out_split"
+   ]
   }
  ]
 }

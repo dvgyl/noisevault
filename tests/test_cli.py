@@ -2186,7 +2186,17 @@ def _layout(lines: list[str]) -> None:
         assert row.endswith("  beyond noise") == (not impossible and fitted > noise), row
     block = lines[end + 1 :]
     block = block[: block.index("")] if "" in block else block
-    labels = {"gate errors", "readout errors", "fit", "next", "note", ""}
+    labels = {
+        "gate errors",
+        "readout errors",
+        "fit",
+        "evidence",
+        "split",
+        "held-out",
+        "next",
+        "note",
+        "",
+    }
     assert all(line[:16].rstrip() in labels and line[16] != " " for line in block), block
     factors = [line[16:] for line in block if line[:16].rstrip().endswith("errors")]
     fitted_any = any(value.startswith("x") for value in factors)
@@ -2249,7 +2259,17 @@ def test_a_narrow_terminal_gets_compare_lines_that_fit_and_break_between_words(
     assert flagged == [row.split()[0] for row in wide if row.endswith("  beyond noise")]
     block = lines[lines.index("", head) + 1 :]
     block = block[: block.index("")] if "" in block else block
-    labels = {"gate errors", "readout errors", "fit", "next", "note", ""}
+    labels = {
+        "gate errors",
+        "readout errors",
+        "fit",
+        "evidence",
+        "split",
+        "held-out",
+        "next",
+        "note",
+        "",
+    }
     assert all(line[:16].rstrip() in labels and line[16] != " " for line in block), block
 
 
@@ -2259,8 +2279,67 @@ def test_compare_prints_the_ref_the_table_header_and_each_label_in_bold(monkeypa
     styled = runner.invoke(app, args, env={"COLUMNS": "80", "FORCE_COLOR": "1"}).stdout
     lines = _unstyled(styled).splitlines()
     bold = re.findall(r"\x1b\[1m(.*?)\x1b\[0m", styled)
-    assert bold == [KINGSTON, lines[4], "gate errors", "readout errors", "fit"]
+    assert bold == [KINGSTON, lines[4], "gate errors", "readout errors", "fit", "evidence", "split"]
     assert all(line == line.rstrip() for line in lines)
+
+
+def test_compare_cli_suppresses_class_c_intervals_and_reports_suite_held_out(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from noisevault.counts import load_counts
+    from noisevault.suite import suite
+
+    raw = load_counts(ROOT / EXAMPLE).to_dict()
+    raw["source"] = "hardware"
+    raw["execution"]["client"] = "unknown-runner 0.1"
+    raw["execution"]["options"] = {}
+    hw_c = tmp_path / "hw_c.counts.json"
+    hw_c.write_text(json.dumps(raw), encoding="utf-8")
+
+    text_res = _compare([KINGSTON, str(hw_c)], tmp_path, monkeypatch)
+    assert text_res.exit_code == 0, text_res.output
+    plain = _unstyled(text_res.stdout)
+    assert "descriptive only (hardware class C)" in plain
+    assert "class C, descriptive only" in plain
+    assert "95% interval" not in plain
+    assert "noise TVD 95%" not in plain
+
+    json_res = _compare([KINGSTON, str(hw_c), "--json"], tmp_path, monkeypatch)
+    assert json_res.exit_code == 0, json_res.output
+    payload = _strict_json(json_res.stdout)
+    assert payload["p_value"] is None
+    assert payload["gates"]["low"] is None and payload["gates"]["high"] is None
+    assert payload["qualification"]["evidence_class"] == "C"
+
+    save_res = _compare([KINGSTON, str(hw_c), "-o", "out.json"], tmp_path, monkeypatch)
+    assert save_res.exit_code == 1
+    assert "hardware class C" in save_res.stderr
+    assert not (tmp_path / "out.json").exists()
+
+    device = Profile.uniform(
+        "suite-cli",
+        technology="superconducting",
+        num_qubits=2,
+        one_qubit_error=0.002,
+        two_qubit_error=0.02,
+        readout_error=0.02,
+        one_qubit_ns=30,
+        two_qubit_ns=60,
+        connectivity=[(0, 1)],
+    )
+    truth = device.model_copy(
+        update={"unmodeled_error": {"gates": {"factor": 1.8}, "readout": {"factor": 1.3}}}
+    )
+    device.save(tmp_path / "suite.json")
+    simulate(truth, suite(device), shots=1000, seed=1, run_at=_RUN_AT).save(
+        tmp_path / "suite.counts.json"
+    )
+    suite_res = _compare(["suite.json", "suite.counts.json"], tmp_path, monkeypatch)
+    assert suite_res.exit_code == 0, suite_res.output
+    suite_lines = _unstyled(suite_res.stdout).splitlines()
+    _layout(suite_lines)
+    assert any(line.startswith("split           train fit") for line in suite_lines)
+    assert any(line.startswith("held-out        profile TVD ") for line in suite_lines)
 
 
 def _pair(folder: Path) -> tuple[str, str]:

@@ -1260,7 +1260,17 @@ def layout(result: Comparison) -> list[str]:
         assert row.endswith("  beyond noise") == (not impossible and fitted > noise), row
     block = lines[table_end + 1 :]
     block = block[: block.index("")] if "" in block else block
-    labels = {"gate errors", "readout errors", "fit", "next", "note", ""}
+    labels = {
+        "gate errors",
+        "readout errors",
+        "fit",
+        "evidence",
+        "split",
+        "held-out",
+        "next",
+        "note",
+        "",
+    }
     assert all(line[:16].rstrip() in labels and line[16] != " " for line in block), block
     fitted = isinstance(result.gates, ErrorFactor) or isinstance(result.readout, ErrorFactor)
     assert (lines[-3:] == list(fit.NOTE)) == fitted
@@ -1344,11 +1354,13 @@ def test_factors_the_counts_do_not_identify_print_no_note() -> None:
     lines = layout(compare(profile, counts))
     assert lines[0] == f"toy nv:{profile.fingerprint[:12]} on qubit 0"
     assert lines[2] == "run 2026-10-01 12:00Z, calibration age unknown (the profile has no date)"
-    assert lines[-6:] == [
+    assert lines[-8:] == [
         "gate errors     not identified",
         "readout errors  not identified",
         "                gate error and readout error move these counts the same way",
         "fit             not testable (no degrees of freedom left after fitting)",
+        "evidence        simulated",
+        "split           no held-out split",
         "next            add a circuit with no gates, which only readout error moves.",
         "                The circuits from noisevault.counts.plan() include one.",
     ]
@@ -1374,7 +1386,10 @@ def test_a_saved_interval_keeps_the_digits_that_tell_its_values_apart() -> None:
 def fit_lines(result: Comparison) -> list[str]:
     lines = layout(result)
     start = next(i for i, line in enumerate(lines) if line.startswith("fit "))
-    return [line[16:] for line in lines[start : lines.index("", start)]]
+    end = start + 1
+    while end < len(lines) and lines[end].startswith(" " * 16):
+        end += 1
+    return [line[16:] for line in lines[start:end]]
 
 
 UNREACHED = "no factors from 0.05 to 20 give the measured frequencies"
@@ -1472,6 +1487,166 @@ def test_an_omitted_effect_is_named_in_the_notes_and_the_summary() -> None:
     lines = layout(result)
     start = next(i for i, line in enumerate(lines) if line.startswith("note "))
     assert " ".join(line[16:] for line in lines[start : start + 2]) == note
+
+
+def test_sol_case_unresolved_tiny_probability_is_not_called_impossible() -> None:
+    profile = Profile.model_validate(
+        {
+            "noisevault": "1.0",
+            "device": {"name": "sol-noiseless", "technology": "trapped_ion", "num_qubits": 1},
+            "connectivity": "all_to_all",
+            "gates": {"rx": {"avg_infidelity": 0.0}},
+            "readout": {"error": 0.0},
+        }
+    )
+    ops = (Op("rx", (0,), (4e-8,)),)
+    counts = written(profile, [("rx_tiny", ops, {"0": 999, "1": 1})])
+    surface = fit._Surface.cached(profile, counts.circuits)
+    assert list(surface.proven_zero) == [False, False]
+    assert list(surface.supported) == [True, False]
+    assert list(surface.unresolved) == [False, True]
+
+    result = compare(profile, counts)
+    assert result.impossible_shots == 0
+    assert result.unresolved_shots == 1
+    assert result.ruled_out == ()
+    assert math.isfinite(result.deviance)
+    assert result.p_value is not None and result.p_value > 0
+    text = str(result)
+    assert "ruled out (p = 0)" not in text
+    assert "probability 0" not in text
+    assert "unresolved probability range" in text
+
+    exact = fit._exact(profile, counts.circuits, None, None)
+    assert exact[1] > 0.0
+    rng_probs = np.where(surface.viable, np.maximum(exact, 0.0), 0.0)
+    assert rng_probs[1] == pytest.approx(4e-16, rel=1e-6)
+
+
+def test_suite_counts_fit_train_only_and_score_held_out_separately() -> None:
+    from noisevault.suite import role, suite
+
+    profile = Profile.uniform(
+        "suite-pair",
+        technology="superconducting",
+        num_qubits=2,
+        one_qubit_error=0.002,
+        two_qubit_error=0.02,
+        readout_error=0.02,
+        one_qubit_ns=30,
+        two_qubit_ns=60,
+        connectivity=[(0, 1)],
+    )
+    truth = scaled(profile, 2.0, 1.5)
+    full = simulate(truth, suite(profile), shots=2000, seed=5, run_at=RUN_AT)
+    train_only = full.select([c.name for c in full.circuits if role(c.name) == "train"])
+
+    res_full = compare(profile, full)
+    res_train = compare(profile, train_only)
+
+    assert res_full.fit_on == "train"
+    assert res_full.split_note is None
+    assert [c.name for c in res_full.circuits] == [c.name for c in train_only.circuits]
+    assert res_full.gates == res_train.gates
+    assert res_full.readout == res_train.readout
+    assert res_full.p_value == res_train.p_value
+    assert res_full.deviance == pytest.approx(res_train.deviance)
+    assert res_full.dof == res_train.dof
+
+    assert res_full.held_out is not None
+    expected_held = [c.name for c in full.circuits if role(c.name) in ("test_near", "test_far")]
+    assert [c.name for c in res_full.held_out.circuits] == expected_held
+    assert all(c.role in ("test_near", "test_far") for c in res_full.held_out.circuits)
+    assert res_full.held_out.mean_tvd_fitted < res_full.held_out.mean_tvd_profile
+    assert res_full.held_out.mean_brier_fitted < res_full.held_out.mean_brier_profile
+
+    edited = full.to_dict()
+    for c in edited["circuits"]:
+        if role(c["name"]) in ("test_near", "test_far"):
+            c["counts"] = {"00": c["shots"]}
+    res_edited = compare(profile, MeasuredCounts.model_validate(edited))
+    assert res_edited.gates == res_full.gates
+    assert res_edited.readout == res_full.readout
+    assert res_edited.p_value == res_full.p_value
+    assert res_edited.held_out is not None
+    assert res_edited.held_out.mean_tvd_fitted != pytest.approx(res_full.held_out.mean_tvd_fitted)
+
+    lines = layout(res_full)
+    assert any(line.startswith("split           train fit") for line in lines)
+    assert any(line.startswith("held-out        profile TVD ") for line in lines)
+
+
+def test_hardware_class_c_suppresses_intervals_and_p_value_while_simulator_runs_normally() -> None:
+    kingston = nv.load(KINGSTON)
+    sim_counts = load_counts(EXAMPLE)
+    sim_res = compare(kingston, sim_counts)
+    assert sim_res.qualification is not None
+    assert sim_res.qualification.device_type == "simulator"
+    assert sim_res.qualification.suppress_inference is False
+    assert isinstance(sim_res.gates, ErrorFactor) and sim_res.gates.low is not None
+    assert sim_res.p_value is not None
+
+    hw_data = sim_counts.to_dict()
+    hw_data["source"] = "hardware"
+    hw_data["execution"]["client"] = "unknown-runner 0.1"
+    hw_data["execution"]["options"] = {}
+    hw_c = MeasuredCounts.model_validate(hw_data)
+    res_c = compare(kingston, hw_c)
+
+    assert res_c.qualification is not None
+    assert res_c.qualification.device_type == "qpu"
+    assert res_c.qualification.evidence_class == "C"
+    assert res_c.qualification.suppress_inference is True
+    assert isinstance(res_c.gates, ErrorFactor)
+    assert res_c.gates.factor == pytest.approx(sim_res.gates.factor, rel=1e-6)
+    assert (res_c.gates.low, res_c.gates.high, res_c.gates.bound) == (None, None, None)
+    assert isinstance(res_c.readout, ErrorFactor)
+    assert (res_c.readout.low, res_c.readout.high, res_c.readout.bound) == (None, None, None)
+    assert res_c.p_value is None
+
+    text = str(res_c)
+    assert "descriptive only (hardware class C)" in text
+    assert "class C, descriptive only" in text
+    assert "noise TVD 95%" not in text
+    assert "beyond noise" not in text
+    with pytest.raises(NoiseVaultError, match="hardware class C"):
+        res_c.fitted_profile()
+
+    hw_a_data = sim_counts.to_dict()
+    hw_a_data["source"] = "hardware"
+    hw_a_data["execution"]["client"] = "qiskit-ibm-runtime 0.49.0 SamplerV2, qiskit 2.5.2"
+    hw_a_data["execution"]["options"] = {}
+    res_a = compare(kingston, MeasuredCounts.model_validate(hw_a_data))
+    assert res_a.qualification is not None and res_a.qualification.evidence_class == "A"
+    assert isinstance(res_a.gates, ErrorFactor) and res_a.gates.low is not None
+    assert res_a.p_value is not None
+    assert "evidence        class A (per-shot)" in str(res_a)
+
+
+def test_suite_counts_with_wide_clifford_held_out_still_fit_train_and_score_simulatable() -> None:
+    from noisevault.suite import suite
+
+    kingston = nv.load(KINGSTON)
+    circuits = [c for c in suite(kingston) if len(c.qubits) <= 4]
+    sim = simulate(kingston, circuits, shots=200, seed=7, run_at=RUN_AT)
+    data = sim.to_dict()
+    wide_qubits = [
+        q for q in range(kingston.device.num_qubits) if not kingston.table.qubit(q).disabled
+    ][:20]
+    data["circuits"].append(
+        {
+            "name": "clifford_n20_d4",
+            "qubits": wide_qubits,
+            "ops": [],
+            "shots": 200,
+            "counts": {"0" * 20: 200},
+        }
+    )
+    res = compare(kingston, MeasuredCounts.model_validate(data))
+    assert res.fit_on == "train"
+    assert res.held_out is not None
+    assert "clifford_n20_d4" not in [c.name for c in res.held_out.circuits]
+    assert len(res.held_out.circuits) >= 2
 
 
 if __name__ == "__main__":

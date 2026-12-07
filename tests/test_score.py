@@ -18,7 +18,17 @@ from noisevault.counts import MeasuredCounts, PlannedCircuit, load_counts, plan,
 from noisevault.errors import CountsError
 from noisevault.profile import Profile
 from noisevault.reference import Op, probabilities
-from noisevault.score import LeftOut, _grouped, age_text, paired, probe_report, rank, score
+from noisevault.score import (
+    LeftOut,
+    _grouped,
+    age_text,
+    paired,
+    probe_report,
+    rank,
+    rule_phrase,
+    rule_test,
+    score,
+)
 from noisevault.suite import role, suite
 
 KINGSTON = "ibm_kingston@2026-04-15"
@@ -960,3 +970,101 @@ def test_nv_score_floor_gives_the_probe_forecast_of_the_floored_profile(tmp_path
     wrong = expected.circuits[0].wrong_bits[0].forecast
     assert second["circuits"][0]["wrong_bits"][0]["forecast"] == pytest.approx(wrong)
     assert first["circuits"][0]["wrong_bits"][0]["forecast"] != pytest.approx(wrong)
+
+
+def test_hardware_class_c_suppresses_score_p_value_and_paired_inference(tmp_path: Path) -> None:
+    kingston = nv.load(KINGSTON)
+    sim_counts = kingston_counts(shots=500)
+    sim_forecast = score(kingston, sim_counts)
+    assert sim_forecast.evidence_class == "A"
+    assert sim_forecast.p_value is not None and sim_forecast.excess_noise_95 is not None
+
+    hw_c_data = sim_counts.to_dict()
+    hw_c_data["source"] = "hardware"
+    hw_c_data["execution"]["client"] = "unknown-runner 0.1"
+    hw_c_data["execution"]["options"] = {}
+    hw_c = MeasuredCounts.model_validate(hw_c_data)
+
+    fc = score(kingston, hw_c)
+    assert fc.evidence_class == "C"
+    assert fc.qualification is not None and fc.qualification.suppress_inference is True
+    assert fc.p_value is None
+    assert fc.excess_noise_mean is None
+    assert fc.excess_noise_95 is None
+    assert math.isfinite(fc.log_score) and math.isfinite(fc.quadratic_score)
+    assert "hardware class C, p-value suppressed" in fc.summary()
+    assert "evidence class C, descriptive only" in fc.summary()
+    assert fc.select([fc.circuits[0].name]).p_value is None
+
+    truth_fc = score(scaled(kingston, 1.8, 1.3), hw_c)
+    pair = paired(truth_fc, fc)
+    assert pair.log.outcome == "descriptive" and pair.log.p_value is None and pair.log.z is None
+    assert pair.quadratic.outcome == "descriptive" and pair.quadratic.p_value is None
+    assert pair.better == "neither"
+    assert "hardware class C, p-value suppressed" in pair.summary()
+    json.dumps(pair.to_dict(), allow_nan=False)
+
+    saved = hw_c.save(tmp_path / "hw_c.counts.json")
+    truth_path = scaled(kingston, 1.8, 1.3).save(tmp_path / "truth.json")
+    cli_text = runner.invoke(
+        app, ["score", KINGSTON, str(truth_path), str(saved)], env={"COLUMNS": "120"}
+    )
+    cli_json = runner.invoke(app, ["score", KINGSTON, str(truth_path), str(saved), "--json"])
+    assert cli_text.exit_code == cli_json.exit_code == 0, cli_text.output
+    assert "evidence class C, descriptive only" in cli_text.stdout
+    assert "noise 95%" not in cli_text.stdout
+    assert "hardware class C, p-value suppressed" in cli_text.stdout
+    payload = json.loads(cli_json.stdout)
+    assert payload["evidence_class"] == "C"
+    assert all(m["p_value"] is None and m["excess_noise_95"] is None for m in payload["models"])
+    assert payload["paired"][0]["log"]["p_value"] is None
+
+
+def test_hardware_class_a_prints_evidence_class_and_keeps_p_values(tmp_path: Path) -> None:
+    kingston = nv.load(KINGSTON)
+    hw_a_data = kingston_counts(shots=500).to_dict()
+    hw_a_data["source"] = "hardware"
+    hw_a_data["execution"]["client"] = "qiskit-ibm-runtime 0.49.0 SamplerV2, qiskit 2.5.2"
+    hw_a_data["execution"]["options"] = {}
+    hw_a = MeasuredCounts.model_validate(hw_a_data)
+    fc = score(kingston, hw_a)
+    assert fc.evidence_class == "A" and fc.p_value is not None
+    assert "evidence class A (per-shot)" in fc.summary()
+    saved = hw_a.save(tmp_path / "hw_a.counts.json")
+    cli_text = runner.invoke(app, ["score", KINGSTON, str(saved)], env={"COLUMNS": "120"})
+    assert cli_text.exit_code == 0, cli_text.output
+    assert "evidence class A (per-shot)" in cli_text.stdout
+    assert "noise 95%" in cli_text.stdout
+
+
+def test_rule_test_narrower_identical_check_separates_constant_shift_and_grouped_rare() -> None:
+    measured = np.array([50, 50])
+    probs_a = np.array([0.5, 0.5])
+    probs_b = np.array([0.25, 0.25])
+    shift = rule_test("log", [(measured, probs_a, probs_b)], np.log, group_rare=False)
+    assert shift.outcome == "tested"
+    assert shift.difference == pytest.approx(math.log(2.0), rel=1e-12)
+    assert shift.standard_error == 0.0
+    assert shift.z is None
+    assert shift.p_value == 0.0
+    assert shift.better == "a"
+    json.dumps(shift.to_dict(), allow_nan=False)
+
+    shift_b = rule_test("log", [(measured, probs_b, probs_a)], np.log, group_rare=False)
+    assert shift_b.outcome == "tested" and shift_b.better == "b" and shift_b.z is None
+    dummy = paired(
+        score(one_qubit(0.1), written(one_qubit(0.1), [("r", {"0": 10})])),
+        score(one_qubit(0.1), written(one_qubit(0.1), [("r", {"0": 10})])),
+    )
+    phrase = rule_phrase(shift_b, dummy, "model_a", "model_b")
+    assert "model_b is better by" in phrase and "p = 0" in phrase
+
+    rare_a = np.array([0.99, 0.009, 0.001])
+    rare_b = np.array([0.99, 0.001, 0.009])
+    grouped_res = rule_test(
+        "log", [(np.array([100, 0, 0]), rare_a, rare_b)], np.log, group_rare=True
+    )
+    assert grouped_res.outcome == "tested"
+    assert grouped_res.difference == 0.0
+    assert grouped_res.p_value == 1.0
+    assert grouped_res.better == "neither"

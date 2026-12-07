@@ -9,5 +9,7 @@ gate errors     not identified
 readout errors  not identified
                 gate error and readout error move these counts the same way
 fit             not testable (no degrees of freedom left after fitting)
+evidence        simulated
+split           no held-out split
 next            add a circuit with no gates, which only readout error moves.
                 The circuits from noisevault.counts.plan() include one.

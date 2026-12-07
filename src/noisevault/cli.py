@@ -1459,6 +1459,11 @@ def score(
             if ranking is not None:
                 for line in ranking.summary(counts_file=counts, width=out.width).splitlines():
                     out.print(Text(line), soft_wrap=True)
+            elif measured.source == "hardware":
+                from .qualification import qualify_run
+                from .score import _evidence_text
+
+                out.print(Text(f"evidence {_evidence_text(qualify_run(measured))}"), soft_wrap=True)
             if probes is not None:
                 out.print()
                 for line in probes.summary(best, width=out.width).splitlines():
