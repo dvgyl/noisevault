@@ -19,8 +19,10 @@ from typing import Any
 import numpy as np
 import pytest
 from conftest import deeper_than_the_parser_takes
+from pydantic import ValidationError
 
 from noisevault.errors import SourceDataError, SourceUnavailable
+from noisevault.profile import Profile
 from noisevault.reference import Op, probabilities
 from noisevault.sources import ionq
 
@@ -434,7 +436,7 @@ def test_live_forte_1() -> None:
     assert 0 < profile.gates["rzz"].avg_infidelity < 0.1
 
 
-@pytest.mark.parametrize(("key", "seconds"), [("1q", -0.00013), ("t1", 0)])
+@pytest.mark.parametrize(("key", "seconds"), [("1q", -0.00013), ("reset", 0), ("t1", 0)])
 def test_a_time_that_is_not_positive_names_the_field(served, key: str, seconds: float) -> None:
     served[_CHOSEN] = _edited(
         _CHOSEN, lambda body: body["characterizations"][0]["timing"].update({key: seconds})
@@ -479,3 +481,43 @@ def test_a_spam_median_above_1_leaves_readout_unknown_and_says_so(served) -> Non
         "SPAM fidelity median 1.5 is above 1 (corrupt), so NoiseVault leaves readout error unknown"
         in profile.provenance.notes
     )
+
+
+def test_timing_reset_sets_reset_gate_duration_and_omits_when_absent(served) -> None:
+    profile = ionq.pull("qpu.forte-1")
+    assert profile.gates["reset"].duration_ns == pytest.approx(50_000.0)
+    assert "reset" not in profile.table.natives(1)
+
+    body = json.loads(served[_CHOSEN])
+    record = body["characterizations"][0]
+    del record["timing"]["reset"]
+    listing = RESPONSES[_LISTING][0]
+    without = ionq.to_profile(record, listing, source_url="u", source_hash="sha256:" + "0" * 64)
+    assert "reset" not in without.gates
+
+
+def test_numeric_unix_epoch_date_converts_to_utc_iso_while_profile_stays_strict(served) -> None:
+    body = json.loads(served[_CHOSEN])
+    record = body["characterizations"][0]
+    record["date"] = 1745798400
+    listing = RESPONSES[_LISTING][0]
+    profile = ionq.to_profile(record, listing, source_url="u", source_hash="sha256:" + "0" * 64)
+    assert profile.device.calibrated_at.isoformat() == "2025-04-28T00:00:00+00:00"
+
+    raw = profile.to_dict()
+    raw["device"]["calibrated_at"] = 1745798400
+    with pytest.raises(ValidationError, match="ISO 8601|string"):
+        Profile.model_validate(raw)
+
+    for bad in (0, -10, True, float("inf"), "1745798400", "2025-04-28T00:00:00"):
+        broken = {**record, "date": bad}
+        with pytest.raises(SourceDataError):
+            ionq.to_profile(broken, listing, source_url="u", source_hash="sha256:" + "0" * 64)
+
+
+def test_pull_accepts_numeric_unix_epoch_date_from_api(served) -> None:
+    epoch = 1790467200
+    served[_PAGE] = _edited(_PAGE, lambda body: body["characterizations"][2].update(date=epoch))
+    served[_CHOSEN] = _first_record_with(_CHOSEN, date=epoch)
+    profile = ionq.pull("forte-1")
+    assert profile.device.calibrated_at.isoformat() == "2026-09-27T00:00:00+00:00"

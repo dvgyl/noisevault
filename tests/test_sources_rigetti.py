@@ -281,3 +281,41 @@ def test_the_profile_passes_nv_check(path: Path, tmp_path: Path) -> None:
     profile.save(saved)
     result = CliRunner().invoke(app, ["check", str(saved)])
     assert result.exit_code == 0, result.output
+
+
+def test_per_metric_value_times_are_recorded_and_flag_stale_metrics(
+    ankaa: nv.Profile, cepheus: nv.Profile
+) -> None:
+    times = ankaa.provenance.extra["value_times"]
+    assert set(times) == {"readout", "error_1q", "error_2q"}
+    assert times["readout"]["oldest"] == "2026-10-29T22:05:00Z"
+    assert times["readout"]["newest"] == "2026-10-30T07:15:00Z"
+    ages = ankaa.value_ages()
+    assert ages is not None
+    assert ages["readout"]["oldest_h"] == pytest.approx(9 + 10 / 60)
+
+    cepheus_times = cepheus.provenance.extra["value_times"]
+    assert set(cepheus_times) == {"readout", "t1", "t2", "error_1q", "error_2q"}
+
+    epoch = _load(CEPHEUS)
+    for kind in ("instructions", "benchmarks"):
+        for op in epoch[kind]:
+            for site in op["sites"]:
+                for item in site["characteristics"]:
+                    item["timestamp"] = "1970-01-01T00:00:00+00:00"
+    no_times = from_rigetti(epoch)
+    assert "value_times" not in no_times.provenance.extra
+    assert no_times.value_ages() is None
+
+    stale = _load(CEPHEUS)
+    for op in stale["benchmarks"]:
+        if op["name"] == "FreeInversionRecovery":
+            for site in op["sites"]:
+                for item in site["characteristics"]:
+                    item["timestamp"] = "2026-10-28T07:15:00+00:00"
+    profile_stale = from_rigetti(stale)
+    assert profile_stale.value_ages()["t1"]["median_h"] == pytest.approx(48.0)
+    assert any(
+        "older than the calibration time" in n and "T1 48 h" in n
+        for n in profile_stale.provenance.notes
+    )

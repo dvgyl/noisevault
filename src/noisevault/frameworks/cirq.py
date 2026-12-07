@@ -501,21 +501,26 @@ class NoiseVaultNoiseModel(cirq.NoiseModel):
     def _phased_xz(
         self, gate: cirq.PhasedXZGate, qids: Sequence[cirq.Qid], physical: tuple[int, ...]
     ) -> list[cirq.Operation]:
-        """PhasedXZ is exactly the r gate (PhasedXPow) then ``Z**z``, each with its noise. The
+        """PhasedXZ is the r gate (PhasedXPow) then ``Z**z``, each with its noise. The
         Z part gets the same name as a separate ``Z**z``.
 
         Google calibrates PhasedXZ as r with a virtual Z, so it needs no typical noise there.
-        Only a profile without its own ``phased_xz`` gets here.
+        Only a profile without its own ``phased_xz`` gets here. A zero X exponent is a pure
+        Z rotation, so it skips the r gate and its noise.
         """
-        x_part = cirq.PhasedXPowGate(
-            phase_exponent=gate.axis_phase_exponent, exponent=gate.x_exponent
-        )
-        out = [x_part.on(*qids), *self._noise("r", qids, physical)]
-        if cirq.is_parameterized(gate.z_exponent) or gate.z_exponent != 0:
+        out: list[cirq.Operation] = []
+        has_x = cirq.is_parameterized(gate.x_exponent) or abs(float(gate.x_exponent)) > 1e-12
+        has_z = cirq.is_parameterized(gate.z_exponent) or abs(float(gate.z_exponent)) > 1e-12
+        if has_x:
+            x_part = cirq.PhasedXPowGate(
+                phase_exponent=gate.axis_phase_exponent, exponent=gate.x_exponent
+            )
+            out += [x_part.on(*qids), *self._noise("r", qids, physical)]
+        if has_z:
             z_part = cirq.Z**gate.z_exponent
             name = gate_name(z_part, self.profile.gates)
             out += [z_part.on(*qids), *self._noise(name, qids, physical)]
-        return out
+        return out or [gate.on(*qids)]
 
     def _other_measurement(self, operation: cirq.Operation) -> cirq.Operation:
         if self._readout:
@@ -611,7 +616,7 @@ class NoiseVaultNoiseModel(cirq.NoiseModel):
         if (flips or erasures) and not once.density_matrix:
             raise UnsupportedEffect(
                 "a circuit of measurements only with readout error or a readout effect on qubit"
-                f" {index}: a Cirq simulator that keeps no density matrix samples every"
+                f" {index}. A Cirq simulator that keeps no density matrix samples every"
                 " repetition from one simulation. Each readout flip or erasure would then occur"
                 " in every repetition or in none",
                 hint="use cirq.DensityMatrixSimulator(noise=model), or simulate"
@@ -620,7 +625,7 @@ class NoiseVaultNoiseModel(cirq.NoiseModel):
         if erasures and again:
             raise UnsupportedEffect(
                 f"a readout effect on qubit {index}, which the circuit measures more than one"
-                " time: a Cirq simulator built with noise=model samples every repetition of"
+                " time. A Cirq simulator built with noise=model samples every repetition of"
                 " these measurements from one simulation. Each measurement can erase the qubit"
                 " again, but all results would come from one state",
                 hint="simulate circuit.with_noise(model) instead",

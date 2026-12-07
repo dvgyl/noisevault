@@ -16,7 +16,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import __version__
+from .. import __version__, value_times
 from ..errors import plural
 from ..profile import Profile
 from .saved import Saved, clean, read_saved, shape, utc_time
@@ -46,6 +46,17 @@ _ARITY = {
 }
 _DEAD = (0.5, 1.0)  # Rigetti's (value, error) of a dead site
 _EPOCH_YEAR = 1970
+
+
+def is_rigetti_placeholder(fidelity: float, stderr: float | None) -> bool:
+    """True for Rigetti's dead-site sentinel: value 0.5 with standard error 1.0."""
+    return (
+        stderr is not None
+        and math.isclose(fidelity, _DEAD[0], abs_tol=1e-9)
+        and math.isclose(stderr, _DEAD[1], abs_tol=1e-9)
+    )
+
+
 _ASSUMPTIONS = {
     "rx": "Rigetti calibrates RX only at plus or minus pi/2 and pi, and does not state if fRB is"
     " per gate or per Clifford. NoiseVault reads 1 - fRB as the average gate infidelity of one"
@@ -106,6 +117,9 @@ class _Isa(_Shape):
 class _Notes:
     notes: list[str]
     times: list[datetime] = field(default_factory=list)
+    by_kind: dict[str, list[datetime]] = field(
+        default_factory=lambda: {kind: [] for kind in value_times.KINDS}
+    )
     placeholders: list[str] = field(default_factory=list)
     dead_sites: list[str] = field(default_factory=list)
     broken: list[str] = field(default_factory=list)
@@ -155,6 +169,13 @@ def from_rigetti(
     _note_unread(isa, log)
     name = isa["name"]
     family = isa["architecture"].get("family")
+    calibrated_at = _calibrated_at(log)
+    extra: dict[str, Any] = {}
+    if times := value_times.summary(log.by_kind):
+        extra[value_times.KEY] = times
+        note = value_times.old_note(times, calibrated_at)
+        if note:
+            log.notes.append(note)
     return saved.origin.profile(
         {
             "noisevault": "1.0",
@@ -164,7 +185,7 @@ def from_rigetti(
                 "technology": "superconducting",
                 "num_qubits": num_qubits,
                 "processor": family if family not in (None, "None", "Full") else None,
-                "calibrated_at": _calibrated_at(log),
+                "calibrated_at": calibrated_at,
             },
             "connectivity": {"edges": sorted(edges), "directed": False},
             "gates": gates,
@@ -180,6 +201,7 @@ def from_rigetti(
                 "source_hash": saved.sha256,
                 "tool": f"noisevault {__version__}",
                 "notes": _finished(log),
+                **({"extra": extra} if extra else {}),
             },
         }
     )
@@ -207,9 +229,10 @@ def _layout(isa: Mapping[str, Any], saved: Saved) -> tuple[set[int], set[tuple[i
 def _check_sites(
     isa: Mapping[str, Any], nodes: set[int], edges: set[tuple[int, int]], saved: Saved
 ) -> None:
-    """Refuse a site of a known operation on a node or edge that the architecture lacks, a site
-    of a known instruction with the wrong number of nodes, and a characteristic that names a
-    node outside its site.
+    """Refuse sites on nodes or edges that the architecture lacks.
+
+    Also refuse known instructions with the wrong node count and characteristics outside their
+    site.
     """
     for kind in ("instructions", "benchmarks"):
         for op in isa[kind]:
@@ -259,7 +282,9 @@ class _Reading:
     dead: bool
 
 
-def _reading(characteristic: Mapping[str, Any], where: str, log: _Notes, saved: Saved) -> _Reading:
+def _reading(
+    characteristic: Mapping[str, Any], where: str, kind: str, log: _Notes, saved: Saved
+) -> _Reading:
     zoneless: list[str] = []
     when = utc_time(
         characteristic["timestamp"], f"the timestamp of {where}", zoneless, saved.origin
@@ -267,8 +292,9 @@ def _reading(characteristic: Mapping[str, Any], where: str, log: _Notes, saved: 
     log.zoneless += len(zoneless)
     if when.year > _EPOCH_YEAR:
         log.times.append(when)
+        log.by_kind[kind].append(when)
     value, error = characteristic["value"], characteristic.get("error")
-    dead = (value, error) == _DEAD
+    dead = is_rigetti_placeholder(value, error)
     stderr = error if error is not None and math.isfinite(error) and error >= 0 else None
     return _Reading(where, float(value), None if dead else stderr, dead)
 
@@ -339,7 +365,7 @@ def _rx_records(
             log.uncalibrated.append(f"rx on {node}")
             continue
         for item, name, method, measured in candidates[node]:
-            reading = _reading(item, f"{name} fRB of node {node}", log, saved)
+            reading = _reading(item, f"{name} fRB of node {node}", "error_1q", log, saved)
             spec = _fidelity_spec(reading, 1, log)
             if spec is not None:  # else a placeholder, so try the next benchmark
                 if "avg_infidelity" in spec:
@@ -380,7 +406,7 @@ def _pair_records(
             log.uncalibrated.append(f"{gate} on {pair[0]}-{pair[1]}")
             continue
         where = f"{characteristic} of {pair[0]}-{pair[1]}"
-        spec = _fidelity_spec(_reading(items[0], where, log, saved), 2, log)
+        spec = _fidelity_spec(_reading(items[0], where, "error_2q", log, saved), 2, log)
         if spec is None:
             continue
         if "avg_infidelity" in spec:
@@ -428,7 +454,7 @@ def _qubits(
         if "t2_us" in record:
             record["t2_kind"] = "ramsey"
         if index in readout:
-            reading = _reading(readout[index], f"fRO of node {index}", log, saved)
+            reading = _reading(readout[index], f"fRO of node {index}", "readout", log, saved)
             if reading.dead:
                 log.dead_sites.append(reading.where)
             elif 0 < reading.value < 1:
@@ -451,7 +477,7 @@ def _qubits(
 def _time(
     item: Mapping[str, Any], key: str, index: int, log: _Notes, saved: Saved
 ) -> dict[str, float]:
-    reading = _reading(item, f"{item['name']} of node {index}", log, saved)
+    reading = _reading(item, f"{item['name']} of node {index}", key.removesuffix("_us"), log, saved)
     if reading.dead:
         log.dead_sites.append(reading.where)
         return {}

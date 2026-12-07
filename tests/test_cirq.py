@@ -1202,3 +1202,48 @@ def test_check_runs_every_circuit_on_an_eagle_device() -> None:
     (result,) = nv.load("ibm_brisbane").check(frameworks=["cirq"]).frameworks
     assert result.passed and not result.not_run
     assert "ecr" in {g for c in result.circuits for g in c.gates}
+
+
+def test_zero_x_phased_xz_skips_r_noise_and_erasure() -> None:
+    defs = {"rz": {"virtual": True}, "r": {"avg_infidelity": 0.05}, "h": {"avg_infidelity": 0.01}}
+    effects = [{"type": "erasure", "gate": "r", "prob": 0.2, "heralded": True}]
+    profile = Profile.model_validate(toy(gates=defs, effects=effects))
+    q = cirq.LineQubit(0)
+
+    for x_exp in (0, 0.0, 1e-14):
+        model = to_cirq(profile, unknown_gates="error")
+        gate = cirq.PhasedXZGate(x_exponent=x_exp, z_exponent=0.5, axis_phase_exponent=0)
+        ops = _ops(model.noisy_operation(gate(q)))
+        assert not any(isinstance(op.gate, cirq.KrausChannel) for op in ops)
+        assert not any(cirq.is_measurement(op) for op in ops)
+        assert "herald_added" not in model.report.events
+        got, _ = _superop(ops, {q: 0})
+        ideal = ChannelSpec("unitary", (0,), (cirq.unitary(cirq.Z**0.5),))
+        assert np.abs(got - superoperator([ideal], [0])).max() < 1e-12
+
+    model_id = to_cirq(profile, unknown_gates="error")
+    noisy_id = cirq.Circuit(
+        cirq.PhasedXZGate(x_exponent=0, z_exponent=0, axis_phase_exponent=0)(q)
+    ).with_noise(model_id)
+    assert noisy_id.all_qubits() == {q}
+    assert "herald_added" not in model_id.report.events
+
+    model_x = to_cirq(profile, unknown_gates="error")
+    nonzero = cirq.PhasedXZGate(x_exponent=0.25, z_exponent=0.5, axis_phase_exponent=0)
+    ops_x = _ops(model_x.noisy_operation(nonzero(q)))
+    assert any(isinstance(op.gate, cirq.KrausChannel) for op in ops_x)
+    assert model_x.report.events["herald_added"] == {"erasure": 1}
+
+    phys = Profile.model_validate(
+        toy(gates={"r": {"avg_infidelity": 0.2}, "s": {"avg_infidelity": 0.03}}, effects=effects)
+    )
+    model_z = to_cirq(phys, unknown_gates="error")
+    gate_s = cirq.PhasedXZGate(x_exponent=0, z_exponent=0.5, axis_phase_exponent=0)
+    ops_z = _ops(model_z.noisy_operation(gate_s(q)))
+    assert "herald_added" not in model_z.report.events
+    got_z, _ = _superop(ops_z, {q: 0})
+    core_s = resolve_op(
+        phys.table, "s", (0,), unknown_gates="error", report=Report.start(phys, "t", None)
+    )
+    ideal_s = ChannelSpec("unitary", (0,), (cirq.unitary(cirq.S),))
+    assert np.abs(got_z - superoperator([ideal_s, *core_s.channels], [0])).max() < 1e-12

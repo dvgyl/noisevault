@@ -102,7 +102,7 @@ def _ionq_with_ids(ids: list[int], *, graph: bool = False) -> dict:
     [
         ([1, 2, 3, 4], False, 5, [0]),
         ([1, 2, 3, 4], True, 5, [0]),
-        ([0, 1, 3], False, 4, [2]),
+        ([0, 1, 3], True, 4, [2]),
         ([0, 1, 2, 3], False, 4, []),
     ],
 )
@@ -849,3 +849,201 @@ def test_a_device_wide_gate_at_full_depolarization_is_disabled_on_every_qubit() 
     (two,) = profile.table.natives(2)
     assert profile.table.gate(two, (0, 1)).state == "disabled"
     assert f"disabled {two} on every qubit" in " ".join(profile.provenance.notes)
+
+
+def test_v3_sparse_overrides_on_all_to_all_keep_unnamed_qubits_enabled() -> None:
+    data = json.loads((FIXTURES / "aqt_ibex_run.json").read_text("utf-8"))
+    data["paradigm"]["qubitCount"] = 12
+    one = data["standardized"]["oneQubitProperties"]
+    one["0"]["oneQubitFidelity"][0]["fidelity"] = 0.9985
+    data["standardized"]["oneQubitProperties"] = {"0": one["0"], "1": one["1"]}
+    profile = from_braket(data, device="ibex_sparse")
+    assert profile.device.num_qubits == 12
+    assert [q for q in range(12) if profile.table.qubit(q).disabled] == []
+    assert (profile.table.gate("r", (0,)).origin, profile.table.gate("r", (0,)).avg_infidelity) == (
+        "record",
+        pytest.approx(0.0015),
+    )
+    assert (profile.table.gate("r", (1,)).origin, profile.table.gate("r", (1,)).avg_infidelity) == (
+        "record",
+        pytest.approx(0.0008),
+    )
+    assert (profile.table.gate("r", (2,)).origin, profile.table.gate("r", (2,)).avg_infidelity) == (
+        "default",
+        pytest.approx(0.0007),
+    )
+    assert profile.table.gate("r", (11,)).origin == "default"
+    assert not any("no Braket id" in note for note in profile.provenance.notes)
+
+
+def test_uppercase_time_units_convert_like_lowercase_and_invalid_units_fail() -> None:
+    iqm = json.loads(IQM.read_text("utf-8"))
+    iqm["standardized"]["oneQubitProperties"]["1"]["T1"]["unit"] = "S"
+    iqm["standardized"]["oneQubitProperties"]["1"]["T2"]["unit"] = "S"
+    profile_v1 = from_braket(iqm, device="garnet_upper")
+    q1 = profile_v1.table.qubit(1)
+    assert (q1.t1_ns, q1.t2_ns) == pytest.approx((41_000, 22_000))
+
+    ionq = json.loads(IONQ.read_text("utf-8"))
+    ionq["standardized"]["T1"]["unit"] = "S"
+    ionq["standardized"]["singleQubitGateDuration"]["unit"] = "S"
+    ionq["standardized"]["readoutDuration"] = {"value": 0.2, "unit": "Ms"}
+    ionq["standardized"]["activeResetDuration"] = {"value": 150.0, "unit": "US"}
+    profile_v3 = from_braket(ionq, device="ionq_upper")
+    assert profile_v3.idle.t1_us == pytest.approx(1e7)
+    assert profile_v3.gates["r"].duration_ns == pytest.approx(120_000)
+    assert profile_v3.readout.duration_ns == pytest.approx(200_000)
+    assert profile_v3.gates["reset"].duration_ns == pytest.approx(150_000)
+
+    bad = json.loads(RIGETTI.read_text("utf-8"))
+    bad["oneQubitProperties"]["0"]["T1"]["unit"] = "MIN"
+    with pytest.raises(nv.SourceDataError, match="T1.unit"):
+        from_braket(bad)
+
+
+def test_simultaneous_interleaved_rb_is_recognized_and_ranked_between_irb_and_rb() -> None:
+    data = json.loads(IQM.read_text("utf-8"))
+    sirb = {"name": "SIMULTANEOUS_INTERLEAVED_RANDOMIZED_BENCHMARKING"}
+    rb = {"name": "RANDOMIZED_BENCHMARKING"}
+    irb = {"name": "INTERLEAVED_RANDOMIZED_BENCHMARKING"}
+    pairs = data["standardized"]["twoQubitProperties"]
+    pairs["1-2"]["twoQubitGateFidelity"] = [
+        {"gateName": "CZ", "fidelity": 0.985, "fidelityType": rb},
+        {"gateName": "CZ", "fidelity": 0.992, "fidelityType": sirb},
+    ]
+    pairs["2-3"]["twoQubitGateFidelity"] = [
+        {"gateName": "CZ", "fidelity": 0.989, "fidelityType": sirb},
+        {"gateName": "CZ", "fidelity": 0.994, "fidelityType": irb},
+    ]
+    profile = from_braket(data, device="garnet_sirb")
+    cz = {r.qubits: r for r in profile.calibrations if r.gate == "cz"}
+    assert (cz[(1, 2)].avg_infidelity, cz[(1, 2)].method, cz[(1, 2)].measured) == (
+        0.008,
+        "irb",
+        "simultaneous",
+    )
+    assert (cz[(2, 3)].avg_infidelity, cz[(2, 3)].method, cz[(2, 3)].measured) == (
+        0.006,
+        "irb",
+        None,
+    )
+    assert not any("SIMULTANEOUS_INTERLEAVED" in n for n in profile.provenance.notes)
+
+
+def test_two_qubit_clifford_benchmark_entries_are_skipped_and_do_not_shadow_cz() -> None:
+    data = json.loads(IQM.read_text("utf-8"))
+    sirb = {"name": "SIMULTANEOUS_INTERLEAVED_RANDOMIZED_BENCHMARKING"}
+    for props in data["standardized"]["twoQubitProperties"].values():
+        props["twoQubitGateFidelity"].append(
+            {"gateName": "Two_Qubit_Clifford", "fidelity": 0.969214, "fidelityType": sirb}
+        )
+    profile = from_braket(data, device="garnet_clifford")
+    assert "two_qubit_clifford" not in profile.gates
+    assert all(r.gate != "two_qubit_clifford" for r in profile.calibrations)
+    typical = profile.table.typical(2, (1, 2))
+    assert (typical.gate, typical.avg_infidelity) == ("cz", 0.009)
+    skipped_notes = [n for n in profile.provenance.notes if "Two_Qubit_Clifford" in n]
+    assert len(skipped_notes) == 1
+
+
+def test_directional_readout_maps_error_probabilities_directly_and_falls_back_when_incomplete() -> (
+    None
+):
+    data = json.loads(IQM.read_text("utf-8"))
+    one = data["standardized"]["oneQubitProperties"]
+    one["1"]["oneQubitFidelity"] += [
+        {"fidelityType": {"name": "READOUT_ERROR_0_TO_1"}, "fidelity": 0.0072},
+        {"fidelityType": {"name": "READOUT_ERROR_1_TO_0"}, "fidelity": 0.0309},
+    ]
+    one["2"]["oneQubitFidelity"].append(
+        {"fidelityType": {"name": "READOUT_ERROR_0_TO_1"}, "fidelity": 0.01}
+    )
+    profile = from_braket(data, device="garnet_dir")
+    assert profile.table.qubit(1).readout == pytest.approx((0.0072, 0.0309))
+    assert profile.table.qubit(2).readout == pytest.approx((0.049, 0.049))
+    notes = " ".join(profile.provenance.notes)
+    assert "READOUT_ERROR_0_TO_1 and READOUT_ERROR_1_TO_0" in notes
+    assert "1 - the READOUT fidelity" in notes
+    assert "no known meaning" not in notes
+
+    v3 = json.loads(IONQ.read_text("utf-8"))
+    v3["standardized"]["readoutFidelity"] = [
+        {"fidelityType": {"name": "READOUT_ERROR_0_TO_1"}, "fidelity": 0.004},
+        {"fidelityType": {"name": "READOUT_ERROR_1_TO_0"}, "fidelity": 0.012},
+    ]
+    profile_v3 = from_braket(v3, device="ionq_dir")
+    assert profile_v3.table.qubit(0).readout == pytest.approx((0.004, 0.012))
+
+    v3_incomplete = json.loads(IONQ.read_text("utf-8"))
+    v3_incomplete["standardized"]["readoutFidelity"] = [
+        {"fidelityType": {"name": "READOUT_ERROR_0_TO_1"}, "fidelity": 0.004},
+    ]
+    assert from_braket(v3_incomplete, device="ionq_half").readout is None
+
+
+def test_rigetti_dead_link_sentinel_disables_cz_before_fidelity_conversion() -> None:
+    data = json.loads((FIXTURES / "rigetti_cepheus_run.json").read_text("utf-8"))
+    pairs = data["standardized"]["twoQubitProperties"]
+    pairs["0-1"]["twoQubitGateFidelity"][0].update(fidelity=0.5, standardError=1.0)
+    pairs["1-2"]["twoQubitGateFidelity"][0].update(fidelity=0.5, standardError=0.05)
+    profile = from_braket(data, device="cepheus_dead")
+    assert profile.table.gate("cz", (0, 1)).state == "disabled"
+    assert profile.table.gate("cz", (1, 2)).state == "calibrated"
+    assert profile.table.gate("cz", (1, 2)).avg_infidelity == pytest.approx(0.5)
+    notes = " ".join(profile.provenance.notes)
+    assert "dead-site marker" in notes and "cz on [0, 1]" in notes
+
+    std_only = json.loads(RIGETTI.read_text("utf-8"))
+    std_only["twoQubitProperties"]["0-1"]["twoQubitGateFidelity"][0].update(
+        fidelity=0.5, standardError=1.0
+    )
+    std_profile = from_braket(std_only, device="rigetti_std_dead")
+    assert std_profile.device.vendor is None
+    assert std_profile.table.gate("cx", (1, 0)).state == "disabled"
+
+
+def test_ionq_braket_1q_fallback_uses_provider_mean_only_when_standardized_is_absent() -> None:
+    data = json.loads((FIXTURES / "ionq_forte_run.json").read_text("utf-8"))
+    normal = from_braket(data, device="forte_std")
+    assert (normal.gates["r"].avg_infidelity, normal.gates["r"].method) == (0.0002, "rb")
+    assert not any("provider.fidelity.1Q.mean" in n for n in normal.provenance.notes)
+
+    data["standardized"]["singleQubitFidelity"] = []
+    data["provider"]["fidelity"]["1Q"]["mean"] = 0.9995
+    fallback = from_braket(data, device="forte_fallback")
+    one = fallback.gates["r"]
+    assert (one.avg_infidelity, one.method, one.statistic) == (0.0005, "vendor", "mean")
+    assert any("provider.fidelity.1Q.mean" in n for n in fallback.provenance.notes)
+
+
+def test_v3_active_reset_duration_sets_reset_gate_duration() -> None:
+    base = json.loads(IONQ.read_text("utf-8"))
+    assert "reset" not in from_braket(base, device="no_reset").gates
+
+    base["standardized"]["activeResetDuration"] = {"value": 0.0001, "unit": "s"}
+    with_reset = from_braket(base, device="with_reset")
+    assert with_reset.gates["reset"].duration_ns == pytest.approx(100_000.0)
+    assert "reset" not in with_reset.table.natives(1)
+
+
+def test_iqm_braket_prefers_provider_t2_echo_and_notes_replaced_t2() -> None:
+    data = json.loads(IQM.read_text("utf-8"))
+    data["provider"] = {
+        "braketSchemaHeader": {
+            "name": "braket.device_schema.iqm.iqm_provider_properties",
+            "version": "1",
+        },
+        "properties": {
+            "one_qubit": {
+                "1": {"T2_echo": 3.5e-5},
+                "2": {"T2_echo": 0.0},
+            }
+        },
+    }
+    profile = from_braket(data, device="garnet_echo")
+    by_index = {q.index: q for q in profile.qubits}
+    assert (by_index[1].t2_us, by_index[1].t2_kind) == (pytest.approx(35.0), "echo")
+    assert (by_index[2].t2_us, by_index[2].t2_kind) == (pytest.approx(18.0), None)
+    assert (by_index[3].t2_us, by_index[3].t2_kind) == (pytest.approx(30.0), None)
+    notes = " ".join(profile.provenance.notes)
+    assert "T2_echo" in notes and "qubit 1 (22 us)" in notes

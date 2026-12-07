@@ -446,3 +446,25 @@ def test_an_effect_of_another_type_on_the_gate_keeps_the_effects_of_the_typical_
         "DEPOLARIZE1(0.3) 0 1",
         "HERALDED_ERASE(0.2) 0 1",
     ]
+
+
+def test_heralded_erase_reports_static_dem_unflagged_flip_approximation():
+    heralded = _atoms({"type": "erasure", "gate": "x", "prob": 0.2, "heralded": True})
+    noisy = heralded.to_stim("X 0\nM 0\nDETECTOR rec[-1]")
+    approx = [
+        a for a in noisy.report.approximated if a.what == "HERALDED_ERASE in detector_error_model()"
+    ]
+    assert len(approx) == 1
+    assert "unflagged flips" in approx[0].how
+    assert "herald records" in approx[0].detail
+    assert "HERALDED_ERASE in detector_error_model()" in noisy.report.summary()
+    assert "unflagged flips" in (noisy.detector_error_model.__doc__ or "")
+
+    unheralded = _atoms({"type": "erasure", "gate": "x", "prob": 0.2, "heralded": False}).to_stim(
+        "X 0\nM 0"
+    )
+    unused = heralded.to_stim("M 0")
+    for other in (unheralded, unused):
+        assert all(
+            a.what != "HERALDED_ERASE in detector_error_model()" for a in other.report.approximated
+        )

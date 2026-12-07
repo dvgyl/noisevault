@@ -19,12 +19,12 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from typing import Annotated, Any
 
-from pydantic import AfterValidator, BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter
 
 from .. import __version__
 from ..errors import SourceUnavailable, did_you_mean, plural
 from ..profile import Profile, iso_z
-from . import OFFLINE_HINT, OLDER_HINT, Origin, checked_by, download, read_reply
+from . import OFFLINE_HINT, OLDER_HINT, Origin, download, read_reply
 
 API = "https://api.ionq.co/v0.4"
 _TIMEOUT_S = 30.0
@@ -64,13 +64,33 @@ class _Timing(BaseModel):
     one: float | None = Field(None, alias="1q")
     two: float | None = Field(None, alias="2q")
     readout: float | None = None
+    reset: float | None = None
     t1: float | None = None
     t2: float | None = None
 
 
+def _epoch_iso(value: int | float) -> str:
+    if not (math.isfinite(value) and value > 0):
+        raise ValueError("not a positive Unix timestamp")
+    try:
+        return iso_z(datetime.fromtimestamp(value, tz=UTC))
+    except (OverflowError, OSError, ValueError):
+        raise ValueError("Unix timestamp out of range") from None
+
+
+def _parse_date(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("not an ISO 8601 time or Unix timestamp")
+    if isinstance(value, int | float):
+        return _epoch_iso(value)
+    if isinstance(value, str):
+        datetime.fromisoformat(value)
+    return value
+
+
 class _Record(BaseModel):
     id: str
-    date: Annotated[str, AfterValidator(checked_by(datetime.fromisoformat))]
+    date: Annotated[str, BeforeValidator(_parse_date)]
     backend: str
     qubits: int | None = None
     connectivity: list[Annotated[list[int], Field(min_length=2, max_length=2)]] | None = None
@@ -151,7 +171,9 @@ def to_profile(
         )
     one, two = _fidelity(fidelity, "1q"), _fidelity(fidelity, "2q")
     assert one is not None and two is not None  # _rejection() checked both
-    seconds = {key: _seconds(timing, key, origin) for key in ("1q", "2q", "readout", "t1", "t2")}
+    seconds = {
+        key: _seconds(timing, key, origin) for key in ("1q", "2q", "readout", "reset", "t1", "t2")
+    }
     natives = [g for g in listing.get("supported_native_gates", ()) if g in _TWO_QUBIT]
     if not natives:
         raise SourceUnavailable(
@@ -196,6 +218,13 @@ def to_profile(
     idle = {
         f"{key}_us": _clean(seconds[key] * 1e6) for key in ("t1", "t2") if seconds[key] is not None
     }
+    gates: dict[str, Any] = {
+        "rz": {"virtual": True},
+        "r": _gate(one, seconds["1q"], _FIDELITY_ASSUMPTION),
+        two_qubit: _gate(two, seconds["2q"], two_assumption),
+    }
+    if seconds["reset"] is not None:
+        gates["reset"] = _ns("duration_ns", seconds["reset"])
     return origin.profile(
         {
             "noisevault": "1.0",
@@ -205,14 +234,10 @@ def to_profile(
                 "technology": "trapped_ion",
                 "num_qubits": num_qubits,
                 "processor": name.split("-")[0].capitalize(),
-                "calibrated_at": record["date"],
+                "calibrated_at": _calibrated_at(record["date"], origin),
             },
             "connectivity": _connectivity(record.get("connectivity"), num_qubits),
-            "gates": {
-                "rz": {"virtual": True},
-                "r": _gate(one, seconds["1q"], _FIDELITY_ASSUMPTION),
-                two_qubit: _gate(two, seconds["2q"], two_assumption),
-            },
+            "gates": gates,
             "readout": readout,
             "idle": idle or None,
             "provenance": {
@@ -255,7 +280,25 @@ def _rejection(record: Mapping[str, Any]) -> str | None:
     if one is not None and two is not None and one[0] >= two[0]:
         return None
     medians = f"1Q {_median(fidelity, '1q')}, 2Q {_median(fidelity, '2q')}"
-    return f"{_IMPLAUSIBLE}{str(record.get('date'))[:10]} ({medians})"
+    return f"{_IMPLAUSIBLE}{_date_text(record.get('date'))[:10]} ({medians})"
+
+
+def _calibrated_at(value: Any, origin: Origin) -> Any:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        try:
+            return _epoch_iso(value)
+        except ValueError as exc:
+            raise origin.refuse(f"date is {value!r}: {exc}") from None
+    return value
+
+
+def _date_text(value: Any) -> str:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        try:
+            return _epoch_iso(value)
+        except ValueError:
+            return str(value)
+    return str(value)
 
 
 def _median(fidelity: Mapping[str, Any], key: str) -> float | None:
@@ -362,7 +405,7 @@ def _newest_usable(
             reason = _rejection(listed)
             if reason is None and probes < _MAX_PROBES:
                 probes += 1
-                url = _page_url(backend, limit=1, end=listed["date"])
+                url = _page_url(backend, limit=1, end=_date_text(listed["date"]))
                 raw = _get(url)
                 body_alone = read_reply(
                     raw, url, _CHARACTERIZATIONS, sender=_SENDER, hint=_TRY_LATER

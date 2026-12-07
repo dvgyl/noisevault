@@ -128,6 +128,9 @@ class NoiseVaultStimCircuit(stim.Circuit):
         Stim refuses PAULI_CHANNEL_1/2 and ELSE_CORRELATED_ERROR without
         ``approximate_disjoint_errors``, an O(p^2) approximation. Thus this method turns the
         option on by default. Pass False to get Stim's refusal.
+
+        Stim's static ``detector_error_model()`` treats ``HERALDED_ERASE`` as unflagged flips.
+        A decoder must reweight edges per shot from the herald records to use the heralds.
         """
         return super().detector_error_model(
             approximate_disjoint_errors=approximate_disjoint_errors, **options
@@ -230,11 +233,11 @@ def layout_from_coords(circuit: stim.Circuit | str, profile: Profile) -> dict[in
     Tries the eight rotations and reflections of the square lattice and every translation. It
     also tries them after a 45 degree turn, because Stim's rotated surface codes put neighbors
     on diagonals. A placement must put every qubit on an enabled device qubit and every 2-qubit
-    gate on a pair with a calibrated native gate. A placement also must not put an operation on
-    qubits where the profile disables the operation, for example ``M`` on a qubit whose
-    ``measure`` is disabled. From the valid placements, the function returns the one with the
-    lowest summed 2-qubit gate error and mean readout error. If a placement puts a qubit on
-    coords that two enabled device qubits have, the function raises LayoutError.
+    gate on a pair with a calibrated native gate. A placement also avoids qubits where the
+    profile disables an operation, such as ``M`` when the profile disables ``measure``. From
+    the valid placements, the function returns the one with the lowest summed 2-qubit gate
+    error and mean readout error. If a placement puts a qubit on coords that two enabled device
+    qubits have, the function raises LayoutError.
     """
     circuit = _as_circuit(circuit)
     scanned: set[tuple[str, tuple[int, ...]]] = set()
@@ -882,6 +885,13 @@ class _Exporter:
                 self.report.mark_unknown(
                     LociText(f"{texts[key]} of physical ", [(q,) for q in sorted(qubits)])
                 )
+        if self.report.events.get("herald_added"):
+            self.report.approximate(
+                "HERALDED_ERASE in detector_error_model()",
+                "unflagged flips",
+                "Stim's static detector_error_model() treats HERALDED_ERASE as unflagged flips"
+                " unless a decoder reweights edges per shot from the herald records",
+            )
 
 
 def _describe(

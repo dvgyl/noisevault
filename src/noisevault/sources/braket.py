@@ -10,18 +10,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, StringConstraints, ValidationError
 
 from .. import __version__, gates, metrics, units
 from ..errors import SourceDataError
 from ..profile import Profile
 from . import Origin, json_path, source_json
+from .rigetti import is_rigetti_placeholder
 
 _STANDARDIZED = "braket.device_schema.standardized_gate_model_qpu_device_properties"
 _TECHNOLOGY = {
@@ -57,11 +59,16 @@ _RB_TYPES: Mapping[int, Mapping[str, tuple[str, str | None]]] = {
     },
     2: {
         "INTERLEAVED_RANDOMIZED_BENCHMARKING": ("irb", None),
+        "SIMULTANEOUS_INTERLEAVED_RANDOMIZED_BENCHMARKING": ("irb", "simultaneous"),
         "RANDOMIZED_BENCHMARKING": ("rb", None),
         "SIMULTANEOUS_RANDOMIZED_BENCHMARKING": ("srb", "simultaneous"),
     },
 }
 _READOUT = "READOUT"
+_READOUT_0_TO_1 = "READOUT_ERROR_0_TO_1"
+_READOUT_1_TO_0 = "READOUT_ERROR_1_TO_0"
+_READOUT_TYPES = frozenset({_READOUT, _READOUT_0_TO_1, _READOUT_1_TO_0})
+_SKIPPED_2Q_BENCHMARKS = frozenset({"two_qubit_clifford"})
 _V3_KEYS = {  # arity -> (device-level fidelity list, duration)
     1: ("singleQubitFidelity", "singleQubitGateDuration"),
     2: ("twoQubitGateFidelity", "twoQubitGateDuration"),
@@ -73,6 +80,10 @@ _ASSUMPTION = (
 _SAVE = "save AwsDevice(arn).properties.json() and pass that file"
 _QUBIT_ID = "0|[1-9][0-9]*"
 _QubitId = Annotated[str, StringConstraints(pattern=f"^(?:{_QUBIT_ID})$")]
+_TimeUnit = Annotated[
+    Literal["ns", "us", "ms", "s"],
+    BeforeValidator(lambda v: v.lower() if isinstance(v, str) else v),
+]
 
 
 class _Shape(BaseModel):
@@ -86,7 +97,7 @@ class _Header(_Shape):
 
 class _Time(_Shape):
     value: float
-    unit: Literal["ns", "us", "ms", "s"]
+    unit: _TimeUnit
 
 
 class _FidelityType(_Shape):
@@ -146,6 +157,7 @@ class _DeviceLevel(_Standardized):
     singleQubitGateDuration: _Time | None = None
     twoQubitGateFidelity: list[_Fidelity] | None = None
     twoQubitGateDuration: _Time | None = None
+    activeResetDuration: _Time | None = None
 
 
 class _Connectivity(_Shape):
@@ -163,6 +175,7 @@ class _Capabilities(_Shape):
     braketSchemaHeader: _Header | None = None
     service: dict[str, Any] | None = None
     paradigm: _Paradigm | None = None
+    provider: dict[str, Any] | None = None
 
 
 def bundled_profiles() -> list[Profile]:
@@ -224,9 +237,8 @@ def from_braket(
     notes = [
         f"source_hash is over {hashed}",
         "Braket does not say if Z rotations are virtual, so NoiseVault takes them as virtual (rz)",
-        "readout is 1 - the READOUT fidelity, the same for both prepared states",
     ]
-    physics = build(std, paradigm, notes)
+    physics = build(std, paradigm, notes, vendor=vendor, provider=caps.get("provider"))
     calibrated_at = _calibrated_at(caps, std, notes, origin)
     fields = {
         "noisevault": "1.0",
@@ -283,7 +295,12 @@ def _calibrated_at(
 
 
 def _per_element(
-    std: Mapping[str, Any], paradigm: Mapping[str, Any], notes: list[str]
+    std: Mapping[str, Any],
+    paradigm: Mapping[str, Any],
+    notes: list[str],
+    *,
+    vendor: str | None = None,
+    provider: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Standardized v1 and v2: T1, T2 and fidelities per qubit, gate fidelities per pair."""
     one = std.get("oneQubitProperties") or {}
@@ -293,22 +310,53 @@ def _per_element(
     index, num_qubits, connectivity = _layout(paradigm, labels, pairs, notes)
     one_natives, defs = _definitions(paradigm, notes)
     skipped: set[str] = set()
+    skipped_benchmarks: set[str] = set()
+    rigetti_dead: list[str] = []
+    replaced_t2: list[str] = []
+    used_directional_readout = False
+    used_symmetric_readout = False
+    used_t2_echo = False
+    used_std_t2 = False
     qubits = _disabled_unnamed(index, num_qubits, notes)
     records = []
+    check_rigetti = vendor in (None, "rigetti")
     for label, props in one.items():
         qubit: dict[str, Any] = {"index": index[label], "label": label}
         qubit |= _times(props, f"qubit {label}", notes)
+        if vendor == "iqm" and (t2_echo := _iqm_t2_echo_us(provider, label)) is not None:
+            if "t2_us" in qubit:
+                replaced_t2.append(f"qubit {label} ({qubit['t2_us']:g} us)")
+            qubit["t2_us"] = t2_echo
+            qubit["t2_kind"] = "echo"
+            used_t2_echo = True
+        elif "t2_us" in qubit:
+            used_std_t2 = True
         fidelities = props.get("oneQubitFidelity") or []
-        readout = [f for f in fidelities if f["fidelityType"]["name"] == _READOUT]
-        if readout:
-            qubit["readout"] = {"error": _error(readout[0]["fidelity"])}
+        readout_spec, directional = _readout_spec(fidelities)
+        if readout_spec is not None:
+            qubit["readout"] = readout_spec
+            if directional:
+                used_directional_readout = True
+            else:
+                used_symmetric_readout = True
         qubits.append(qubit)
         best = _preferred(fidelities, 1, skipped)
-        records += [_record(g, [index[label]], best, 1) for g in one_natives if best]
+        if best:
+            if check_rigetti and is_rigetti_placeholder(
+                best[0]["fidelity"], best[0].get("standardError")
+            ):
+                for g in one_natives:
+                    records.append({"gate": g, "qubits": [index[label]], "disabled": True})
+                    rigetti_dead.append(f"{g} on {[index[label]]}")
+            else:
+                records += [_record(g, [index[label]], best, 1) for g in one_natives]
     for key, props in two.items():
         by_locus: dict[tuple[str, tuple[str, str]], list[Mapping[str, Any]]] = {}
         for entry in props.get("twoQubitGateFidelity") or []:
             gate = _canonical(entry["gateName"])
+            if gate in _SKIPPED_2Q_BENCHMARKS:
+                skipped_benchmarks.add(entry["gateName"])
+                continue
             for pair in _directions(entry, key, gate):
                 by_locus.setdefault((gate, pair), []).append(entry)
         for (gate, pair), entries in by_locus.items():
@@ -316,14 +364,39 @@ def _per_element(
             if best is None:
                 continue
             defs.setdefault(gate, {"qubits": 2, "assumption": _ASSUMPTION})
-            records.append(_record(gate, [index[q] for q in pair], best, 2))
+            locus = [index[q] for q in pair]
+            if check_rigetti and is_rigetti_placeholder(
+                best[0]["fidelity"], best[0].get("standardError")
+            ):
+                records.append({"gate": gate, "qubits": locus, "disabled": True})
+                rigetti_dead.append(f"{gate} on {locus}")
+            else:
+                records.append(_record(gate, locus, best, 2))
+    _note_readout(used_directional_readout, used_symmetric_readout, notes)
+    if skipped_benchmarks:
+        names = ", ".join(sorted(skipped_benchmarks))
+        notes.append(f"NoiseVault skipped {names} reference entries in twoQubitGateFidelity")
+    if rigetti_dead:
+        notes.append(
+            "NoiseVault disabled the gates with Rigetti's dead-site marker"
+            f" (fidelity 0.5, standardError 1.0): {', '.join(rigetti_dead)}"
+        )
     _note_skipped(skipped, notes)
     records = _disable_dead(records, notes)
-    notes += [
+    notes.append(
         "Braket gives the one-qubit fidelity per qubit, not per gate, so NoiseVault applies it to"
-        f" every one-qubit native gate ({', '.join(one_natives)})",
-        "T2 is Braket's T2, and Braket does not say if T2 is an echo or a Ramsey value",
-    ]
+        f" every one-qubit native gate ({', '.join(one_natives)})"
+    )
+    if used_t2_echo:
+        notes.append(
+            "T2 uses IQM provider.properties.one_qubit T2_echo (echo) over standardized T2"
+        )
+        if replaced_t2:
+            notes.append(f"standardized T2 values replaced by T2_echo: {', '.join(replaced_t2)}")
+    if used_std_t2 or not used_t2_echo:
+        notes.append(
+            "T2 is Braket's T2, and Braket does not say if T2 is an echo or a Ramsey value"
+        )
     return {
         "num_qubits": num_qubits,
         "connectivity": connectivity,
@@ -334,7 +407,12 @@ def _per_element(
 
 
 def _device_level(
-    std: Mapping[str, Any], paradigm: Mapping[str, Any], notes: list[str]
+    std: Mapping[str, Any],
+    paradigm: Mapping[str, Any],
+    notes: list[str],
+    *,
+    vendor: str | None = None,
+    provider: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not paradigm.get("qubitCount") or not paradigm.get("nativeGateSet"):
         raise SourceDataError(
@@ -345,8 +423,11 @@ def _device_level(
     one = std.get("oneQubitProperties") or {}
     index, num_qubits, connectivity = _layout(paradigm, set(one), [], notes)
     one_natives, defs = _definitions(paradigm, notes)
-    qubits = _disabled_unnamed(index, num_qubits, notes)
+    qubits = _disabled_v3(
+        index, num_qubits, paradigm["qubitCount"], connectivity == "all_to_all", notes
+    )
     skipped: set[str] = set()
+    used_ionq_1q_fallback = False
     for name, spec in defs.items():
         if spec.get("virtual"):
             continue
@@ -355,16 +436,28 @@ def _device_level(
         best = _preferred(std.get(fidelity_key) or [], arity, skipped)
         if best is not None:
             spec |= _metric(best, arity)
-            if metrics.unscalable("avg_infidelity", spec["avg_infidelity"], arity):
-                for key in ("avg_infidelity", "stderr", "method", "measured"):
-                    spec.pop(key, None)
-                spec["disabled"] = True
-                notes.append(
-                    f"NoiseVault disabled {name} on every qubit, because its"
-                    " device-wide Braket fidelity is at or past full depolarization"
-                )
+        elif arity == 1 and vendor == "ionq" and (mean := _ionq_1q_fallback(provider)) is not None:
+            spec |= {"avg_infidelity": _error(mean), "method": "vendor", "statistic": "mean"}
+            used_ionq_1q_fallback = True
+        if "avg_infidelity" in spec and metrics.unscalable(
+            "avg_infidelity", spec["avg_infidelity"], arity
+        ):
+            for key in ("avg_infidelity", "stderr", "method", "measured", "statistic"):
+                spec.pop(key, None)
+            spec["disabled"] = True
+            notes.append(
+                f"NoiseVault disabled {name} on every qubit, because its"
+                " device-wide Braket fidelity is at or past full depolarization"
+            )
         if std.get(duration_key):
-            spec["duration_ns"] = _us(std[duration_key]) * 1000
+            spec["duration_ns"] = _ns(std[duration_key])
+    if used_ionq_1q_fallback:
+        notes.append(
+            "standardized.singleQubitFidelity is missing, so NoiseVault uses"
+            " provider.fidelity.1Q.mean for one-qubit gates"
+        )
+    if std.get("activeResetDuration"):
+        defs["reset"] = {"duration_ns": _ns(std["activeResetDuration"])}
     records = []
     for label, props in one.items():
         best = _preferred(props.get("oneQubitFidelity") or [], 1, skipped)
@@ -378,12 +471,10 @@ def _device_level(
         if own
         else "v3 values are device-wide, so every qubit and pair gets the same values"
     )
-    readout = std.get("readoutFidelity") or []
-    readout_spec = None
-    if readout:
-        readout_spec = {"error": _error(readout[0]["fidelity"])}
-        if std.get("readoutDuration"):
-            readout_spec["duration_ns"] = _us(std["readoutDuration"]) * 1000
+    readout_spec, directional = _readout_spec(
+        std.get("readoutFidelity") or [], std.get("readoutDuration"), allow_untyped=True
+    )
+    _note_readout(directional, readout_spec is not None and not directional, notes)
     idle = _times(std, "the device", notes)
     return {
         "num_qubits": num_qubits,
@@ -438,6 +529,99 @@ def _disabled_unnamed(
     return qubits
 
 
+def _disabled_v3(
+    index: Mapping[str, int],
+    num_qubits: int,
+    qubit_count: int,
+    all_to_all: bool,
+    notes: list[str],
+) -> list[dict[str, Any]]:
+    """Disable v3 indices with no Braket id, keeping sparse overrides on all-to-all devices."""
+    if all_to_all and index and max(index.values()) < qubit_count:
+        return []
+    return _disabled_unnamed(index, num_qubits, notes)
+
+
+def _readout_spec(
+    entries: list[Mapping[str, Any]],
+    duration: Mapping[str, Any] | None = None,
+    *,
+    allow_untyped: bool = False,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Readout dict and whether directional error rates gave it.
+
+    Directional entries hold error probabilities directly, not fidelities. Symmetric READOUT
+    entries hold fidelities, so NoiseVault converts them with 1 - fidelity.
+    """
+    by_name: dict[str | None, Mapping[str, Any]] = {}
+    for entry in entries:
+        ft = entry.get("fidelityType")
+        by_name.setdefault(ft["name"] if ft else None, entry)
+    if _READOUT_0_TO_1 in by_name and _READOUT_1_TO_0 in by_name:
+        spec: dict[str, Any] = {
+            "p1_given_0": by_name[_READOUT_0_TO_1]["fidelity"],
+            "p0_given_1": by_name[_READOUT_1_TO_0]["fidelity"],
+        }
+        directional = True
+    elif _READOUT in by_name:
+        spec = {"error": _error(by_name[_READOUT]["fidelity"])}
+        directional = False
+    elif allow_untyped and (
+        fallback := next(
+            (
+                entry
+                for entry in entries
+                if (entry.get("fidelityType") or {}).get("name")
+                not in (_READOUT_0_TO_1, _READOUT_1_TO_0)
+            ),
+            None,
+        )
+    ):
+        spec = {"error": _error(fallback["fidelity"])}
+        directional = False
+    else:
+        return None, False
+    if duration:
+        spec["duration_ns"] = _ns(duration)
+    return spec, directional
+
+
+def _note_readout(directional: bool, symmetric: bool, notes: list[str]) -> None:
+    if directional:
+        notes.append(
+            "readout uses Braket's READOUT_ERROR_0_TO_1 and READOUT_ERROR_1_TO_0 error rates"
+        )
+    if symmetric:
+        notes.append("readout is 1 - the READOUT fidelity, the same for both prepared states")
+
+
+def _ionq_1q_fallback(provider: Mapping[str, Any] | None) -> float | None:
+    if not provider:
+        return None
+    fidelity = provider.get("fidelity")
+    one_q = fidelity.get("1Q") if isinstance(fidelity, Mapping) else None
+    mean = one_q.get("mean") if isinstance(one_q, Mapping) else None
+    if isinstance(mean, bool) or not isinstance(mean, int | float):
+        return None
+    value = float(mean)
+    return value if math.isfinite(value) and 0.0 <= value <= 1.0 else None
+
+
+def _iqm_t2_echo_us(provider: Mapping[str, Any] | None, label: str) -> float | None:
+    if not provider:
+        return None
+    properties = provider.get("properties")
+    one_qubit = properties.get("one_qubit") if isinstance(properties, Mapping) else None
+    qubit_props = one_qubit.get(label) if isinstance(one_qubit, Mapping) else None
+    val = qubit_props.get("T2_echo") if isinstance(qubit_props, Mapping) else None
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        return None
+    seconds = float(val)
+    if not (math.isfinite(seconds) and seconds > 0):
+        return None
+    return units.convert(seconds, "s", "us")
+
+
 def _definitions(
     paradigm: Mapping[str, Any], notes: list[str]
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
@@ -478,7 +662,7 @@ def _preferred(
     for entry in entries:
         fidelity_type = entry.get("fidelityType")
         kind = fidelity_type["name"] if fidelity_type else "RANDOMIZED_BENCHMARKING"
-        if kind == _READOUT:
+        if kind in _READOUT_TYPES:
             continue
         if kind not in order:
             skipped.add(kind)
@@ -572,7 +756,11 @@ def _canonical(name: str) -> str:
 
 
 def _us(time: Mapping[str, Any]) -> float:
-    return units.convert(float(time["value"]), time["unit"], "us")
+    return units.convert(float(time["value"]), time["unit"].lower(), "us")
+
+
+def _ns(time: Mapping[str, Any]) -> float:
+    return units.convert(float(time["value"]), time["unit"].lower(), "ns")
 
 
 def _origin(source: str) -> Origin:
