@@ -1,186 +1,88 @@
 # Score a profile as a forecast
 
-A noise model gives a probability to each outcome of a circuit. Thus a noise model is a
-probabilistic forecast of the counts that a device measures. `nv score` and `noisevault.score`
-measure how well a profile forecasts a counts file. They fit nothing. They use proper scoring
-rules, which give the best expected score to the model that is true.
+A noise model assigns a probability to every outcome of a circuit, making it a probabilistic forecast of measured counts.
+`nv score` and `noisevault.score` evaluate how well one or more profiles forecast a counts file without fitting any parameters.
+They use strictly proper scoring rules, which award the highest expected score to the true distribution.
 
-`nv compare` asks a different question. It fits a gate factor and a readout factor to the counts,
-and it tests if the fitted model explains every circuit. When no factor pair explains the counts,
-`nv compare` reports a poor fit, but it does not say which of two models is closer to the device.
-`nv score` answers that question.
+Whereas `nv compare` fits two error factors and checks whether they explain every circuit, `nv score` ranks arbitrary models directly against the same counts.
+Any profile can be scored if the reference simulator can run the circuits on the measured qubits.
+That includes profiles from another date, another device, or a hand-written file.
 
-## What a score is
+## Scoring rules
 
-For each circuit in the counts file, NoiseVault computes the outcome probabilities of the circuit
-with the reference simulator and the profile. The profile's `unmodeled_error` factors apply, as
-in every export. Then NoiseVault gives each measured shot a score from the probability of its
-outcome. A circuit score is the mean over the shots of the circuit. A total score is the mean
-over all shots of all circuits.
+For outcome probability `p(x)` from the profile (with `unmodeled_error` applied) and measured frequency `f(x)`, a higher score is better.
 
-The profile does not have to be the calibration that the circuits were planned from. A profile
-of another date, of another device or written by hand is valid, if the reference simulator can run
-the circuits on the measured qubits with it. `same_calibration` is true when the profile has the
-calibration fingerprint that the counts file records. `calibration_age` is the run time minus
-`device.calibrated_at`. It is negative for a calibration made after the run.
+- **Log score.** Each shot scores `ln p(x)`, giving circuit mean `sum_x f(x) ln p(x)`. For three or more outcomes, log score is the unique proper local rule up to scale.
+- **Quadratic score.** Each shot scores `2 p(x) - sum_y p(y)^2`, equal to `1` minus the discrete Brier score. It stays finite even when a model is ruled out.
 
-## The two rules
-
-In the formulas, p(x) is the probability that the profile gives outcome x, and f(x) is the
-measured frequency of outcome x in a circuit. A higher score is better for both rules.
-
-- **Log score.** The score of a shot with outcome x is ln p(x). The circuit score is
-  `sum_x f(x) ln p(x)`. For three or more outcomes, the log score is the only proper rule, up to
-  scale, that depends only on the probability of the outcome that occurred.
-- **Quadratic score.** The score of a shot with outcome x is `2 p(x) - sum_y p(y)^2`. The circuit
-  score is `2 sum_x f(x) p(x) - sum_y p(y)^2`. This score is 1 minus the Brier score for a
-  discrete outcome, so a forecast that gives the measured outcome probability 1 scores 1. The
-  quadratic score is always finite.
+The total score averages across all shots of all scored circuits.
+`same_calibration` checks whether the profile matches the counts file's `calibration_fingerprint`, and `calibration_age` equals `run_at - device.calibrated_at`.
 
 ## Ruled out
 
-A profile can give a measured outcome a probability of exactly 0. Some IBM calibrations state a
-readout error of 0 on a qubit, and the device still reads the wrong value on some shots. The log
-score of such a shot is minus infinity. `ruled_out` counts these shots, and the log score of the
-profile is then `-inf`. The profile is ruled out: one shot is enough to prove that the device does
-not follow this model. The quadratic score stays finite, so two ruled-out profiles can still be
-compared with the quadratic rule.
+A profile can assign probability `0` to an outcome that actually occurred, often because of a stated `0` readout error.
+`ruled_out` counts those shots, and the log score becomes `-inf`.
+Even one impossible shot proves the hardware does not follow that exact model, though quadratic score can still rank ruled-out models.
 
-A stated readout error of exactly 0 is usually a count of 0 wrong results in the vendor's test
-shots, not an error that cannot occur. `nv show` names the qubits with such a value, and
-`nv score` gives a hint when the counts measure one of them. `nv score --floor` scores each
-profile with these values replaced, and `Profile.floored()` gives that profile in Python:
+Because a stated `0` usually reflects zero errors in vendor test shots, `nv show` lists `zero_readout_qubits`.
+`nv score --floor` (or `Profile.floored()`) replaces each stated `0` with half the profile's smallest positive readout probability.
 
 ```python
 import noisevault as nv
 
 profile = nv.load("ibm_kingston")
-profile.zero_readouts()  # the qubits with a stated readout probability of exactly 0
-floored = profile.floored()  # each such value replaced; the same profile when there is none
+floored = profile.floored()
+print(profile.zero_readouts(), floored.short_fingerprint)
 ```
 
-The new value is half of the smallest stated readout probability above 0 in the profile. For k
-wrong results in n shots, the estimate (k + 1/2) / (n + 1) is never 0, and for k = 0 it is about
-half of the smallest value that such a count can show. The floored profile has another
-fingerprint, and a provenance note records the change. With the first choice you learn if the
-calibration as stated holds. With the second you learn how good the rest of the calibration is.
+`floored()` updates the fingerprint and appends a provenance note.
+When a profile has no positive readout probability anywhere, `floored()` returns it unchanged and `nv score` prints a hint.
 
-A profile that states no readout probability above 0 has no value for a floor. `floored()` then
-returns the profile as it is, and `nv score` says so in a hint, with and without `--floor`.
+## Excess and shot-noise reference
 
-## The excess and its shot-noise reference
-
-The saturated log score of a circuit is `sum_x f(x) ln f(x)`. No model gets a higher log score on
-the same counts. The excess is the saturated log score minus the log score of the profile:
+The saturated log score `sum_x f(x) ln f(x)` is the highest score possible on the measured counts.
+The `excess` is the gap between saturated log score and profile log score, equal to the plug-in Kullback-Leibler divergence in nats per shot.
 
 ```text
 excess = sum_x f(x) ln( f(x) / p(x) )
 ```
 
-The excess is the plug-in estimate of the Kullback-Leibler divergence from the device to the
-profile, in nats per shot. The total excess is the mean over all shots. A ruled-out profile has
-an infinite excess, and the JSON output gives `null` for it.
+Shot noise makes `excess` positive even for a true model.
+NoiseVault therefore draws 200 bootstrap datasets from the profile (seeded from the counts SHA-256) to compute `excess_noise_mean`, `excess_noise_95`, and the p-value `(1 + count(drawn >= measured)) / 201`.
+A small p-value means the fixed profile does not match the device.
 
-The excess is more than 0 also when the profile is exactly true, because the measured
-frequencies have shot noise. For the reference, NoiseVault draws 200 sets of counts from the
-profile itself, with the same shots for each circuit. The seed comes from the SHA-256 of the
-counts file, as in `nv compare`. `excess_noise_mean` and `excess_noise_95` are the mean and the
-95th percentile of the excess of the drawn sets. The p-value is
-
-```text
-p = (1 + number of drawn sets with excess >= measured excess) / 201
-```
-
-A ruled-out profile has p = 0. This test is a goodness-of-fit test of a fixed model with no
-fitted parameter. A small p-value means that the profile is not the device. It does not say
-which other profile is better.
+On hardware Class C runs (unattested probabilities, filtered results, enabled mitigation, or `"unknown"` origin), `nv score` prints the evidence class.
+It keeps descriptive log and quadratic scores while suppressing the multinomial p-value (`null` in JSON).
+Simulated files (`source: "simulated"`) always compute full p-values normally.
 
 ## The paired test
 
-`paired(a, b)` tests whether forecast a or forecast b scores better on the same counts. Both
-forecasts must score the same counts file and the same circuits. For each rule and each
-outcome x, the test takes the difference d(x) = s_a(x) - s_b(x) of the two scores. For a circuit
-c with N_c shots:
+`paired(a, b)` tests whether forecast `a` or `b` scores higher on the same counts and circuits.
+For each shot difference `d(x) = s_a(x) - s_b(x)` on circuit `c` with `N_c` shots, the normal statistic uses total difference `D = sum_c N_c mean_c` and variance `Var(D) = sum_c N_c var_c`.
 
-```text
-mean_c = sum_x f(x) d(x)
-var_c  = sum_x f(x) d(x)^2 - mean_c^2
-D      = sum_c N_c mean_c
-Var(D) = sum_c N_c var_c
-z      = D / sqrt(Var(D))
-```
+To keep unseen rare outcomes from causing false rejections under the log rule, `paired` applies two safeguards.
 
-`var_c` above uses the measured frequencies. An outcome that no shot showed then adds no
-variance. If such an outcome has a large score difference, the test rejects too often. An
-example is a readout error that profile a states as 0.001 and profile b as 10^-12, on a qubit
-with a true error of 0.00005. In most runs of 2000 shots, no shot shows the error, and profile b
-then looks better on every shot. The test therefore does two more things:
+- **Rare-outcome pooling.** Unseen outcomes with expected count below `1` under both profiles merge into a single pooled outcome.
+- **Unseen-mass variance.** The Good-Turing plus rule-of-three bound `(n_1 + 3) / N_c` (where `n_1` counts singleton outcomes) multiplies the worst unseen `(d(x) - mean_c)^2` and adds to `var_c`.
 
-- **Rare outcomes count as one outcome (log rule).** An outcome is rare when no shot showed it
-  and each profile expects it less than one time in the shots of the circuit. Counts of this size
-  cannot test the probability of one such outcome. The test adds the probabilities of the rare
-  outcomes of a circuit and treats them as one outcome.
-- **Outcomes that no shot showed add variance.** The shots tell how much probability the unseen
-  outcomes can have together: about `(n_1 + 3) / N_c`, where `n_1` is the number of outcomes
-  with exactly one shot. `n_1 / N_c` is the Good-Turing estimate of that probability, and
-  `3 / N_c` is the probability that can stay hidden when no shot shows an event (the rule of
-  three). The test adds this probability times the largest value of `(d(x) - mean_c)^2` over the
-  unseen outcomes to `var_c`.
+In tests of a near-zero readout-error trap, these safeguards cut false verdicts from 92% to 0 of 4,000 runs.
+On a 6-qubit benchmark at 5% nominal level, type-I error stayed conservative at 3.2%.
+They remain heuristic guards rather than a worst-case guarantee against adversarial rare outcomes.
 
-In the example, the test then gave a verdict in 0 of 4000 simulated runs, and the test without
-these two steps gave the wrong verdict in 92% of the runs. In a usual case (6 qubits with a true
-error of 0.03, two profiles with the same expected score), the test rejected in 3.2% of 4000
-runs at the 5% level.
+The log rule decides `better` (`"a"`, `"b"`, or `"neither"` at `p < 0.05`).
+When one model is ruled out, the non-ruled-out model wins.
+When both are ruled out, or when one assigns `0` to an unseen outcome the other expects, the quadratic rule decides.
+Models report `"identical"` only when both `abs(total)` and standard error are at most `1e-12 * scale`.
+A constant non-zero shift across every observed shot (`error == 0`, `abs(total) > 1e-12 * scale`) is therefore reported as `"tested"` with the winning side rather than `"identical"`.
 
-These numbers hold for this example and this usual case, not for each pair of profiles. The two
-steps assume that no unseen outcome has a true probability far above the probability that the
-two profiles give it. One can construct a pair of profiles that breaks this: one rare outcome
-with a very large score difference among many other rare outcomes. The first step then hides
-that outcome, and the test can give a false verdict in most runs. No test of a log score is
-safe against each such case.
-
-The two-sided p-value comes from the standard normal distribution. The result gives the mean
-difference per shot, D / N, with its standard error, z and p for each rule. `better` is `"a"` or
-`"b"` when p is below 0.05, and `"neither"` when it is not.
-
-The log rule decides. These cases have no z:
-
-- One profile is ruled out and the other is not. The profile that is not ruled out is better.
-- Both profiles are ruled out. The log rule gives no verdict, and the quadratic rule decides.
-- One profile gives probability 0 to an outcome that the other profile expects, and no shot
-  showed that outcome. One more shot can then change the difference without limit, so the log
-  rule gives no test, and the quadratic rule decides.
-- The two profiles give the same score to every outcome. The verdict is "no difference".
-
-### When the test is valid
-
-The paired test needs three conditions:
-
-- The shots are independent. A device that drifts during a job gives shots that are not.
-- The number of shots is large enough for the normal approximation. The two steps for rare and
-  unseen outcomes make the test careful, but they give no exact guarantee. No test can be safe
-  against a device that has an outcome with a very large score difference and a probability
-  that the shots cannot show.
-- Both profiles were fixed before you saw the counts. A profile is also fixed when its factors
-  were fitted on other shots or on other circuits. A profile whose factors `nv compare` fitted on
-  the same counts has an advantage that the test does not correct. Such a profile scores better
-  than its true quality, so do not test it on the counts of its fit.
-
-`nv score` tests the best profile against each other profile and makes no correction for the
-number of tests. For a planned comparison of two profiles, give only those two.
+The paired test assumes independent shots, sufficient shots for normality, and models fixed before seeing the scored counts.
+`nv score` tests the top model against each other model with no multiple-testing correction, so pass only two models for a planned pairwise comparison.
 
 ## Held-out data
 
-Two methods of `MeasuredCounts` give counts that a fit did not see:
-
-- `counts.select(names)` gives the same run with only the named circuits.
-- `counts.split(fraction, seed)` divides the shots of each circuit at random, without
-  replacement. The first part gets `round(fraction * shots)` shots of each circuit, and the second
-  part gets the other shots. The same seed gives the same parts. Each part keeps every circuit,
-  so `split` refuses a fraction that leaves a part of a circuit with no shots.
-
-Each result is a new counts file with its own SHA-256, bound to the same calibration as the run.
-`nv compare` and `score` accept it. Fit on one part and score on the other:
+On deep-suite counts containing both `train` and held-out circuits (`test_near` or `test_far`), `nv compare` fits on `train` circuits only.
+It then scores held-out circuits on the fixed forecast.
+For arbitrary counts files, `MeasuredCounts.select(names)` filters circuits and `MeasuredCounts.split(fraction, seed)` splits each circuit's shots randomly without replacement.
 
 ```python
 import noisevault as nv
@@ -198,15 +100,11 @@ print(result.better)
 # a
 ```
 
-The fitted profile is model a, and it scores better than the calibration on the shots that the
-fit did not see.
+Here `fitted` (`a`) beats the unscaled calibration on shots the fit never saw.
 
-## An example
+## CLI example
 
-[`examples/kingston-simulated.counts.json`](../examples/kingston-simulated.counts.json) holds
-counts that NoiseVault simulated from the ibm_kingston calibration of 2026-04-15, with gate
-errors 1.8 times and readout errors 1.3 times the calibration. The command scores the
-calibration and the ibm_fez calibration as forecasts of these counts:
+Score `ibm_kingston@2026-04-15` and `ibm_fez` on [`examples/kingston-simulated.counts.json`](../examples/kingston-simulated.counts.json).
 
 ```text
 $ nv score ibm_kingston@2026-04-15 ibm_fez kingston-simulated.counts.json
@@ -224,78 +122,20 @@ ibm_fez against ibm_kingston@2026-04-15:
     ibm_fez (z = 9.00, p = 2.3e-19, standard error 0.00024)
 ```
 
-The rows put the best profile first. Profiles that are ruled out come last, in the order of
-their quadratic score. The ibm_fez profile states P(1|0) = 0 on qubits 148 and 150. In the
-`readout` circuit, which has no gates, 52 shots read qubit 148 or 150 as 1. These shots rule out
-ibm_fez. The `excess` of ibm_kingston is above its shot noise, because the device of
-the example has more error than the calibration states. In a terminal of 120 columns, the table
-also shows each profile's fingerprint and the `noise 95%` column, the 95th percentile
-of the shot-noise excess. In a narrower terminal, the table leaves out the fingerprint first,
-then the noise column, then the age.
-
-With two or more profiles, one line for each other profile gives the paired test against the
-best profile. `nv score ... --json` prints all numbers, also the scores of each circuit, as one
-JSON object. `nv score` exits with status 0 when it scored every profile.
+`ibm_fez` states `P(1|0) = 0` on qubits 148 and 150, so 52 readout errors rule it out.
+In wider terminals, `nv score` also displays `fingerprint` and `noise 95%`, and `--json` emits every per-circuit and paired metric.
 
 ## Probe circuits and what a score leaves out
 
-A run of the [deep circuit set](recipes.md#run-the-deep-circuit-set) holds two kinds of circuits
-that a score cannot use:
+By default, `score` and `nv score` exclude two circuit types from the exact ranking and list them in `Forecast.left_out`.
 
-- **Probe circuits.** `axis_d64` and `axis_d256` apply one gate 64 and 256 times on each qubit,
-  and the ideal result is 0 on each qubit. `periodic_d*` is a mirror circuit that repeats two
-  layers. In these circuits, a small systematic rotation error of each gate adds up. A noise
-  model from a calibration holds no such error, so it cannot forecast these circuits, and they
-  would decide the score.
-- **Circuits on more than 10 qubits.** The `clifford_n*` circuits run on 20, 40 and 80 qubits.
-  The reference simulator holds 10 qubits at most. `nv score --wide` scores them from samples of a
-  stabilizer simulator, after the ranking. Read
-  [Wide circuits and detection events](wide-and-detectors.md).
+- **Probe circuits (`probe`).** Circuits named `axis_d<N>` or `periodic_d<N>` amplify coherent gate over-rotation and would dominate any stochastic model score.
+- **Wide circuits (`too_wide`).** Circuits on more than 10 qubits exceed the exact density-matrix limit. Pass `--wide` to score wide Clifford circuits with Stim ([Wide circuits and detection events](wide-and-detectors.md)).
 
-With no `circuits=`, `score` leaves out both kinds. `Forecast.left_out` names each circuit with
-its reason, `probe` or `too_wide`. A call that names `circuits=` scores a named probe circuit,
-and it refuses a named circuit on more than 10 qubits. The name decides if a circuit is a probe
-circuit: `axis_d` or `periodic_d` and a number, such as `axis_d64`. A circuit of your own with
-another name, such as `axis_test`, is scored.
-
-`probe_report(profile, counts)` (or `Profile.probe_report(counts)`) shows the probe circuits.
-For each probe circuit, it gives the probability of the ideal result, measured and forecast. For
-each qubit, it gives the fraction of wrong bits, measured and forecast. A bit is wrong when it
-differs from the ideal bit of its qubit. The `readout` column is the fraction of wrong bits of
-the qubit in the `readout` circuit, which has no gate. The growth divides the wrong bits above
-the readout value in `axis_d256` by the same in `axis_d64`. With 4 times the gates, a systematic
-error gives about 16, and an error with no direction gives about 4, when the fractions are
-small. `nv score` prints the report after the ranking, with the forecast of the best profile.
-When that profile cannot simulate a probe circuit, `nv score` prints the ranking and a warning,
-and no report.
-
-These commands simulate a run of the deep circuit set of the bundled `ibm_kingston` profile and
-score the profile on it:
-
-<!-- not-run: makes the deep circuit set, which takes about one minute -->
-```python
-from datetime import UTC, datetime
-
-import noisevault as nv
-from noisevault import wide
-from noisevault.counts import simulate
-from noisevault.reference import MAX_QUBITS
-from noisevault.suite import suite
-
-kingston = nv.load("ibm_kingston")
-circuits = suite(kingston)
-narrow = [c for c in circuits if len(c.qubits) <= MAX_QUBITS]
-run_at = datetime(2026, 4, 16, 9, 30, tzinfo=UTC)
-run = simulate(kingston, narrow, shots=1250, seed=1, run_at=run_at)
-# simulate holds 10 qubits at most, so Stim samples the wider circuits.
-wider = [
-    c.model_dump(mode="json")
-    | {"shots": 1250, "counts": wide.counts(wide.sample(kingston, c, 1250, seed=1))}
-    for c in circuits
-    if len(c.qubits) > MAX_QUBITS
-]
-run.model_copy(update={"circuits": run.to_dict()["circuits"] + wider}).save("deep.counts.json")
-```
+Passing explicit `circuits=` scores named probe circuits while still refusing circuits above 10 qubits.
+`Profile.probe_report(counts)` reports measured versus forecast ideal probabilities and per-qubit wrong-bit fractions alongside `readout`.
+It also reports the `axis_d256` to `axis_d64` growth ratio, which sits near 4 for stochastic error and near 16 for coherent over-rotation.
+`nv score` prints this probe report below the ranking using the best-ranked profile.
 
 ```text
 $ nv score ibm_kingston deep.counts.json
@@ -322,14 +162,8 @@ qubit  readout   periodic_d48       axis_d64      axis_d256  growth
 149      0.011  0.170 / 0.178  0.018 / 0.021  0.059 / 0.054     7.5
 150      0.010  0.119 / 0.133  0.017 / 0.020  0.053 / 0.055     6.0
 151      0.009  0.095 / 0.104  0.018 / 0.017  0.049 / 0.047     4.2
-
-growth: wrong bits above the readout value in axis_d256, divided by the same in
-  axis_d64. When the fractions are small, a systematic rotation error gives
-  about 16, and an error with no direction about 4.
 ```
 
-The simulated device has the errors of the profile and no systematic error. Thus the forecast
-agrees with the measured values, and the growth is near 4. Few wrong bits make a growth
-uncertain: in `axis_d64`, qubit 149 has only about 9 wrong shots above the readout value. On a
-real IBM device, the growth was 11 to 20 on 7 of 8 qubits, and `axis_d256` gave 0.36 to 0.90
-wrong bits on a qubit where the forecast was 0.05 to 0.13.
+In this simulated run without coherent error, measured and forecast values agree and growth sits near 4.
+On real IBM hardware, observed growth reached 11 to 20 on 7 of 8 qubits.
+On `axis_d256`, wrong-bit fractions ranged from `0.36` to `0.90` against forecasts of `0.05` to `0.13`.

@@ -1,13 +1,10 @@
 # The calibration of a device over time, as one table
 
-`nv history` collects the calibrations of one device over a range of dates. It writes their
-values as one table, with one row for each value. You can then plot the drift of a qubit or
-give the table to a model.
+`nv history` collects calibrations of one device over a date range and writes every qubit and gate value into one table for plotting or analysis.
 
 ## One command
 
-This command asks IBM's public endpoint for the calibration of `ibm_fez` at the start of each
-day from 1 to 3 November 2026. It needs the network and no account:
+Query IBM's public endpoint for `ibm_fez` at the start of each day with no account required.
 
 ```bash
 nv history ibm_fez --from 2026-11-01 --to 2026-11-03 -o fez.csv
@@ -22,7 +19,7 @@ ibm_fez from 2026-11-01T00:00:00Z to 2026-11-03T00:00:00Z, every 1 day (ibm)
 saved: fez.csv
 ```
 
-The first rows of `fez.csv`:
+The first rows of `fez.csv` look like this.
 
 ```text
 device,calibrated_at,fingerprint,kind,gate,qubit_a,qubit_b,value,unit
@@ -31,50 +28,35 @@ ibm_fez,2026-10-31T23:49:19Z,nv:a75951ec747b,t1,,1,,215.401801498,us
 ibm_fez,2026-10-31T23:49:19Z,nv:a75951ec747b,t1,,2,,147.143895332,us
 ```
 
-Without `-o`, the command writes the table as CSV to standard output. With `--json`, it writes
-one JSON value: the range, the list of calibrations, the columns, and the rows. Progress goes to
-standard error. The command asks no question, and a failure exits with status 1.
+Without `-o`, `nv history` writes CSV to standard output, and `--json` emits one JSON object (`device`, `source`, `from`, `to`, `step_seconds`, `calibrations`, `columns`, `rows`).
+`--step` sets the sampling interval (`1d` default, `12h`, or `30m`), deduplicating repeated calibrations automatically.
+Because each step fetches the calibration active at that timestamp, the first returned calibration can precede `--from`.
 
-`--step` sets the time between two steps: `1d` (the default), `12h` or `30m`. Each step gives
-the calibration in effect at the time of the step. Thus the first calibration can be older
-than `--from`, as in the example. Two steps that give the same calibration time give one
-calibration in the table.
+## Columns
 
-## The columns
-
-| Column | Value |
+| Column | Content |
 | --- | --- |
-| `device` | The profile id, such as `ibm_fez`. |
-| `calibrated_at` | The calibration time, in UTC, in ISO 8601 form. |
-| `fingerprint` | `nv:` and 12 hexadecimal digits. `nv.load(ref, expect=...)` accepts it. |
-| `kind` | `t1`, `t2`, `p1_given_0`, `p0_given_1`, `gate_error` or `gate_duration`. |
-| `gate` | The gate, such as `sx` or `cz`. Empty for a value of a qubit. |
-| `qubit_a` | The qubit, or the first qubit of a gate. |
-| `qubit_b` | The second qubit of a two-qubit gate. Empty for one qubit. |
-| `value` | The number. |
-| `unit` | `us` for T1 and T2, `ns` for a duration, empty for a probability or an error. |
+| `device` | Profile id such as `ibm_fez`. |
+| `calibrated_at` | Calibration timestamp in ISO 8601 UTC format. |
+| `fingerprint` | Short fingerprint (`nv:` plus 12 hex digits) accepted by `expect=`. |
+| `kind` | `t1`, `t2`, `p1_given_0`, `p0_given_1`, `gate_error` (average infidelity), or `gate_duration`. |
+| `gate` | Gate name (`sx`, `cz`), blank for qubit properties. |
+| `qubit_a` | Qubit index, or first qubit of a two-qubit gate. |
+| `qubit_b` | Second qubit of a two-qubit gate, blank for 1-qubit entries. |
+| `value` | Numeric value. |
+| `unit` | `us` for T1 and T2, `ns` for durations, blank for probabilities and infidelities. |
 
-`p1_given_0` is the probability to read 1 when the qubit is in 0. `p0_given_1` is the
-probability to read 0 when the qubit is in 1. `gate_error` is the average gate infidelity, as in
-the [profile format](profile-format.md).
-
-The table holds the values of each qubit and of each gate on one or two qubits. A value that a
-profile gives only for the whole device is not in the table.
-
-The table has no column for the date of each value. A profile keeps only the oldest, median and
-newest date of each kind of value, in `provenance.extra["value_times"]`. Thus NoiseVault cannot
-give the date of one value.
+Device-wide fallback values are omitted from the table, and per-metric timestamps stay summarized in `provenance.extra["value_times"]` rather than as an extra column.
 
 ## Sources
 
-| `--source` | What it reads | Network |
+| `--source` | Input | Network |
 | --- | --- | --- |
-| `ibm` (the default) | IBM's public endpoint, one pull for each step. | Yes |
-| `offline` | Each profile of the device that loads offline, with a calibration time in the range. These are the profiles that `nv list` shows. `--step` has no effect. | No |
-| `archive` | A local copy of the [IBM calibration archive](data-sources.md#ibm-calibration-archive-on-hugging-face). Give the file with `--archive FILE`. One read of the file for each step. | No |
+| `ibm` (default) | IBM's public endpoint, one pull per step | Yes |
+| `offline` | Local bundled and vault profiles within the date range (`--step` ignored) | No |
+| `archive` | Local parquet file of the [IBM calibration archive](data-sources.md#ibm-calibration-archive-on-hugging-face) via `--archive FILE` | No |
 
-<!-- not-run: needs the 66 MB file that hf download writes -->
-```python
+```text
 import noisevault as nv
 
 path = "data/train-00000-of-00001.parquet"
@@ -84,8 +66,7 @@ print(table.summary())
 
 ## Load the table in pandas
 
-The block below runs offline. It reads the bundled profile of `ibm_fez`, makes one column for
-each qubit, and prints the T1 of qubit 0:
+This offline example exports the bundled `ibm_fez` calibration and pivots T1 across qubits.
 
 ```python
 import noisevault as nv
@@ -101,19 +82,11 @@ print(round(t1[0].iloc[0], 1))
 # 48.8
 ```
 
-`nv.history` gives the same result as the command. The result has `rows`, `to_csv(path)`,
-`to_dict()` and `summary()`. `to_csv()` with no path returns the CSV text.
+`nv.history(...)` mirrors the CLI and returns an object with `rows`, `to_csv(path=None)`, `to_dict()`, and `summary()`.
 
 ## Limits
 
-- **One pull for each step.** Each step of the `ibm` source makes one pull, and one pull
-  sends two requests to the endpoint. The command waits 0.5 seconds between two steps. A range
-  has at most 400 steps. For a longer range, use a larger step, such as `--step 7d`.
-- **The public endpoint has no data for a retired device.** On 2026-11-14, the endpoint did not
-  list `ibm_torino`, at any date. The command then fails at the first step. Use
-  `--source offline` for the profiles that you pulled before, or `--source archive`.
-- **A value keeps the date of its own calibration.** IBM gives each value its own date. A value
-  can be some days older than the calibration time of its row. Read
-  [the ages of IBM values](limitations.md#limits-of-the-data) for the typical ages.
-- **A failed step stops the command.** The error names the step and its date, and the command
-  writes no file. NoiseVault writes no part of a table.
+- **Rate and step limit.** `--source ibm` waits 0.5 s between steps and allows at most 400 steps per call. Increase `--step` (such as `7d`) for longer spans.
+- **Retired devices.** IBM's public endpoint drops retired devices like `ibm_torino`. Use `--source offline` or `--source archive` instead.
+- **Per-metric age.** Individual IBM metrics can be days older than `calibrated_at` ([Limits of the data](limitations.md#limits-of-the-data)).
+- **Atomic failure.** Any failed step stops the command and writes no partial file.

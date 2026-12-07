@@ -1,35 +1,27 @@
 # My device result differs from my simulation
 
-You ran a circuit on an IBM device and on a simulator, for example a fake backend. The two
-results differ much. Is the noise model wrong, old or incomplete? This page shows how to measure
-the gap for your own circuit, in four steps:
+When hardware counts disagree with a fake-backend simulation, four steps measure the gap on your exact circuit.
 
-1. Get the calibration that was in effect when your job ran.
-2. Score your own counts against that calibration.
-3. Read the result.
-4. Find the cause.
+1. Pull the calibration active when your job ran.
+2. Score your measured counts against that calibration.
+3. Read whether the gap exceeds shot noise.
+4. Separate calibration drift from excess hardware error.
 
-The steps need your circuits as the device ran them, and the counts of the device. The circuits
-must use the native gates of the device, on its physical qubits, as `transpile(circuit, backend)`
-gives them.
+You need your transpiled circuits on physical qubits and the counts returned by the device.
 
 ## 1. Get the calibration of the job time
 
-A fake backend holds one old calibration. The device had another calibration on the day of your
-job. `nv pull --job` reads the start time of the job through your IBM Quantum account, and saves
-the calibration that was in effect at that time:
+Fake backends freeze an old snapshot.
+Use `nv pull --job` to fetch the calibration active when your IBM Quantum job started.
 
 ```bash
 nv pull ibm_kingston --job JOB_ID
 ```
 
-The command prints the start time that it used. The vault keeps the calibration after the device
-retires, so you can score the same counts again later.
+The command prints the start timestamp and saves the profile in your vault permanently.
+With a `qiskit-ibm-runtime` `SamplerV2` job object (no twirling, dynamical decoupling, or unbound parameters), `nv.from_ibm_job` loads both the profile and counts in one call.
 
-With the job object of qiskit-ibm-runtime, one call gives the calibration and the counts:
-
-<!-- not-run: needs a finished SamplerV2 job of IBM Quantum -->
-```python
+```text
 import noisevault as nv
 from qiskit_ibm_runtime import QiskitRuntimeService
 
@@ -38,15 +30,10 @@ profile, counts = nv.from_ibm_job(job)
 print(profile.score(counts).summary())
 ```
 
-`from_ibm_job` reads a SamplerV2 job with no parameter values. It refuses a job that used gate
-twirling, measurement twirling or dynamical decoupling, because the device then ran other gates
-than the circuit lists. The SamplerV2 defaults use none of them.
-
 ## 2. Score your own counts
 
-With no job object, give your circuits and your counts to `nv.counts_from_qiskit`. This page
-has no device, so a second profile plays the device. It has the same calibration, with 1.8
-times the gate errors and 1.3 times the readout errors. `simulate` draws its counts.
+Without a job object, pass your transpiled circuits and Qiskit counts to `nv.counts_from_qiskit`.
+This offline example simulates a device at 1.8 times gate error and 1.3 times readout error.
 
 ```python
 from datetime import UTC, datetime
@@ -116,47 +103,26 @@ print(profile.score(counts).summary())
 # largest excess mirror (0.01704)
 ```
 
-The counts file names your Qiskit version. The hash of the counts and the shot noise thus
-change with that version, and the example shows `...` for them.
-
-For your own run, give your circuits and the counts of the device. Give the calibration from
-step 1 as `profile`, and the start time of the job as `run_at`. A key of Qiskit counts can have spaces
-between registers, as in `"01 1"`. The function removes them.
-
-The function keeps the device qubits that have a gate or a measurement, and drops the idle
-qubits. A circuit can act on a qubit that it does not measure, such as qubit 150 of `ghz`. The
-score then sums over the outcomes of that qubit. Each measurement must come after the last gate
-on its qubit. The function refuses a circuit that the counts file cannot hold, such as a circuit
-with `reset` or `if_test`. The hint says what to do.
+`counts_from_qiskit` strips idle device qubits and register spaces, sums over unmeasured routed qubits like qubit 150 above, and rejects mid-circuit resets, measurements, or `if_test`.
 
 ## 3. Read the result
 
-- **`excess`** is how far the profile is from the best possible forecast of the counts. It is 0
-  for a perfect profile, apart from shot noise.
-- **`shot noise`** is the excess that shot noise alone gives in 95% of the cases, if the profile
-  is right. `p` is the probability of an excess this large from shot noise alone.
-- **`largest excess`** names the circuit that the profile describes worst.
+- **`excess`** measures how far the profile sits from the best possible forecast.
+- **`shot noise`** is the 95th percentile of `excess` expected from finite shots alone, with `p` giving the probability of seeing an excess this large by chance.
+- **`largest excess`** identifies the circuit with the biggest mismatch.
 
-Here the excess is 0.01013, and shot noise explains only 0.00137 (p = 0.005). So the gap is
-real, and the counts have enough shots to show it. The `mirror` circuit has most of the gap.
-When the excess is inside the shot noise, the calibration of the job time explains your result.
-The gap to your fake backend then most likely comes from the old calibration of the fake backend.
+Here `0.01013` far exceeds shot noise (`p = 0.005`), concentrated in `mirror`.
+If `excess` stays inside shot noise, the job-time calibration already explains your counts and your fake backend was stale.
 
 ## 4. Find the cause
 
-Compare the calibration of the fake backend with the calibration of your job. The bundled
-profile `ibm_kingston` holds the data of the fake backend `FakeKingston`. The second profile is
-the one that step 1 saved. Use the date that step 1 printed:
+Diff the fake backend snapshot against the job-time calibration to spot drifted qubits or pairs.
 
 ```bash
 nv diff ibm_kingston ibm_kingston@2026-04-16
 ```
 
-`nv diff` lists the qubits and pairs that changed most. A qubit of your circuit in that list is
-a cause of the gap.
-
-`nv compare` fits one factor for the gate errors and one factor for the readout errors. The
-factors tell how far the errors of the device were from the calibration:
+Then run `nv compare` to see how much excess gate or readout error remains beyond the job-time calibration.
 
 ```text
 $ nv compare ibm_kingston@2026-04-15 my.counts.json
@@ -164,19 +130,15 @@ $ nv compare ibm_kingston@2026-04-15 my.counts.json
 gate errors     x2.01 (95% interval 1.77 to 2.25)
 readout errors  x1.19 (95% interval 0.892 to 1.51)
 fit             within shot noise on every circuit (p = 0.9)
+evidence        simulated
+split           no held-out split
 ```
 
-Here the device had about twice the gate errors of the calibration. The intervals contain the
-factors that made the counts, 1.8 and 1.3. [Scoring](scoring.md) defines each number of a score,
-and [Is my noise model any good?](first-score.md) shows how to check a fitted profile.
+Both 95% intervals contain the true simulation factors (`1.8` and `1.3`).
+See [Scoring](scoring.md) and [Is my noise model any good?](first-score.md) for next steps.
 
 ## Limits
 
-- **A circuit on more than 10 used qubits has no exact forecast.** The reference simulator holds
-  10 qubits. The score names such a circuit and leaves it out.
-- **Idle time between gates adds no error.** The score models the idle time of a `delay`
-  instruction only. To include the idle error, schedule the circuit before you run it, such as
-  `transpile(circuit, backend, scheduling_method="alap")`. Give `dt=backend.dt` for delays in
-  units of `dt`.
-- **The counts file records the circuits as the device ran them.** Give the transpiled circuits,
-  not the circuits before transpilation.
+- Exact scoring holds at most 10 active qubits per circuit and skips wider circuits.
+- Idle error applies only to explicit `delay` instructions. Schedule with `scheduling_method="alap"` and pass `dt=backend.dt` for `dt`-unit delays.
+- Pass transpiled physical circuits as executed, never pre-transpilation logical circuits.

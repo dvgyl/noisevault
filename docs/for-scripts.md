@@ -1,29 +1,23 @@
-# NoiseVault for scripts and AI agents
+# NoiseVault for scripts and automation
 
-This page is for a program that calls NoiseVault: a shell script, a CI job or an AI agent. It
-gives the rules that each command follows, and the JSON output of each command.
+This page defines the command contract, exit statuses, and JSON output keys for shell scripts, CI jobs, and other automated tools.
 
 ## Rules of each command
 
-- **The result goes to standard output.** Progress, warnings, hints and errors go to standard
-  error. A program can read standard output alone.
-- **`--json` gives the result as one JSON value** on standard output, with no color and no
-  line wrapping. The text output is for people, and its layout can change between versions.
-- **No command asks a question.** A command never waits for input.
-- **The exit status tells the outcome:**
+- **Standard output holds data only.** Progress spinners, warnings, hints, and errors go to standard error.
+- **`--json` prints one JSON value** on standard output with no color and no wrapping. Human text output can change layout between releases.
+- **No command prompts interactively.** Every CLI command exits without waiting for input.
+- **Exit statuses follow one convention.**
 
   | Status | Meaning |
   | --- | --- |
-  | 0 | The command did its work. |
-  | 1 | An error, or a check that did not pass (`nv check`, `nv validate --strict`). |
-  | 2 | A wrong command line, such as a missing argument. |
+  | 0 | Command succeeded. |
+  | 1 | Runtime error, or a failed check (`nv check`, `nv validate --strict`). |
+  | 2 | Invalid command line, such as a missing argument. |
 
-- **An error is one line that starts with `error:`** on standard error. A second line that
-  starts with `hint:` says what to do, when NoiseVault knows it.
-- **A profile has a fingerprint.** `nv:` and 12 hexadecimal digits name one calibration with its
-  values. Record the fingerprint of each profile that a result used.
-- **Only `nv pull` and `nv history` use the network.** `nv history` uses it with
-  `--source ibm`, the default. Each other command works offline.
+- **Errors print on standard error** as one line starting with `error:`, followed by an optional `hint:` line and, for vendor import errors, a `report:` URL.
+- **Every profile has a physics fingerprint** (`nv:` plus 12 hex digits in short form). Record it next to every automated result.
+- **Only `nv pull` and `nv history` (with default `--source ibm`) use the network.** Every other command runs offline.
 
 ```text
 $ nv show no_such_device --json
@@ -33,40 +27,29 @@ $ echo $?
 1
 ```
 
-## The commands and their JSON output
+## Commands and JSON output
 
-| Command | What it does | Top-level JSON keys |
+| Command | Purpose | Top-level JSON keys |
 | --- | --- | --- |
-| `nv list --json` | Lists the profiles that load offline | A list of objects: `ref`, `id`, `date`, `calibrated_at`, `technology`, `vendor`, `num_qubits`, `processor`, `source_kind`, `data_kind`, `license`, `redistributable`, `location`, `fingerprint` |
-| `nv show REF --json` | Describes one profile | `ref`, `id`, `calibrated_at`, `vendor`, `processor`, `technology`, `num_qubits`, `connectivity`, `natives`, `median_t1_us`, `median_t2_us`, `median_readout_error`, `median_p1_given_0`, `median_p0_given_1`, `zero_readout_qubits`, `disabled_qubits`, `unusable_qubits`, `value_ages`, `provenance`, `fingerprint`, `short_fingerprint`, `assumptions`, `notes`, `effects`, `unmodeled_error`, `unmodeled_note` |
-| `nv diff A B --json` | Compares two profiles | `before`, `after`, `before_fingerprint`, `after_fingerprint`, `identical`, `time_delta_seconds`, `medians`, `qubits`, `pairs`, `newly_disabled`, `reenabled`, `pairs_added`, `pairs_removed`, `qubits_added`, `qubits_removed`, `warnings` |
-| `nv history DEVICE --from DATE --to DATE --json` | Gives the calibration values of a device over a range of dates as one table | `device`, `source`, `from`, `to`, `step_seconds`, `calibrations`, `columns`, `rows` |
-| `nv check REF --json` | Checks each framework export against the reference | `profile_id`, `fingerprint`, `passed`, `layout`, `shots`, `seed`, `circuits`, `frameworks`, `skipped`, `failed`, `note` |
-| `nv compare REF COUNTS --json` | Fits a gate factor and a readout factor to counts | `profile_id`, `fingerprint`, `calibration`, `counts`, `source`, `backend`, `run_at`, `calibration_age_hours`, `qubits`, `circuits`, `gates`, `readout`, `deviance`, `dof`, `dispersion`, `p_value`, `resamples`, `impossible_shots`, `ruled_out`, `notes`, `note` |
-| `nv score REF... COUNTS --json` | Scores profiles as forecasts of counts, with no fit | `counts`, `source`, `backend`, `run_at`, `qubits`, `models`, `paired`, `floor`, `zero_readout_qubits`, `probes`, `wide` |
-| `nv schema` | Prints the JSON Schema of the profile format | The schema itself |
+| `nv list --json` | List offline profiles | Array of objects with `ref`, `id`, `date`, `calibrated_at`, `technology`, `vendor`, `num_qubits`, `processor`, `source_kind`, `data_kind`, `license`, `redistributable`, `location`, `fingerprint` |
+| `nv show REF --json` | Inspect one profile | Identity and medians `ref`, `id`, `calibrated_at`, `vendor`, `processor`, `technology`, `num_qubits`, `connectivity`, `natives`, `median_t1_us`, `median_t2_us`, `median_readout_error`, `median_p1_given_0`, `median_p0_given_1`. Diagnostics and provenance `zero_readout_qubits`, `disabled_qubits`, `unusable_qubits`, `value_ages`, `provenance`, `fingerprint`, `short_fingerprint`, `assumptions`, `notes`, `effects`, `unmodeled_error`, `unmodeled_note`. |
+| `nv diff A B --json` | Diff two profiles | `before`, `after`, `before_fingerprint`, `after_fingerprint`, `identical`, `time_delta_seconds`, `medians`, `qubits`, `pairs`, `newly_disabled`, `reenabled`, `pairs_added`, `pairs_removed`, `qubits_added`, `qubits_removed`, `warnings` |
+| `nv history DEVICE --from DATE --to DATE --json` | Table of calibrations over time | `device`, `source`, `from`, `to`, `step_seconds`, `calibrations`, `columns`, `rows` |
+| `nv check REF --json` | Verify framework exports | `profile_id`, `fingerprint`, `passed`, `layout`, `shots`, `seed`, `circuits`, `frameworks`, `skipped`, `failed`, `note` |
+| `nv compare REF COUNTS --json` | Fit error factors and score held-out circuits | Core fit keys `profile_id`, `fingerprint`, `calibration`, `counts`, `source`, `backend`, `run_at`, `calibration_age_hours`, `qubits`, `circuits`, `gates`, `readout`, `deviance`, `dof`, `dispersion`, `p_value`, `resamples`. Qualification and split keys `impossible_shots`, `unresolved_shots`, `fit_on`, `split_note`, `held_out`, `qualification`, `ruled_out`, `notes`, `note`, optional `written`. |
+| `nv score REF... COUNTS --json` | Rank profiles as forecasts | `counts`, `source`, `backend`, `run_at`, `qubits`, `evidence_class`, `qualification`, `models`, `paired`, `floor`, `zero_readout_qubits`, `probes`, `wide` |
+| `nv schema` | Print profile JSON Schema | The JSON Schema object itself |
 
-`nv pull`, `nv cite`, `nv validate` and `nv doctor` print text. Without `--json`, `nv history`
-prints its table as CSV. [Profile format](profile-format.md)
-and [Counts format](counts-format.md) define the two file formats, and [Scoring](scoring.md)
-defines each number of `nv score`.
+`nv pull`, `nv cite`, `nv validate`, and `nv doctor` print plain text, and `nv history` prints CSV without `--json`.
+Missing or non-finite values serialize as `null`, such as the log score of a ruled-out profile (`ruled_out > 0`) or suppressed p-values on hardware Class C runs.
 
-A value that does not exist is `null`. A number that is not finite is also `null`: the log score
-of a profile that is ruled out is `null`, and its `ruled_out` is above 0.
+Inside `qualification`, NoiseVault reports `count_origin`, `evidence_class`, `route`, `device_type`, `calibration_binding`, `completion`, `split_valid`, `interval_eligible`, and `ineligible_reasons`.
+In `nv score --json`, each entry of `models` includes `left_out` (each skipped circuit's `name` and `reason`).
+`probes` holds the [probe report](scoring.md#probe-circuits-and-what-a-score-leaves-out) for the top profile or `null`, and `wide` holds the [wide-circuit report](wide-and-detectors.md) when `--wide` is passed.
 
-`nv score` does not score each circuit of a counts file. Each entry of `models` has `left_out`,
-a list of the circuits that the score did not use, each with `name` and `reason`. `probes` holds
-the [probe report](scoring.md#probe-circuits-and-what-a-score-leaves-out) with the forecast of
-the best profile. It is `null` when the counts hold no probe circuit, and when the best profile
-cannot simulate a probe circuit. In the second case, a `warning:` line on standard error gives
-the reason. `wide` holds the [score of the circuits on more than 10 qubits](wide-and-detectors.md) when you
-give `--wide`. In each other case it is `null`. The top-level `qubits` names each qubit that the
-counts measure. The qubits of the
-scored circuits are in `circuits` of each entry of `models`.
+## Gate a CI job on a score
 
-## A check in a script
-
-This script fails when a profile does not describe the counts of a device:
+This shell snippet fails if the profile is ruled out or its excess sits above the 95% shot-noise reference.
 
 ```bash
 nv score ibm_kingston@2026-04-15 run.counts.json --json > score.json || exit 1
@@ -81,12 +64,11 @@ sys.exit(1 if ruled_out or beyond_noise else 0)
 EOF
 ```
 
-`models` is in the order of the score, best first. `excess_noise_95` is the excess that shot
-noise alone gives in 95% of the cases, if the profile is right.
+`models` is ordered best first, and `excess_noise_95` is the 95th percentile of shot noise for an exact model.
 
-## The same in Python
+## Call the same API from Python
 
-Each command has a function with the same name and the same result:
+Every CLI command mirrors a Python function whose result exposes `to_dict()` (matching `--json`) and `summary()` (matching text output).
 
 ```python
 import noisevault as nv
@@ -100,5 +82,4 @@ print(forecast.ruled_out, forecast.to_dict()["circuits"][0]["name"])
 # 0 ghz_chain
 ```
 
-`expect=` makes `nv.load` fail when the fingerprint is not the one that you recorded. A result
-object has `to_dict()` with the data of `--json`, and `summary()` with the text output.
+Pass `expect=` to `nv.load` so any fingerprint drift stops execution immediately.

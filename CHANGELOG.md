@@ -7,48 +7,29 @@ This file lists all notable changes to NoiseVault. Versions follow
 
 ### Added
 
-- **A converter for a calibration history in four tables.**
-  `python -m study.archive_tables FOLDER --out FILE` converts a calibration history of IBM
-  devices in four tables, collected through the public API, to one parquet table. The archive
-  scripts read this table with no other change. `study.archive` now reads `cx_gate_error` and
-  `ecr_gate_error` as 2-qubit errors. It gives their regression to the mean when the file holds
-  them.
+- **Shared run qualification and evidence classes.** `noisevault.qualification` adds closed evidence classes (`A`, `B`, `C`), count origins, calibration binding, completion status, and structured reason codes shared by `nv compare`, `nv score`, and `scripts/build_realism_table.py`.
+- **Train-only fitting and held-out scoring in `nv compare`.** On deep-suite runs with `train` and held-out (`test_near` or `test_far`) circuits, `nv compare` and `Profile.compare()` fit on training circuits only. They report held-out profile TVD, fitted TVD, log loss, and Brier score separately, while `plan()`-only files keep the all-circuit fit labeled `no held-out split`.
+- **Standalone Profile 1.x specification and vendor cross-reference.** [docs/profile-format.md](docs/profile-format.md) documents additive-only 1.x compatibility, missing-field behavior, vendor architecture and compiler basis tables, a complete vendor field cross-reference with UCC mapping, and validated vendor examples.
+- **Braket runner controls and attempt tracking.** `scripts/run_on_braket.py` adds `--tests` (default 2), `--max-circuits`, `iqm_emerald` pricing, and live `ONLINE` submission guards. It writes preview manifests bound via `--confirm-cost USD HASH12`, private `<stem>.attempt.json` records, raw pre- and post-run `GetDevice` captures, and per-entry provenance with Rigetti executed-qubit checks.
+- **Real-payload CI slots and issue reporting.** `SourceDataError` exposes a vendor-import issue link via `report_url` and CLI stderr without altering `hint`. Added GitHub issue forms for vendor import failures and hardware replication reports. Also added Apache-2.0 Rigetti QCS ISA fixtures and SHA-256-pinned Braket and IonQ real-payload test slots.
+- **A converter for a calibration history in four tables.** `python -m study.archive_tables FOLDER --out FILE` converts a four-table IBM calibration history into one parquet table that the archive scripts read directly. `study.archive` now reads `cx_gate_error` and `ecr_gate_error` as 2-qubit errors.
 
 ### Changed
 
-- **`Profile.unusable_qubits()` names two more kinds of qubit.** A qubit is now also unusable
-  when the device has 2-qubit gates but the qubit is connected to no other qubit, and when each
-  of its calibrated 1-qubit gates is disabled or at or past full depolarization while other
-  qubits have a usable one. `suggest_layout` and `nv show` follow. On `ibm_kingston@2026-04-15`
-  this adds qubits 112, 113 and 131, whose 1-qubit gates IBM disables.
-- **The Braket importer disables a gate at or past full depolarization** and leaves out a T1 or
-  T2 of 0 or less. For standardized v3, a device-wide default at or past full depolarization
-  disables that gate on every qubit. The notes of the profile name each one.
+- **Class C inference suppression and realism table updates.** Hardware Class C runs print the evidence class and suppress intervals and p-values in `nv compare`, `nv score`, and `scripts/build_realism_table.py`. Simulated files keep full intervals. `scripts/build_realism_table.py` ingests attempt records, tracks Count 1 and Count 2 totals separately, and shows profile-to-fitted TVD and held-out scores with plain fit wording. It also moves early November IBM runs to an `Early runs` descriptive section.
+- **Experiment design checks.** `noisevault.design.design` raises `NoiseVaultError` when fewer than `tests` held-out circuits exist, enforces `max_circuits`, checks full training-set two-factor identifiability, and reports both gate and readout standard errors.
+- **Updated public documentation.** Refreshed [README.md](README.md) for Qiskit 2.6 and Aer 0.18 with the capture-once workflow. Shortened every public guide and reference and switched them to plain punctuation.
+- **`Profile.unusable_qubits()` names two more kinds of qubit.** A qubit is now unusable if it is isolated on a device with 2-qubit gates. It is also unusable if every non-virtual 1-qubit gate on it is disabled or at or past full depolarization. `suggest_layout` and `nv show` follow.
+- **Braket, IonQ, and Rigetti importer coverage.** `nv.from_braket` accepts uppercase time units, `SIMULTANEOUS_INTERLEAVED_RANDOMIZED_BENCHMARKING`, and directional `READOUT_ERROR_0_TO_1` and `READOUT_ERROR_1_TO_0` error probabilities. It skips non-gate `Two_Qubit_Clifford` entries, disables Rigetti `(0.5, standardError 1.0)` placeholders, and preserves unnamed qubits on sparse v3 overrides (such as AQT IBEX-Q1). It also supports IonQ `provider.fidelity.1Q.mean` and `activeResetDuration`, and prefers IQM `T2_echo`. `nv.from_ionq` accepts Unix epoch `date` values and `timing.reset` durations. `nv.from_rigetti` stores per-metric timestamps in `provenance.extra["value_times"]`.
 
 ### Fixed
 
-- **`scripts/run_on_braket.py` keeps the counts of a partly failed run.** A failed task or a
-  failed entry of a program set no longer loses the counts of the other circuits. The counts
-  file records each failure under `execution.options.failed`. A circuit with no shots counts as
-  a failure. A task that is still running when the wait ends keeps the job file, and so does a
-  run with no counts.
-- **`scripts/run_on_braket.py` checks the calibration after the run.** It reads the device
-  again after the run. A new calibration from before the end of the run, or with no date, marks
-  the check inconclusive under `execution.options.calibration_check`. `run_at` is now the
-  earliest creation time of a task, and each task's creation and end time is saved.
-- **`scripts/run_on_braket.py` treats only a client error as a refusal.** A server error, a
-  timeout, a 408 or a 409 keeps the job file, because Braket may have created the task. The
-  script also refuses a price below its own price of a known device, and stops before it
-  submits when another run saved the counts first. A request that Braket did not answer stays
-  in the counts file under `execution.options.unconfirmed`.
-- **`scripts/run_on_braket.py` fits each device better.** A Rigetti single task turns off
-  qubit rewiring. Rotation angles go into (-pi, pi]. Each AWS call uses the region of the device
-  ARN. AQT IBEX-Q1 takes at most 2,000 shots in one task, as the AWS quotas say. A 2-qubit gate
-  on a pair that the connectivity graph does not list stops the run before it submits. IonQ
-  counts that Braket computed from probabilities keep those probabilities.
-- **A row with no value is not a row of the archive statistics.** `study.archive` and
-  `study.archive_zeros` now drop a row whose value is NaN. Before, such a row counted as a
-  value and as a change.
+- **Unresolved small probabilities in `nv compare`.** Tiny positive outcomes below floating-point rounding now count as `unresolved_shots` and remain in the likelihood. They no longer falsely rule out the profile as `impossible_shots`.
+- **Narrower `score.paired` identical check.** `score.paired` now requires both mean score difference and standard error to sit within tolerance before reporting `"identical"`, preventing zero-variance constant shifts from returning `"identical"`.
+- **Cirq zero-angle `PhasedXZGate` and Stim DEM erasure note.** `to_cirq()` skips 1Q `r` error on pure Z `PhasedXZGate` rotations. `to_stim()` notes that static `detector_error_model()` treats `HERALDED_ERASE` as unflagged flips unless a decoder uses herald records.
+- **Braket device caps and task-first collection.** `scripts/run_on_braket.py` caps IQM Garnet and Emerald at 20,000 shots per task and pins AQT IBEX-Q1 to single-task execution (2,000-shot cap). It filters IonQ Forte-1 circuits above 2,000 native gates before design and submission and validates bitstrings strictly. Collection now reads saved tasks before post-run device properties, and only definitive AWS client refusals delete `.job.json`.
+- **`scripts/run_on_braket.py` keeps the counts of a partly failed run.** A failed task or program-set entry no longer loses counts from other circuits and records failures under `execution.options.failed`.
+- **A row with no value is not a row of the archive statistics.** `study.archive` and `study.archive_zeros` drop NaN rows instead of counting them as values or changes.
 
 ## 0.5.0 (2026-11-15)
 
@@ -83,7 +64,7 @@ This file lists all notable changes to NoiseVault. Versions follow
   of IBM's public calibration endpoint at 12 random times. `study.archive` makes `micros`,
   `micros_of`, `regression`, `sha256`, `spearman`, `utc_date` and `SERIES_STRIDE` public.
 - **Unusable qubits.** `Profile.unusable_qubits()` names each qubit that a circuit should not
-  use, with the reason: the profile disables it, its readout is no better than chance in one
+  use, with the reason, namely that the profile disables it, its readout is no better than chance in one
   direction, or it has no usable 2-qubit gate. `nv show` lists these qubits, and `--json` gives
   them under `unusable_qubits`. `suggest_layout` leaves them out, and it does not join a pair at
   or past full depolarization. [docs/qubit-choice.md](docs/qubit-choice.md)
@@ -138,7 +119,7 @@ This file lists all notable changes to NoiseVault. Versions follow
 - **`nv pull DEVICE --job JOB_ID`** saves the calibration in effect when an IBM Quantum job
   started to run, and prints that time. `nv.pull(device, job=...)` does the same in Python.
   Reading the job needs your saved IBM Quantum account.
-- **Counts format 1.1: a circuit can measure a part of its qubits, in any order.** The optional
+- **Counts format 1.1 lets a circuit measure a part of its qubits in any order.** The optional
   field `measured` of a circuit lists the measured circuit qubits in the order of the key bits.
   A file with no `measured` field stays format 1.0, byte for byte.
   `noisevault.counts.outcome_probabilities` gives the forecast of each key. The stabilizer
@@ -163,7 +144,7 @@ This file lists all notable changes to NoiseVault. Versions follow
   `provenance.extra["value_times"]`. `Profile.value_ages(at=None)` gives the ages in hours,
   `nv show` prints the median ages, and `nv show --json` has the numbers. Typically, a T1,
   `sx` or `cz` value is 14 to 17 hours old (median) and a readout value 2.8 to 4.0 hours, in a
-  public archive of 30-minute polls from February to November 2026. The tail can be long: on
+  public archive of 30-minute polls from February to November 2026. The tail can be long, and on
   2026-11-12, the 1-qubit gate errors of `ibm_marrakesh` were 336 hours older than the
   calibration time. One provenance note names each kind with a median age of more than 24
   hours. The fingerprints do not change.
@@ -175,14 +156,14 @@ This file lists all notable changes to NoiseVault. Versions follow
   Python, use `Profile.score(counts)`, `noisevault.score.paired(a, b)`, and
   `MeasuredCounts.select(names)` and `MeasuredCounts.split(fraction, seed)` for held-out data.
   [docs/scoring.md](docs/scoring.md)
-- **A page for scripts and AI agents.** [docs/for-scripts.md](docs/for-scripts.md) gives the
+- **A page for scripts and automation.** [docs/for-scripts.md](docs/for-scripts.md) gives the
   rules that each command follows (the result on standard output, `--json`, no question, the
   exit status, one `error:` line), and the top-level JSON keys of each command.
 - **A first page for the question "Is my noise model any good?".**
   [docs/first-score.md](docs/first-score.md) shows the three commands `nv show`, `nv score` and
   `nv compare -o` on example counts, with their real output and with what a score cannot tell.
 - **A stated readout error of exactly 0.** Some calibrations state a readout error of exactly 0,
-  and a device then gives results that the profile calls impossible: in 3 of 6 runs on IBM
+  and a device then gives results that the profile calls impossible, as seen in 3 of 6 runs on IBM
   devices on 2026-11-12. `Profile.zero_readouts()` gives the qubits with such a value, and
   `nv show` names them. `Profile.floored()` gives the profile with each such value replaced by
   half of the smallest stated readout probability above 0. `nv score --floor` scores the floored
@@ -214,7 +195,7 @@ This file lists all notable changes to NoiseVault. Versions follow
   test circuits each week and the circuits of a job in a random order.
   [Run the deep circuit set](docs/recipes.md#run-the-deep-circuit-set) tells how.
 - **Probe circuits for systematic gate error.** The deep circuit set holds `axis_d64` and
-  `axis_d256`: one gate 64 and 256 times on each qubit of the chain. A noise model from a
+  `axis_d256`, which apply one gate 64 and 256 times on each qubit of the chain. A noise model from a
   calibration cannot forecast a circuit in which each gate turns about one axis, because a small
   systematic error of each gate adds up. In six runs on IBM devices on 2026-11-12, such a
   circuit on 4 qubits gave its ideal result in 0.6% to 3.1% of the shots, and the calibration
@@ -244,7 +225,7 @@ This file lists all notable changes to NoiseVault. Versions follow
 - **The deep circuit set and the design on Amazon Braket.** `scripts/run_on_braket.py --suite`
   runs the deep circuit set with `--shots` for each circuit. `--budget USD` runs the circuits and
   the shots of the design for at most USD, and shows the design before the cost check. The task
-  price of the design follows the way that the script submits: one program set task when the
+  price of the design follows the way that the script submits, using one program set task when the
   design fits in the program set limits of the device, else one task for each circuit. The cost
   of the run is never more than the budget. Each circuit of the set runs as native gates on the
   IQM, Rigetti, AQT and IonQ test devices.
@@ -291,8 +272,8 @@ This file lists all notable changes to NoiseVault. Versions follow
   one time. A 1-qubit superoperator joins the next superoperator on its qubit. With a report,
   each locus is resolved one time, and the report still gets the same events for each op. On
   the deep circuit set of `ibm_kingston` (circuits of 10 qubits or fewer, one thread), the
-  8-qubit circuit `wide_d48_s0` takes 0.09 s, not 8.2 s; `Profile.score` takes 0.37 s, not
-  17.0 s; and `Profile.compare` on the `train` circuits takes 39 s, not 223 s. The simulator is
+  8-qubit circuit `wide_d48_s0` takes 0.09 s, not 8.2 s, `Profile.score` takes 0.37 s, not
+  17.0 s, and `Profile.compare` on the `train` circuits takes 39 s, not 223 s. The simulator is
   then 5 s of that comparison. The probabilities are equal to those of the earlier simulator
   to 1e-12, and a test keeps this true.
 
@@ -343,7 +324,7 @@ This file lists all notable changes to NoiseVault. Versions follow
   [Counts from an Amazon Braket device](docs/counts-format.md#counts-from-an-amazon-braket-device).
 - **Realism table.** `scripts/build_realism_table.py` reads a folder of counts files and fits
   the `nv compare` factors of each. It writes a JSON file and a Markdown table with one row for
-  each run: the device, vendor, technology and date, the gate factor and the readout factor with
+  each run, listing the device, vendor, technology and date, the gate factor and the readout factor with
   their 95% intervals, and the goodness of fit. It uses the `.profile.json` file beside a counts
   file, or else the catalog profile with the calibration of the counts. `--demo` builds
   [docs/realism/demo.md](docs/realism/demo.md) from simulated counts. Each demo row says
@@ -357,9 +338,9 @@ This file lists all notable changes to NoiseVault. Versions follow
   week once the repository has the secret `IBM_QUANTUM_TOKEN`.
   [Run the weekly IBM campaign](docs/recipes.md#run-the-weekly-ibm-campaign) tells how.
 - **Drift report.** `scripts/drift_report.py` reads the campaign folders and writes
-  `drift.json` and `drift.md`: the gate and readout factors with their 95% intervals for each
+  `drift.json` and `drift.md` with the gate and readout factors and their 95% intervals for each
   date and chain, and the largest calibration changes between consecutive dates.
-- `scripts/run_on_ibm.py`: `run()` takes a chain of qubits (`layout`), a check before it submits
+- In `scripts/run_on_ibm.py`, `run()` takes a chain of qubits (`layout`), a check before it submits
   (`approve`), `wait=False` to return after it submits, and `keep_profile` to always save the
   profile file.
 - The Stim and Cirq exports model the `leakage`, `atom_loss` and `erasure` effects as an
@@ -374,14 +355,14 @@ This file lists all notable changes to NoiseVault. Versions follow
   memory on a neutral-atom device with heralded erasures. It compares the logical error of a
   decoder that ignores the heralds with one that uses them.
 - `profile.pauli_error(gate, qubits)` returns the Pauli-twirled error of a gate on physical
-  qubits, as the Stim export applies it: the gate's channels, and the `leakage`, `atom_loss` and
+  qubits as the Stim export applies it, combining the gate's channels with the `leakage`, `atom_loss` and
   `erasure` effects on the gate. The keys are Pauli labels such as `"XI"`, and the values are
   probabilities. The values include the `unmodeled_error` factors.
-- The tutorial [Mitiq: ZNE and PEC](docs/tutorials/mitiq.md) and the example
+- The tutorial [ZNE and PEC with Mitiq](docs/tutorials/mitiq.md) and the example
   `examples/mitiq_zne_pec.py` run zero-noise extrapolation and probabilistic error cancellation
   on IBM Fez noise. The tutorial builds each PEC representation from the profile's gate errors
   and compares each mitigated value with the ideal value.
-- `profile.medians()` returns the device-wide medians that `nv diff` compares: T1, T2, readout
+- `profile.medians()` returns the device-wide medians that `nv diff` compares, covering T1, T2, readout
   error, and the 1-qubit and 2-qubit gate errors. The result is a plain dict of the type
   `nv.DeviceMedians`, ready for `json.dumps`. A value is `None` when no qubit or pair has it.
   The values include the `unmodeled_error` factors.
@@ -390,7 +371,7 @@ This file lists all notable changes to NoiseVault. Versions follow
 
 - For some drawn sets of counts, `nv compare` found a maximum that was too low. Such a set got too
   small a deviance. Thus the p-value could be too high, and an interval test could accept a factor
-  that it must reject. The fit fixes three causes:
+  that it must reject. The fit fixes three causes.
   - At each relaxation floor, the slope of the likelihood along the gate factor can change sign. A
     climb that started below a dip stopped at the floor. The fit now climbs once between each two
     neighboring floors and once over all floors, and it keeps the best result.
@@ -422,7 +403,7 @@ This file lists all notable changes to NoiseVault. Versions follow
 - The noise report says "Pauli noise" for leakage in the stated error of a gate with a `pauli`
   metric. Before, the report said "depolarizing noise" for every gate.
 - The CLI works with typer 0.29. typer 0.29.0 removed `typer.main.get_click_type`, so the CLI
-  did not start on a new install. With typer 0.29, the help has the same text as before: it
+  did not start on a new install. With typer 0.29, the help has the same text as before and it
   shows no `<str>` beside an argument and no `<bool>` beside a flag. NoiseVault requires typer
   below 0.30, because each typer minor release can change the API that the CLI uses.
 - `scripts/run_on_ibm.py` submits its job with the server-side `SamplerV2` primitive on
@@ -456,7 +437,7 @@ This file lists all notable changes to NoiseVault. Versions follow
 - An error about a key with a line break stays on one line. This applies to the free-form
   sections of a profile and to every key of a counts file.
 - The upgrade of a 0.1 file disables a gate whose error is at or above d/(d+1), the largest
-  average infidelity: 2/3 for 1 qubit and 4/5 for 2 qubits. Before, the limit was 1, so such a
+  average infidelity, which is 2/3 for 1 qubit and 4/5 for 2 qubits. Before, the limit was 1, so such a
   file did not load. A T1 or T2 of 0 or less counts as missing, and `provenance.notes` names
   it. Before, such a file did not load either. The upgrade refuses an error of `true` or a value
   that is not finite. Before, it disabled the gate. A file with an error exactly at the limit
@@ -693,7 +674,7 @@ This file lists all notable changes to NoiseVault. Versions follow
     names the correct order.
   - `scripts/run_on_ibm.py` runs the `nv compare` circuits on an IBM device through your IBM
     Quantum account. It writes a counts file bound to the calibration in effect when the job ran.
-  - `scripts/run_on_ibm.py` never replaces a file that it did not write: the counts file and its
+  - `scripts/run_on_ibm.py` never replaces a file that it did not write, covering the counts file and its
     `.timing.json`, `.profile.json` and `.job.json` files. The script deletes only a file that it
     created. `--collect JOB_FILE` saves a submitted job's counts to a new `-o` and never submits a
     job. If the script cannot save a job id, `--job-id JOB_ID` collects that job. A failed IBM
@@ -733,9 +714,9 @@ This file lists all notable changes to NoiseVault. Versions follow
   Install a release with `pip install "noisevault[qiskit] @ git+https://github.com/dvgyl/noisevault@v0.3.0"`.
 - **Messages and help text.** Error messages, warnings, hints and help text now follow one
   writing standard, ASD-STE100 Simplified Technical English. Each concept has one term. Each
-  message names qubits in one form: `qubit 3`, `qubits 0-2` for a pair, and
+  message names qubits in one form, such as `qubit 3`, `qubits 0-2` for a pair, and
   `qubits 0-1, 1-2 and 2-3` for a list of pairs. Code that matches the text of a message must
-  match the new text. Examples:
+  match the new text, as in these examples.
   - `cz has no calibration on (0, 2) and connectivity does not allow it` is now
     `cz has no calibration on qubits 0-2, and the connectivity does not allow cz there`.
   - `'ibm_fez@2025-13-40': 2025-13-40 is not a calendar date; give one such as 2025-02-26` is now
@@ -1080,7 +1061,7 @@ changes. The 0.1 profile files still load.
   also cover Google's Rainbow and Weber from cirq-google. All 25 profiles are Apache-2.0 data,
   and the files are byte-identical on Python 3.11 to 3.14.
 - **Four exports.** Each export returns the framework's own object with a `.report`. The report
-  states what the export reproduces exactly, approximates or omits. The four exports are:
+  states what the export reproduces exactly, approximates or omits. The four exports are listed below.
   - `to_qiskit()` returns an `AerSimulator` with a device `Target`, so `transpile` compiles to
     the device's natives and avoids disabled gates.
   - `to_cirq()` returns a `cirq.NoiseModel`. `GridQubit(r, c)` addresses the qubit at those

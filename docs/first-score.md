@@ -1,19 +1,17 @@
 # Is my noise model any good?
 
-A profile gives your simulator the noise of a device. This page shows how to find out how far
-you can trust it, with three commands. You need a profile and a counts file: the results of
-some circuits on the device. To try the commands without a device, download example counts.
-NoiseVault simulated them from the `ibm_kingston` calibration of 2026-04-15, with gate errors 1.8
-times and readout errors 1.3 times the calibration:
+Three commands measure how closely a NoiseVault profile matches hardware counts.
+You need a profile and a counts file.
+To follow along offline, download the example counts from `ibm_kingston@2026-04-15`.
+NoiseVault simulated them at 1.8 times gate errors and 1.3 times readout errors.
 
 ```bash
 curl -O https://raw.githubusercontent.com/dvgyl/noisevault/main/examples/kingston-simulated.counts.json
 ```
 
-[Measure a profile against hardware](recipes.md#measure-a-profile-against-hardware) tells how
-to get counts from a device.
+See [Measure a profile against hardware](recipes.md#measure-a-profile-against-hardware) to collect counts from a real device.
 
-## 1. Look at the profile
+## 1. Inspect the profile
 
 ```text
 $ nv show ibm_kingston@2026-04-15
@@ -25,14 +23,10 @@ value ages    readout 0.7 h, T1 7.9 h, T2 7.8 h, 1q gates 7.2 h, 2q gates 6.5 h
               older than the calibration time (median)
 ```
 
-Two lines tell you what the calibration cannot know:
+Check two details first.
 
-- **`value ages`.** A calibration has one time, but each value has its own. A gate error can be
-  hours or days older than the calibration time.
-- **A readout error of exactly 0.** When the calibration states such a value, `nv show` names
-  the qubits. The device does read these qubits wrong on some shots, so the profile calls
-  results impossible that occur. `Profile.floored()` and `nv score --floor` replace these
-  values. [Scoring](scoring.md#ruled-out) gives the rule.
+- **`value ages`.** Individual metrics often predate `calibrated_at` by hours or days.
+- **Zero readout errors.** When a profile states a readout error of `0`, `nv show` lists those qubits. Hardware still errs occasionally on them, ruling out the unfloored profile. Use `nv score --floor` or `Profile.floored()` to replace stated zeros ([Scoring](scoring.md#ruled-out)).
 
 ## 2. Score the profile on the counts
 
@@ -45,21 +39,15 @@ model                        fingerprint   age  log score   excess  noise 95%  q
 ibm_kingston@2026-04-15  nv:609c845ed934  26 h   -0.85501  0.00362    0.00138    0.70980
 ```
 
-Read two columns first:
+Read `excess` against `noise 95%`.
+`excess` measures how far the profile sits from the best possible forecast.
+`noise 95%` is the 95th percentile of shot noise if the profile were exact.
+Here `0.00362` exceeds `0.00138`, proving a real mismatch.
+A `ruled out` column also appears whenever the profile assigns probability `0` to an observed outcome.
 
-- **`excess`** says how far the profile is from the best possible forecast of these counts. It
-  is 0 for a perfect profile, apart from shot noise.
-- **`noise 95%`** is the excess that shot noise alone gives in 95% of the cases, if the profile
-  is right.
+## 3. Fit factors and compare profiles
 
-Here the excess is 0.00362 and shot noise explains only 0.00138. So the profile does not
-describe these counts, and the counts have enough shots to show it. A third column, `ruled out`,
-appears when the profile gives a measured result the probability 0.
-
-## 3. Find a better profile, and check it
-
-`nv compare` fits one factor for the gate errors and one for the readout errors, and `-o` saves
-the profile with these factors:
+`nv compare` fits one gate factor and one readout factor, and `-o` saves the fitted profile.
 
 ```text
 $ nv compare ibm_kingston@2026-04-15 kingston-simulated.counts.json -o fitted.json
@@ -67,12 +55,13 @@ $ nv compare ibm_kingston@2026-04-15 kingston-simulated.counts.json -o fitted.js
 gate errors     x2.16 (95% interval 1.74 to 2.58)
 readout errors  x1.34 (95% interval 1.16 to 1.54)
 fit             within shot noise on every circuit (p = 0.7)
+evidence        simulated
+split           no held-out split
 
 saved: fitted.json, ibm_kingston nv:646a8066f2b5 with the fitted factors
 ```
 
-Then score the two profiles together. `nv score` takes any number of profiles and tests the best
-one against each other one:
+Now rank both profiles together with `nv score`, which runs a paired test against the top model.
 
 ```text
 $ nv score ibm_kingston@2026-04-15 fitted.json kingston-simulated.counts.json
@@ -85,24 +74,12 @@ ibm_kingston@2026-04-15 against fitted.json:
     ibm_kingston@2026-04-15 (z = 4.27, p = 1.9e-05, standard error 0.00065)
 ```
 
-The excess of the fitted profile is inside the shot noise. But this check used the counts of
-the fit, so the fitted profile has an advantage. For a fair check, fit on one part of the shots
-and score on the other part. [Held-out data](scoring.md#held-out-data) shows how, in five lines
-of Python. In the same way you can score an older calibration, which `nv pull --at` gets, or
-the profile of another device against the same counts.
+Because `fitted.json` was fitted on these same counts, evaluate any fitted profile on held-out shots or circuits for a fair test.
+On deep-suite runs, `nv compare` splits training and held-out circuits automatically, and [Held-out data](scoring.md#held-out-data) shows how to split arbitrary files in five lines of Python.
 
 ## What a score does not tell you
 
-A score holds for circuits like the ones in the counts file. Two limits matter in practice:
+A score applies only to circuits like those in the counts file.
 
-- **Circuits with few gates say little.** The interval of the gate factor above reaches from
-  1.74 to 2.58. By a computation with the profile, the
-  [deep circuit set](recipes.md#run-the-deep-circuit-set) measures the same factor about 8 times
-  more exactly for the same number of shots.
-- **A circuit that repeats one gate many times is outside each such model.** A profile states
-  how large an error is, not its direction. Small errors with one direction add up in such a
-  circuit. On an IBM device, 256 `sx` gates in a row gave the right result in about 1% of the
-  shots, and the profile predicted about 70%.
-  [Limitations](limitations.md#comparison-with-hardware) has the numbers. When the counts hold
-  such probe circuits, `nv score` leaves them out of the score and shows them in a
-  [probe report](scoring.md#probe-circuits-and-what-a-score-leaves-out).
+- **Short circuits leave wide intervals.** Here the gate factor runs from `1.74` to `2.58`. The [deep circuit set](recipes.md#run-the-deep-circuit-set) narrows that interval roughly 8 times at the same shot budget.
+- **Repeated single-axis gates sit outside stochastic models.** Small coherent over-rotations add up when one gate repeats many times. On IBM hardware, 256 `sx` gates returned the ideal result in about 1% of shots where the calibration predicted about 70% ([Limitations](limitations.md#comparison-with-hardware)). `nv score` separates those probes into a [probe report](scoring.md#probe-circuits-and-what-a-score-leaves-out).
