@@ -45,6 +45,7 @@ from .errors import (
     REPOSITORY,
     NoiseVaultError,
     ProfileNotFound,
+    SourceDataError,
     did_you_mean,
     install_hint,
     joined,
@@ -1730,7 +1731,8 @@ def _report_warnings(caught: list[warnings.WarningMessage]) -> None:
 
 def _error(exc: BaseException) -> NoReturn:
     if isinstance(exc, NoiseVaultError):
-        _fail(_cli_terms(exc.message), exc.hint and _cli_terms(exc.hint))
+        report = exc.report_url if isinstance(exc, SourceDataError) else None
+        _fail(_cli_terms(exc.message), exc.hint and _cli_terms(exc.hint), report=report)
     hint = next((h for kind, h in _FOREIGN_ERROR_HINTS if isinstance(exc, kind)), None)
     if isinstance(exc, ValidationError):
         _fail(f"not a valid profile ({plural(exc.error_count(), 'problem')})", hint)
@@ -1764,10 +1766,14 @@ def _cli_terms(message: str) -> str:
     return message
 
 
-def _fail(message: str, hint: str | None = None, *, code: int = 1) -> NoReturn:
+def _fail(
+    message: str, hint: str | None = None, *, report: str | None = None, code: int = 1
+) -> NoReturn:
     err.print(f"error: {message}", markup=False)
     if hint:
         err.print(f"hint: {hint}", markup=False)
+    if report:
+        err.print(f"report: {report}", markup=False)
     raise typer.Exit(code) from None
 
 

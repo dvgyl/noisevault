@@ -62,3 +62,12 @@ tests/fixtures/ibm/manila_configuration.json keeps seven fields of that snapshot
 (backend_name, backend_version, basis_gates, coupling_map, dt, n_qubits, processor_type).
   License: Apache-2.0.
   Copyright 2021 IBM and its contributors.
+
+From https://github.com/rigetti/qcs-sdk-rust
+  License: Apache-2.0 (root LICENSE file, Apache License Version 2.0, January 2004).
+  Copyright Rigetti Computing and contributors.
+  Attribution: Rigetti Computing, via qcs-sdk-rust (commit 20154bfcc610).
+  Files:
+    tests/fixtures/rigetti/real/qcs-isa-Aspen-8.json  (crates/lib/tests/qcs-isa-Aspen-8.json)
+    tests/fixtures/rigetti/real/aspen_9_isa.json      (crates/lib/tests/aspen_9_isa.json)
+    tests/fixtures/rigetti/real/aspen-m-3.json        (crates/lib/tests_py/_fixtures/aspen-m-3.json)

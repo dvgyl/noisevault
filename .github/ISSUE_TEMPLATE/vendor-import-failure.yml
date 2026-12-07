@@ -1,0 +1,66 @@
+name: Vendor payload failed to import
+description: Report a vendor calibration payload that NoiseVault could not read.
+title: "[import] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when a vendor calibration file or API reply raises `SourceDataError` or imports the wrong fields. Remove API keys, account IDs, and private file paths before you submit.
+  - type: dropdown
+    id: importer
+    attributes:
+      label: Importer or command
+      description: Pick the importer function or CLI command that failed.
+      options:
+        - from_braket
+        - from_rigetti
+        - from_iqm
+        - from_ibm_csv
+        - from_ibm_job
+        - from_qiskit_backend
+        - from_cirq_google
+        - from_calibration_archive
+        - from_spec_csv
+        - nv pull (IBM)
+        - nv pull (IonQ)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: NoiseVault version and environment
+      description: Paste the output of `nv doctor` so we can see Python, NoiseVault, and installed framework versions.
+      placeholder: |
+        noisevault 0.6.0
+        python 3.12.x
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Error message and traceback
+      description: Paste the full error message and traceback, with private paths removed.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: payload
+    attributes:
+      label: Minimal or redacted payload sample
+      description: Paste the smallest JSON or CSV slice that reproduces the failure. Remove any keys, tokens, or account fields.
+      render: json
+    validations:
+      required: false
+  - type: checkboxes
+    id: redistribution
+    attributes:
+      label: Sharing and licensing
+      description: Check each statement that applies to the sample you attached.
+      options:
+        - label: I removed secrets, account identifiers, and any data that vendor terms forbid sharing publicly.
+          required: true
+        - label: You may add this redacted sample to the NoiseVault test suite under the Apache-2.0 license.
+          required: false

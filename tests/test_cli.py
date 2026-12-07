@@ -31,7 +31,7 @@ import noisevault as nv
 from noisevault.cli import _PACKAGES, app
 from noisevault.compare import NOTE as COMPARE_NOTE
 from noisevault.counts import PlannedCircuit, plan, simulate
-from noisevault.errors import SourceUnavailable, install_hint
+from noisevault.errors import SourceDataError, SourceUnavailable, install_hint
 from noisevault.profile import Profile
 
 runner = CliRunner()
@@ -1012,7 +1012,7 @@ def _ionq_without_qubit_counts() -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    ("device", "replies", "error", "hint"),
+    ("device", "replies", "error", "hint", "reports_issue"),
     [
         (
             "ibm_fez",
@@ -1020,6 +1020,7 @@ def _ionq_without_qubit_counts() -> dict[str, Any]:
             f"IBM's public endpoint ({_IBM_PROPERTIES}): T1 of qubit 0 has the unknown time unit"
             " 'min', not one of ns, us, µs, ms or s",
             _OLDER,
+            True,
         ),
         (
             "ibm_fez",
@@ -1027,6 +1028,7 @@ def _ionq_without_qubit_counts() -> dict[str, Any]:
             f"IBM's public endpoint ({_IBM_PROPERTIES}): readout.p0_given_1 of qubit 0: Input"
             " should be less than or equal to 1, got 1.5",
             _OLDER,
+            True,
         ),
         (
             "ionq_forte-1",
@@ -1034,18 +1036,25 @@ def _ionq_without_qubit_counts() -> dict[str, Any]:
             f"IonQ's API ({_IONQ_CHOSEN}): record 00000000-0000-4000-8000-000000000003 gives no"
             " qubit count, and neither does the backend listing",
             _OLDER,
+            True,
         ),
         (
             "ionq_forte-1",
             {_IONQ_LISTING: []},
             f"IonQ has no backend 'qpu.forte-1'. The IonQ listing ({_IONQ_LISTING}) names no QPU",
             "try again later",
+            False,
         ),
     ],
     ids=["ibm-unit", "ibm-range", "ionq-no-qubit-count", "ionq-no-qpu"],
 )
 def test_pull_of_vendor_data_it_cannot_use_names_the_value_and_a_step_that_works(
-    monkeypatch, device: str, replies: dict[str, Any], error: str, hint: str
+    monkeypatch,
+    device: str,
+    replies: dict[str, Any],
+    error: str,
+    hint: str,
+    reports_issue: bool,
 ) -> None:
     from noisevault.sources import ibm_public, ionq
 
@@ -1058,7 +1067,25 @@ def test_pull_of_vendor_data_it_cannot_use_names_the_value_and_a_step_that_works
     monkeypatch.setattr(ionq, "_get", reply)
     result = runner.invoke(app, ["pull", device])
     assert (result.exit_code, result.stdout) == (1, "")
-    assert _unstyled(result.stderr) == f"error: {error}\nhint: {hint}\n"
+    expected = f"error: {error}\nhint: {hint}\n"
+    if reports_issue:
+        expected += f"report: {SourceDataError.report_url}\n"
+    assert _unstyled(result.stderr) == expected
+
+
+def test_source_data_error_without_hint_prints_report_url_on_stderr(monkeypatch) -> None:
+    from noisevault.sources import ibm_public
+
+    def broken(device: str, at: Any = None) -> Profile:
+        raise SourceDataError("IBM's public endpoint returned an unknown field")
+
+    monkeypatch.setattr(ibm_public, "pull", broken)
+    result = runner.invoke(app, ["pull", "ibm_fez"])
+    assert (result.exit_code, result.stdout) == (1, "")
+    assert _unstyled(result.stderr) == (
+        "error: IBM's public endpoint returned an unknown field\n"
+        f"report: {SourceDataError.report_url}\n"
+    )
 
 
 def test_pull_errors_name_flags_not_python_arguments(monkeypatch) -> None:

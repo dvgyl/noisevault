@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Data sources and licensing guide
+    url: https://github.com/dvgyl/noisevault/blob/main/docs/data-sources.md
+    about: Read how NoiseVault imports vendor calibrations and handles redistribution rules.

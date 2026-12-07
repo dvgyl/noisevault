@@ -1,12 +1,22 @@
 # Real Rigetti payloads
 
-Each folder here holds one real instruction set architecture (ISA) that a user saved from
-Rigetti QCS. `tests/test_real_payloads.py` finds every folder and checks it. This folder has no
-payload yet.
+This folder holds three Apache-2.0 instruction set architecture (ISA) fixtures from `rigetti/qcs-sdk-rust` at commit `20154bfcc610`.
+`NOTICE` at the repository root records the upstream source and license for each file.
 
-To add a payload:
+- `qcs-isa-Aspen-8.json` describes Aspen-8 with 32 architecture nodes, 30 active qubits, and 38 edges.
+- `aspen_9_isa.json` describes Aspen-9 with 32 architecture nodes, 32 active qubits, and 38 edges.
+- `aspen-m-3.json` describes Aspen-M-3 with 80 architecture nodes, 79 active qubits, and 106 edges.
 
-1. Save the ISA:
+`expect.json` stores expected profile properties for each bundled file.
+Those values come directly from the raw JSON architecture, instructions, and benchmarks rather than from `from_rigetti()`.
+`tests/test_real_payloads.py` imports every bundled fixture offline, checks each expected value, and runs `nv check` when a simulator framework exists.
+
+## Private live captures
+
+Rigetti QCS terms of service forbid public redistribution of live service outputs, so keep live QCS captures out of this repository.
+Put each live capture in a private folder under `<private>/rigetti/<device>-<date>/isa.json` and set `NOISEVAULT_REAL_PAYLOADS=<private>`.
+
+1. Fetch and save the ISA JSON from QCS.
 
    ```python
    from qcs_sdk.qpu.isa import get_instruction_set_architecture
@@ -14,23 +24,12 @@ To add a payload:
    isa = get_instruction_set_architecture("Ankaa-3")
    ```
 
-2. Make a folder `<device>-<date>`, such as `ankaa-3-2026-11-01`, and write `isa.json(pretty=True)`
-   to `isa.json` in it.
-3. Optionally, add `expect.json` with values that the profile must keep. The keys are `id`,
-   `num_qubits`, `calibrated_at`, `gates`, `calibrated` (the gates that have a calibrated
-   record), `fingerprint` and `artifact_hash`, for example:
+2. Create a folder named `<device>-<date>`, such as `ankaa-3-2026-11-01`, and write `isa.json(pretty=True)` into `isa.json`.
+3. Optionally add an `expect.json` file inside that folder to pin expected profile keys.
 
    ```json
    {"id": "rigetti_ankaa-3", "num_qubits": 84, "calibrated": ["iswap", "rx"]}
    ```
 
-   A `fingerprint` pins the physics of the profile, so a change to any number fails the test. An
-   `artifact_hash` also pins `provenance`, which includes the NoiseVault version, so it changes
-   with each release.
-
-Each payload must import with at least one calibrated gate record and one readout error, and
-pass `nv check` when a framework is installed.
-
-Rigetti's terms of service forbid you to display any part of the service to third parties, so do
-not commit a real ISA to this public repository. Put the folder in a private folder
-`<private>/rigetti/` instead, and set `NOISEVAULT_REAL_PAYLOADS=<private>` where the tests run.
+Each private payload must import with at least one calibrated gate record and one readout error.
+A `fingerprint` pins the numerical physics of the profile, while an `artifact_hash` also pins `provenance` and the NoiseVault version.

@@ -10,11 +10,13 @@ from conftest import deeper_than_the_parser_takes
 
 import noisevault as nv
 from noisevault.errors import (
+    VENDOR_ISSUE_URL,
     DuplicateKeyError,
     FingerprintMismatch,
     LayoutError,
     LociText,
     NoiseVaultError,
+    SourceDataError,
     did_you_mean,
     parse_json,
     qubit_loci,
@@ -52,6 +54,32 @@ def test_unreadable_source_data_is_caught_as_a_noisevault_error_or_a_value_error
     assert issubclass(nv.SourceDataError, NoiseVaultError)
     assert issubclass(nv.SourceDataError, ValueError)
     assert "SourceDataError" in nv.__all__
+
+
+def test_source_data_error_exposes_report_url_without_mutating_hint_or_str() -> None:
+    expected_url = (
+        "https://github.com/dvgyl/noisevault/issues/new?template=vendor-import-failure.yml"
+    )
+    assert SourceDataError.report_url == VENDOR_ISSUE_URL == expected_url
+
+    bare = SourceDataError("saved.json is not valid")
+    assert bare.report_url == expected_url
+    assert bare.hint is None
+    assert str(bare) == "saved.json is not valid"
+
+    with_hint = SourceDataError("saved.json is not valid", hint="save it again")
+    assert (with_hint.message, with_hint.hint, str(with_hint)) == (
+        "saved.json is not valid",
+        "save it again",
+        "saved.json is not valid; save it again",
+    )
+    copy = pickle.loads(pickle.dumps(with_hint))
+    assert (copy.message, copy.hint, str(copy), copy.report_url) == (
+        "saved.json is not valid",
+        "save it again",
+        "saved.json is not valid; save it again",
+        expected_url,
+    )
 
 
 def _raised(read, raw: bytes) -> Exception:

@@ -1,0 +1,63 @@
+{
+  "qcs-isa-Aspen-8.json": {
+    "id": "rigetti_aspen-8",
+    "num_qubits": 38,
+    "active_qubits": 30,
+    "edges": 38,
+    "calibrated_at": null,
+    "gates": [
+      "cz",
+      "rx",
+      "rz"
+    ],
+    "calibrated": [
+      "cz",
+      "rx"
+    ],
+    "calibrations": 68,
+    "readout_qubits": 30,
+    "t1_qubits": 0,
+    "t2_qubits": 0
+  },
+  "aspen_9_isa.json": {
+    "id": "rigetti_aspen-9",
+    "num_qubits": 38,
+    "active_qubits": 32,
+    "edges": 38,
+    "calibrated_at": null,
+    "gates": [
+      "cz",
+      "rx",
+      "rz"
+    ],
+    "calibrated": [
+      "cz",
+      "rx"
+    ],
+    "calibrations": 70,
+    "readout_qubits": 32,
+    "t1_qubits": 0,
+    "t2_qubits": 0
+  },
+  "aspen-m-3.json": {
+    "id": "rigetti_aspen-m-3",
+    "num_qubits": 148,
+    "active_qubits": 79,
+    "edges": 106,
+    "calibrated_at": null,
+    "gates": [
+      "cz",
+      "iswap",
+      "rx",
+      "rz"
+    ],
+    "calibrated": [
+      "cz",
+      "rx"
+    ],
+    "calibrations": 291,
+    "readout_qubits": 79,
+    "t1_qubits": 79,
+    "t2_qubits": 79
+  }
+}

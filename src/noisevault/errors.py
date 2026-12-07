@@ -6,7 +6,10 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, NoReturn
+from typing import Any, ClassVar, NoReturn
+
+REPOSITORY = "https://github.com/dvgyl/noisevault"
+VENDOR_ISSUE_URL = f"{REPOSITORY}/issues/new?template=vendor-import-failure.yml"
 
 
 class NoiseVaultError(Exception):
@@ -65,7 +68,12 @@ class SourceUnavailable(NoiseVaultError):
 
 
 class SourceDataError(NoiseVaultError, ValueError):
-    """A source importer cannot read the calibration data that it received."""
+    """A source importer cannot read the calibration data that it received.
+
+    ``report_url`` links to the vendor import failure issue form.
+    """
+
+    report_url: ClassVar[str] = VENDOR_ISSUE_URL
 
 
 class CountsError(NoiseVaultError, ValueError):
@@ -272,9 +280,6 @@ class NoiseApproximationWarning(NoiseVaultWarning):
 
 class MigrationWarning(NoiseVaultWarning):
     """NoiseVault upgraded a file in an older format in memory."""
-
-
-REPOSITORY = "https://github.com/dvgyl/noisevault"
 
 
 def install_hint(extra: str) -> str:

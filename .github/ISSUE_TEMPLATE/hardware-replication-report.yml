@@ -1,0 +1,67 @@
+name: Hardware replication report
+description: Share a comparison between a NoiseVault profile and real hardware counts.
+title: "[hardware] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to share a comparison from `nv compare` on real quantum hardware. Only include derived scores, profile fingerprints, and metadata that your provider terms allow you to share.
+  - type: input
+    id: device
+    attributes:
+      label: Device and vendor
+      description: Name the hardware backend and the vendor or cloud platform that ran the circuits.
+      placeholder: ibm_kingston (IBM) or IQM Garnet (Amazon Braket)
+    validations:
+      required: true
+  - type: input
+    id: run_date
+    attributes:
+      label: Execution date in UTC
+      description: Give the UTC date when the hardware circuits ran.
+      placeholder: "2026-12-14"
+    validations:
+      required: true
+  - type: input
+    id: profile_fingerprint
+    attributes:
+      label: Profile fingerprint or SHA-256
+      description: Run `nv cite REF` to copy the pinned profile fingerprint, or paste the raw calibration SHA-256.
+      placeholder: nv:06404cefa54f
+    validations:
+      required: true
+  - type: dropdown
+    id: evidence_class
+    attributes:
+      label: Count origin and evidence class
+      description: Select how the provider delivered the measurement counts for this run.
+      options:
+        - Class A (per-shot bitstrings or raw unfiltered histogram)
+        - Class B (attested unmitigated probabilities)
+        - Class C (unattested probabilities, filtered counts, or unknown origin)
+    validations:
+      required: true
+  - type: input
+    id: calibration_age
+    attributes:
+      label: Calibration age at run time
+      description: State how old the calibration was when the circuits ran and whether it changed before collection finished.
+      placeholder: About 4 hours old, unchanged after collection
+    validations:
+      required: false
+  - type: textarea
+    id: compare_output
+    attributes:
+      label: Output from nv compare
+      description: Paste the summary printed by `nv compare`, including the gate factor, readout factor, TVD, and held-out score when present.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Extra context
+      description: Include the output of `nv --version`, shot counts, circuit suite details, or anything unexpected in the run.
+      render: text
+    validations:
+      required: false
