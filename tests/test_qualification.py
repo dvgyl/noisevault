@@ -400,3 +400,54 @@ def test_qualify_attempt_strips_free_text_and_never_leaks_task_ids() -> None:
     assert "incomplete_run" in qual.ineligible_reasons
     serialized = str(qual.to_dict())
     assert "secret-id" not in serialized and "arbitrary" not in serialized
+
+
+def test_entries_keyed_by_circuit_match_by_name_even_out_of_order() -> None:
+    base = _hardware_counts(use_suite=True, shots=200)
+    entries = [
+        {
+            "circuit": c.name,
+            "count_origin": "per_shot",
+            "requested_shots": c.shots,
+            "acquired_shots": c.shots,
+            "executed_qubits": list(c.qubits),
+        }
+        for c in reversed(base.circuits)
+    ]
+    data = base.to_dict()
+    data["execution"]["options"] = {
+        "device": "arn:aws:braket:eu-north-1::device/qpu/iqm/Garnet",
+        "program_set": True,
+        "pre_capture_sha256": "abc",
+        "post_capture_sha256": "abc",
+        "entries": entries,
+    }
+    qual = qualify_run(MeasuredCounts.model_validate(data))
+    assert qual.evidence_class == "A"
+    assert qual.interval_eligible is True
+    assert qual.ineligible_reasons == ()
+
+
+def test_braket_hardware_entries_missing_executed_qubits_key_fail_closed() -> None:
+    base = _hardware_counts(use_suite=True, shots=200)
+    entries = [
+        {
+            "circuit": c.name,
+            "count_origin": "per_shot",
+            "requested_shots": c.shots,
+            "acquired_shots": c.shots,
+        }
+        for c in base.circuits
+    ]
+    data = base.to_dict()
+    data["execution"]["options"] = {
+        "device": "arn:aws:braket:eu-north-1::device/qpu/iqm/Garnet",
+        "program_set": True,
+        "pre_capture_sha256": "abc",
+        "post_capture_sha256": "abc",
+        "entries": entries,
+    }
+    qual = qualify_run(MeasuredCounts.model_validate(data))
+    assert qual.evidence_class == "A"
+    assert qual.interval_eligible is False
+    assert "missing_executed_mapping" in qual.ineligible_reasons

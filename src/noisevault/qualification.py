@@ -232,7 +232,7 @@ def qualify_run(
     if _has_shot_shortfall(counts, min_shot_fraction):
         _add(reasons, "shot_shortfall")
 
-    if _missing_executed_mapping(counts, options):
+    if _missing_executed_mapping(counts, options, route=route, device_type=device_type):
         _add(reasons, "missing_executed_mapping")
 
     split_valid, split_reason = _split_status(counts, min_held_out)
@@ -457,11 +457,12 @@ def _match_entries(
         return None
     if not entries or not all(isinstance(item, Mapping) for item in entries):
         return None
-    if all("name" in item for item in entries):
-        by_name = {item["name"]: item for item in entries}
-        if len(by_name) != len(entries) or any(c.name not in by_name for c in circuits):
-            return None
-        return [(c, by_name[c.name]) for c in circuits]
+    for key in ("name", "circuit"):
+        if all(key in item for item in entries):
+            by_name = {item[key]: item for item in entries}
+            if len(by_name) != len(entries) or any(c.name not in by_name for c in circuits):
+                return None
+            return [(c, by_name[c.name]) for c in circuits]
     if len(entries) != len(circuits):
         return None
     return list(zip(circuits, entries, strict=True))
@@ -697,13 +698,20 @@ def _has_shot_shortfall(counts: MeasuredCounts, min_shot_fraction: float) -> boo
     return False
 
 
-def _missing_executed_mapping(counts: MeasuredCounts, options: Mapping[str, Any]) -> bool:
+def _missing_executed_mapping(
+    counts: MeasuredCounts,
+    options: Mapping[str, Any],
+    *,
+    route: str,
+    device_type: DeviceType,
+) -> bool:
     if options.get("mapping_mismatch") is True or options.get("executed_mapping_verified") is False:
         return True
     entries = options.get("entries")
     if isinstance(entries, Sequence) and not isinstance(entries, str | bytes):
         matched = _match_entries(counts.circuits, entries)
         if matched is not None:
+            require_key = device_type == "qpu" and route.startswith("braket_")
             for circuit, entry in matched:
                 if entry.get("mapping_mismatch") is True:
                     return True
@@ -715,6 +723,10 @@ def _missing_executed_mapping(counts: MeasuredCounts, options: Mapping[str, Any]
                         or tuple(executed) != circuit.qubits
                     ):
                         return True
+                elif require_key:
+                    return True
+    elif device_type == "qpu" and route.startswith("braket_"):
+        return True
     return False
 
 

@@ -751,10 +751,7 @@ def test_the_synthetic_fixtures_pass_the_real_payload_checks(tmp_path: Path) -> 
     )
     assert len(payloads) == 4
     for payload in payloads:
-        profile = payload.load()
-        expected = _actual(profile)
-        if profile.provenance.retrieved_at is not None:
-            expected.pop("artifact_hash", None)
+        expected = _actual(payload.load())
         (payload.folder / "expect.json").write_text(json.dumps(expected), encoding="utf-8")
         test_a_real_payload_imports_with_data(payload)
         test_a_real_payload_keeps_its_expected_values(payload)

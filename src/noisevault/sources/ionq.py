@@ -130,6 +130,7 @@ def pull(device: str, *, at: str | date | datetime | None = None) -> Profile:
         source_url=url,
         source_hash="sha256:" + hashlib.sha256(raw).hexdigest(),
         skipped=skipped,
+        retrieved_at=datetime.now(UTC),
     )
 
 
@@ -146,6 +147,7 @@ def to_profile(
     source_url: str,
     source_hash: str,
     skipped: Sequence[str] = (),
+    retrieved_at: datetime | None = None,
 ) -> Profile:
     """A profile from one characterization record and the backend's entry in the listing.
 
@@ -248,7 +250,7 @@ def to_profile(
                 "license": "IonQ EULA (not an open license)",
                 "attribution": "IonQ",
                 "redistributable": "no",
-                "retrieved_at": datetime.now(UTC),
+                "retrieved_at": retrieved_at,
                 "source_hash": source_hash,
                 "tool": f"noisevault {__version__}",
                 "notes": notes,

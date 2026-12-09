@@ -56,6 +56,8 @@ Counts SHA-256 digests and calibration fingerprints identify each input, and fai
 | `fits`, `before` | Fitted factors, distinct calibrations in `averaged(7)`, and prior-week (5 to 9 days earlier) factors for `two_factor_before`. |
 | `ages`, `pending` | Calibration and per-metric ages along the `readout` chain, plus any transient lookup failures. |
 
+Transient lookup entries in `pending` use `source_failed` when a historical calibration fetch fails and `no_reply` when the archive returns no calibration record.
+
 When a stale calibration `stale(d)` equals current calibration `C`, their paired comparison reports `identical` with difference `0`.
 `analysis.json` also records `shot_checks` (Pearson chi-square tests across normal runs in each device-week, pooling cells under 5 expected shots).
 When Stim is missing, `skipped` lists each omitted Clifford circuit.

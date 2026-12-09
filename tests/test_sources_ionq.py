@@ -521,3 +521,14 @@ def test_pull_accepts_numeric_unix_epoch_date_from_api(served) -> None:
     served[_CHOSEN] = _first_record_with(_CHOSEN, date=epoch)
     profile = ionq.pull("forte-1")
     assert profile.device.calibrated_at.isoformat() == "2026-09-27T00:00:00+00:00"
+    assert profile.provenance.retrieved_at is not None
+
+
+def test_offline_to_profile_omits_clock_and_gives_deterministic_artifact_hash(served) -> None:
+    body = json.loads(served[_CHOSEN])
+    record = body["characterizations"][0]
+    listing = RESPONSES[_LISTING][0]
+    first = ionq.to_profile(record, listing, source_url="u", source_hash="sha256:" + "0" * 64)
+    second = ionq.to_profile(record, listing, source_url="u", source_hash="sha256:" + "0" * 64)
+    assert first.provenance.retrieved_at is None
+    assert first.artifact_hash == second.artifact_hash

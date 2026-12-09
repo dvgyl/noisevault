@@ -15,8 +15,9 @@ The script reads the device properties through your AWS account and plans the ci
 ``noisevault.counts.plan``. Each circuit runs in a verbatim box, so the device runs the native
 gates as planned, on the planned physical qubits. The script writes a review manifest, shows
 the cost in US dollars, and stops. To submit, run the same command with ``--confirm-cost``,
-the dollar amount, and the 12-hex manifest hash. When the device supports a program set, all
-circuits go in one task. Otherwise each circuit is one task. The script saves the task ids
+the dollar amount, and the 12-hex manifest hash. When the device supports a program set and the
+design fits in one task, all circuits go in one task. Otherwise, or with ``--single-task``, each
+circuit is one task. The script saves the task ids
 before it waits. If the wait stops, run the same command again. The script then collects the
 saved tasks and submits nothing.
 
@@ -486,6 +487,7 @@ def prepare(
     budget: Decimal | None = None,
     tests: int = DEFAULT_TESTS,
     max_circuits: int | None = None,
+    single_task: bool = False,
 ) -> Batch:
     """Plan circuits, shots, and cost for one run.
 
@@ -505,7 +507,7 @@ def prepare(
         )
     natives = [g.lower() for g in (properties.get("paradigm") or {}).get("nativeGateSet") or []]
     low, high = (properties.get("service") or {}).get("shotsRange") or (1, math.inf)
-    limits = _program_set_limits(target.arn, properties)
+    limits = {} if single_task else _program_set_limits(target.arn, properties)
     cap = TASK_SHOTS.get(target.arn)
     if cap is not None:
         high = min(high, cap)
@@ -631,11 +633,11 @@ def _design(
     tests: int = DEFAULT_TESTS,
     max_circuits: int | None = None,
 ) -> Design:
-    """Pick the design with the smallest predicted gate error within ``budget``.
+    """Pick the design within ``budget``, preferring one program set when it fits and identifies.
 
     The program-set branch honors ``maximumExecutables``, ``maximumTotalShots``, and
-    ``max_circuits``. The single-task branch honors ``max_circuits``. The script picks the design
-    with the smaller predicted gate error.
+    ``max_circuits``. The single-task branch honors ``max_circuits``. When a program-set design
+    fits and identifies both factors, the script chooses it over single tasks.
     """
     low, high = shots_range
     least = max(MIN_SHOTS, int(low))
@@ -683,10 +685,7 @@ def _design(
         assert failure is not None
         hint = "give a larger --budget" if "budget" in failure.message else failure.hint
         raise NoiseVaultError(f"{failure.message}. The script submitted nothing", hint=hint)
-    return min(
-        designs,
-        key=lambda d: (not d.identified, math.inf if d.gate_error is None else d.gate_error),
-    )
+    return min(designs, key=lambda d: not d.identified)
 
 
 def submit(target: Target, batch: Batch, record: Callable[[Any, tuple[str, ...]], None]) -> None:
@@ -1436,11 +1435,12 @@ def run(
     budget: Decimal | None = None,
     tests: int = DEFAULT_TESTS,
     max_circuits: int | None = None,
+    single_task: bool = False,
 ) -> MeasuredCounts | None:
     """Plan, write a manifest, submit, and collect. Returns None when nothing submits.
 
-    ``deep``, ``budget``, ``tests``, and ``max_circuits`` choose the circuits as ``prepare``
-    does.
+    ``deep``, ``budget``, ``tests``, ``max_circuits``, and ``single_task`` choose the circuits
+    and submission layout as ``prepare`` does.
     """
     tasks: list[Any]
     manifest_path = beside(output, ".manifest.json")
@@ -1475,6 +1475,7 @@ def run(
             budget=budget,
             tests=tests,
             max_circuits=max_circuits,
+            single_task=single_task,
         )
         _, manifest_bytes, manifest_sha256 = build_manifest(batch, target)
         hash12 = manifest_sha256[:12]
@@ -2317,6 +2318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             budget=args.budget,
             tests=args.tests,
             max_circuits=args.max_circuits,
+            single_task=args.single_task,
         )
     except NoiseVaultError as exc:
         return _fail(exc.message, exc.hint)
@@ -2397,6 +2399,11 @@ def _parser() -> argparse.ArgumentParser:
         type=_positive,
         default=None,
         help="maximum number of circuits in a --budget design",
+    )
+    parser.add_argument(
+        "--single-task",
+        action="store_true",
+        help="submit one task per circuit, also on a device that supports a program set",
     )
     parser.add_argument(
         "--confirm-cost",

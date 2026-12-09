@@ -430,6 +430,7 @@ def _reuse(monkeypatch: pytest.MonkeyPatch, arn: str, budget: str) -> Any:
             "budget": Decimal(budget),
             "tests": 2,
             "max_circuits": None,
+            "single_task": False,
         }
         return batch
 
@@ -1853,3 +1854,59 @@ def test_rigetti_program_set_checks_executed_physical_mapping(
         rigetti_program_set=True,
         local=False,
     ) == ([5, 6], False)
+
+
+def test_garnet_35_and_cepheus_1050_prefer_program_set_and_support_single_task_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    garnet_target, _ = _target(GARNET)
+    ps_garnet = script.prepare(garnet_target, 0, script.PRICES[GARNET], budget=Decimal("35"))
+    assert ps_garnet.program_set is True
+    assert len(ps_garnet.planned) == 11 and ps_garnet.shots == 1_818
+    assert ps_garnet.cost == Decimal("29.29710")
+
+    st_garnet = script.prepare(
+        garnet_target, 0, script.PRICES[GARNET], budget=Decimal("35"), single_task=True
+    )
+    assert st_garnet.program_set is False
+    assert len(st_garnet.planned) == 11 and st_garnet.shots == 1_987
+    assert st_garnet.cost == Decimal("34.99265")
+
+    cepheus_target, cepheus_hw = _target(CEPHEUS)
+    ps_cepheus = script.prepare(cepheus_target, 0, script.PRICES[CEPHEUS], budget=Decimal("10.50"))
+    assert ps_cepheus.program_set is True
+    assert len(ps_cepheus.planned) == 10 and ps_cepheus.shots == 2_400
+    assert ps_cepheus.cost == Decimal("10.500000")
+
+    st_cepheus = script.prepare(
+        cepheus_target, 0, script.PRICES[CEPHEUS], budget=Decimal("10.50"), single_task=True
+    )
+    assert st_cepheus.program_set is False
+    assert len(st_cepheus.planned) == 9 and st_cepheus.shots == 2_039
+    assert st_cepheus.cost == Decimal("10.499175")
+
+    seen_rewiring: list[bool] = []
+    real_run = cepheus_hw.run
+
+    def spy_run(circuit: Any, *, shots: int, disable_qubit_rewiring: bool = False) -> Any:
+        seen_rewiring.append(disable_qubit_rewiring)
+        return real_run(circuit, shots=shots, disable_qubit_rewiring=disable_qubit_rewiring)
+
+    monkeypatch.setattr(cepheus_hw, "run", spy_run)
+    script.submit(cepheus_target, st_cepheus, lambda _task, _names: None)
+    assert seen_rewiring == [True] * len(st_cepheus.planned)
+
+    runner = _run(tmp_path / "garnet", GARNET)
+    (tmp_path / "garnet").mkdir()
+    assert runner(budget=Decimal("35"), confirm_cost=None) is None
+    manifest_path = script.beside(runner.output, ".manifest.json")
+    manifest = json.loads(manifest_path.read_text())
+    hash12 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()[:12]
+    assert manifest["route"] == "braket_program_set"
+    with pytest.raises(NoiseVaultError, match="manifest hash"):
+        runner(
+            budget=Decimal("35"),
+            single_task=True,
+            confirm_cost=Decimal("35"),
+            confirm_hash=hash12,
+        )

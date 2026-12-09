@@ -348,6 +348,7 @@ uv run https://raw.githubusercontent.com/dvgyl/noisevault/main/scripts/run_on_br
 The first call checks that the device is `ONLINE`, writes `<stem>.manifest.json`, prints the cost and predicted standard errors, and stops without submitting.
 Submit by rerunning with `--confirm-cost USD HASH12`, where `HASH12` is the 12-hex manifest hash printed in the preview.
 Pass `--budget USD` with optional `--tests K` and `--max-circuits M` to optimize a deep-suite design within budget.
+Pass `--single-task` to submit one task per circuit instead of a program set.
 Pass `--local PROPERTIES` to test offline on Braket's free `LocalEmulator`.
 See [Counts from an Amazon Braket device](counts-format.md#counts-from-an-amazon-braket-device) for safety rules and provenance details.
 

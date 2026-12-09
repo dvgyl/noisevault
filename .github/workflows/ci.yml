@@ -202,3 +202,22 @@ jobs:
       - run: pytest -q tests/test_examples.py
         env:
           NOISEVAULT_REQUIRE_ALL: "1"
+
+  real-payloads:
+    name: real payloads (Braket, IonQ, Rigetti)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/noisevault-real-payloads
+          key: real-payloads-${{ hashFiles('tests/test_real_payloads.py') }}
+      - run: uv pip install -e '.[all]' amazon-braket-schemas pytest
+      - run: pytest -q tests/test_real_payloads.py
+        env:
+          NOISEVAULT_REAL_PAYLOAD_CACHE: ${{ runner.temp }}/noisevault-real-payloads
+          NOISEVAULT_FETCH_REAL_PAYLOADS: "1"

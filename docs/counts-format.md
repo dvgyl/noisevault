@@ -144,7 +144,7 @@ When possible, it writes a recovery file `<stem>.<job_id>.job.json` and prints t
 - **Native verbatim circuits with no delays.** Every gate translates to a matching native gate inside a verbatim box. Because Braket lacks gate-level `delay` ops, the script removes gate durations before planning and records that omission in `provenance.notes`.
 - **Preview manifest and `--confirm-cost USD HASH12`.** Running without `--confirm-cost` writes `<stem>.manifest.json` and exits without submitting. The manifest records exact circuits, pre-run device SHA-256, predicted gate and readout standard errors, and pre-tax cost in US dollars. Submission requires `--confirm-cost USD HASH12` matching both the maximum price and the manifest's 12-hex SHA-256 prefix, and fails if either factor is unidentified.
 - **`ONLINE` guard and device limits.** Submission checks that live `deviceStatus` is `"ONLINE"`, refusing `PAUSED`, `OFFLINE`, `RETIRED`, missing, or unknown states. `--local` and `--collect` skip this check. Built-in prices cover `iqm_garnet`, `iqm_emerald` (`$0.30` task, `$0.00160` shot), `rigetti_cepheus-1-108q`, `aqt_ibex-q1`, and `ionq_forte-1`. IQM Garnet and Emerald cap at 20,000 shots per task, and AQT IBEX-Q1 pins to single-task execution (2,000-shot cap). IonQ Forte-1 filters circuits above 2,000 native gates before design and refuses any serialized program over 2,000 gates.
-- **Budget and split controls.** `--suite` runs the deep circuit set. `--budget USD` calls `noisevault.design.design` with `--tests K` (default 2 held-out circuits, raising if fewer exist) and optional `--max-circuits M`. It compares ProgramSet and single-task designs and picks the lower predicted gate standard error within budget.
+- **Budget and split controls.** `--suite` runs the deep circuit set. `--budget USD` calls `noisevault.design.design` with `--tests K` (default 2 held-out circuits, raising if fewer exist) and optional `--max-circuits M`. When the device supports a program set and an identified design fits in one task, the script uses the program set. Pass `--single-task` to submit one task per circuit instead.
 - **Task-first `--collect` and refusal safety.** Before submitting the first task, the script writes `<stem>.attempt.json` and `<stem>.job.json`. Only definitive AWS client errors (4xx excluding 408 and 409) delete `.job.json` on the first task. Timeouts, server errors, and ambiguous SDK errors preserve `.job.json` to prevent double billing. `--collect` reads saved tasks before attempting the post-run `GetDevice` capture, so a device-read outage still saves counts and marks `calibration_check` inconclusive. `--partial` collects an interrupted multi-task `.job.json`.
 - **Raw captures and per-entry provenance.** The script saves `<stem>.device-pre.json`, `<stem>.profile.json`, `<stem>.raw-results.json`, and `<stem>.device-post.json`. It records per-entry `count_origin` (defaulting to `"unknown"` if SDK flags are missing) and validates bitstring widths and integer counts strictly. It preserves IonQ probabilities, checks Rigetti ProgramSet executed qubits against requested qubits, and keeps working circuits on partially failed runs under `execution.options.failed`.
 - **Free offline testing (`--local PROPERTIES`).** Runs the same verbatim validation and design preview on Braket's free `LocalEmulator` with `source: "simulated"` and no AWS account.
@@ -155,18 +155,23 @@ iqm_garnet@2026-10-20 nv:e2977716a282 on qubits 1-2-3-4
 
 circuit       qubits   gates  role
 readout       1-2-3-4      0  train
-readout_1     1-2-3-4      8  train
-deep_d4_s0    1-2-3-4     80  train
-deep_d8_s0    1-2-3-4    156  train
-deep_d8_s1    1-2-3-4    154  train
-deep_d4_s2    1-2-3-4     80  test_near
-...
+readout_1     1-2-3-4      4  train
+deep_d12_s0   1-2-3-4    135  train
+deep_d24_s0   1-2-3-4    267  train
+deep_d12_s1   1-2-3-4    133  train
+deep_d24_s1   1-2-3-4    265  train
+deep_d3_s2    1-2-3-4     37  test_near
+deep_d12_s2   1-2-3-4    135  test_near
+pair0_d32_s0  1-2        194  train
+pair1_d32_s0  2-3        193  train
+pair2_d24_s0  3-4        146  train
 
 budget          $35
-shots           2392 per circuit, 10 circuits in 1 program set task
-cost            none on the local emulator, about $34.99 ($0.30 a task, $0.00145 a shot) on iqm_garnet
+shots           1818 per circuit, 11 circuits in 1 program set task
+cost            none on the local emulator, about $29.30 ($0.30 a task, $0.00145 a shot) on iqm_garnet
 gate factor     predicted standard error 1.6%
-readout factor  predicted standard error 4.4%
+readout factor  predicted standard error 4.7%
+manifest        7ef3c87ae2e7
 counts file     garnet.counts.json
 ```
 
