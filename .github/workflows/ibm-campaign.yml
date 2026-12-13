@@ -234,7 +234,13 @@ jobs:
 
 
           def when(text):
-              return datetime.fromisoformat(text.replace("Z", "+00:00"))
+              """The time of a GitHub record. A time with no time zone offset raises ValueError."""
+              if not isinstance(text, str):
+                  raise ValueError("timestamp is not text")
+              parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+              if parsed.tzinfo is None:
+                  raise ValueError("timestamp lacks timezone offset")
+              return parsed
 
 
           def trusted(run, ctx):
@@ -459,6 +465,9 @@ jobs:
                   return blocked(f"{exc}. To start an empty campaign folder, set the repository variable IBM_CAMPAIGN_START_EMPTY to true")
               except Blocked as exc:
                   return blocked(str(exc))
+              except (KeyError, TypeError, ValueError) as exc:
+                  # For example, a time with no time zone offset: no order of the runs is proved.
+                  return blocked(f"a GitHub record of a campaign run is not readable ({exc})")
               print(f"Restored the campaign folder that run {run_id} (attempt {attempt}) saved.")
               return state("restored")
 
@@ -485,9 +494,11 @@ jobs:
       # disposition in the usage file. A damaged counts file, or a compressed counts file with no
       # whole .counts.json beside it, is no known outcome: the frozen code reads only
       # .counts.json. So this check, which is not in the frozen code, turns the run into
-      # collection only. It also does so when the campaign folder has no proven origin, when the
-      # revision or the devices do not fit the week of the study, and after the last submission
-      # week. The check names no device, job or file in the public log. The submission step runs
+      # collection only. Two week folders of one device in one ISO week do the same: the frozen
+      # code reads only the first of them and can submit a chain again that the other one holds.
+      # The check also turns the run into collection when the campaign folder has no proven
+      # origin or no usable campaign record, when the revision or the devices do not fit the
+      # week of the study, and after the last submission week. The check names no device, job or file in the public log. The submission step runs
       # the same check again before and after each job, from the file that this step writes.
       - name: Check the campaign folder before any submission
         id: preflight
@@ -560,27 +571,62 @@ jobs:
 
 
           def valid_counts(path):
-              """True for a whole counts file: a JSON object with a list of circuits and the
-              start of the job. A file that is missing, cut short or not JSON gives False."""
+              """True for a whole counts file: a JSON object with the start of the job, with its
+              time zone, and a list of circuits. Each circuit has a name, a positive number of
+              shots and counts whose sum is that number. A file that is missing, cut short or
+              not JSON gives False."""
               try:
                   data = json.loads(path.read_bytes())
               except (OSError, ValueError):
                   return False
+              if not isinstance(data, dict) or not isinstance(data.get("run_at"), str):
+                  return False
+              try:
+                  start = datetime.fromisoformat(data["run_at"].replace("Z", "+00:00"))
+              except ValueError:
+                  return False
+              circuits = data.get("circuits")
               return (
-                  isinstance(data, dict)
-                  and isinstance(data.get("circuits"), list)
-                  and bool(data["circuits"])
-                  and isinstance(data.get("run_at"), str)
-                  and bool(data["run_at"].strip())
+                  start.tzinfo is not None
+                  and isinstance(circuits, list)
+                  and bool(circuits)
+                  and all(whole_circuit(c) for c in circuits)
               )
+
+
+          def whole_circuit(circuit):
+              """True for a circuit with a name, a positive whole number of shots and counts of
+              bit strings that sum to the shots."""
+              if not isinstance(circuit, dict):
+                  return False
+              name, shots, counts = circuit.get("name"), circuit.get("shots"), circuit.get("counts")
+              if not isinstance(name, str) or not name or type(shots) is not int or shots <= 0:
+                  return False
+              if not isinstance(counts, dict) or not counts:
+                  return False
+              if not all(isinstance(k, str) and k and type(v) is int and v >= 0 for k, v in counts.items()):
+                  return False
+              return sum(counts.values()) == shots
+
+
+          def unique_keys(pairs):
+              """The JSON object of ``pairs``. A key two times in one object raises ValueError:
+              the JSON reader would keep only its last value."""
+              found = {}
+              for key, value in pairs:
+                  if key in found:
+                      raise ValueError(f"the key {key!r} is two times in one object")
+                  found[key] = value
+              return found
 
 
           def confirmed_id(path):
               """The job id of a whole job file that IBM confirmed, or None.
 
               A job file is JSON lines: the plan, then the job id, or a mark that IBM did not
-              confirm the job. A line that is not a JSON object, an empty or padded job id, a
-              mark of no confirmation and two lines with a job id all give None."""
+              confirm the job. A line that is not a JSON object, a key two times in one line,
+              no plan or an empty plan, an empty or padded job id, a mark of no confirmation and
+              two lines with a job id all give None."""
               try:
                   lines = path.read_bytes().splitlines()
               except OSError:
@@ -588,7 +634,7 @@ jobs:
               record, ids = {}, 0
               for line in lines:
                   try:
-                      entry = json.loads(line)
+                      entry = json.loads(line, object_pairs_hook=unique_keys)
                   except ValueError:
                       return None
                   if not isinstance(entry, dict):
@@ -596,6 +642,8 @@ jobs:
                   ids += "job_id" in entry
                   record.update(entry)
               if ids != 1:
+                  return None
+              if not isinstance(record.get("planned"), list) or not record["planned"]:
                   return None
               job_id = record.get("job_id")
               if "unconfirmed" in record or not isinstance(job_id, str) or not job_id.strip():
@@ -633,19 +681,62 @@ jobs:
               return not isinstance(record, dict) or record.get("disposition") not in TERMINAL
 
 
-          def has_files(root):
-              return root.is_dir() and any(not p.name.startswith("._") for p in root.iterdir())
+          def read_json(path):
+              try:
+                  return json.loads(path.read_bytes())
+              except (OSError, ValueError):
+                  return None
+
+
+          def usable(path):
+              """True for a whole campaign record: a counts file, a job file of a confirmed job,
+              a usage file with its estimate or its disposition, the chains of the week or the
+              calibration of the week. Logs, profiles and damaged files are no record."""
+              name = path.name
+              if name.startswith("._") or not path.is_file():
+                  return False
+              if name.endswith(".counts.json"):
+                  return valid_counts(path)
+              if name.endswith(".job.json"):
+                  return known_job(path)
+              data = read_json(path)
+              if not isinstance(data, dict):
+                  return False
+              if name.endswith(".usage.json"):
+                  seconds = data.get("usage_s")
+                  numeric = isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+                  return numeric or isinstance(data.get("disposition"), str)
+              if name == "chains.json":
+                  return "best" in data or "median" in data
+              if name == "calibration.json":
+                  return "noisevault" in data and "device" in data
+              return False
 
 
           def has_state(root):
-              """True when a device folder holds a week folder with a file. Logs are no state."""
-              return any(has_files(week) for _, week in weeks(root))
+              """True when a week folder of a device holds a usable campaign record directly.
+              Logs, other files and files in subfolders are no state."""
+              return any(usable(p) for _, week in weeks(root) for p in week.iterdir())
+
+
+          def duplicate_weeks(root):
+              """True when a device has more than one folder of one ISO week. The frozen code
+              reads only the first folder of the week, so it can submit a chain again that the
+              other folder holds."""
+              found = {}
+              for device, week in weeks(root):
+                  key = (device, *date.fromisoformat(week.name).isocalendar()[:2])
+                  found[key] = found.get(key, 0) + 1
+              return any(n > 1 for n in found.values())
 
 
           def exposure(root):
               """``unresolved`` when the campaign folder may hold a job with no known outcome,
               else None. Each damaged or unconfirmed job file, damaged counts file, compressed
-              counts file with no whole .counts.json and unresolved usage file counts."""
+              counts file with no whole .counts.json and unresolved usage file counts, and so do
+              two week folders of one device in one ISO week."""
+              if duplicate_weeks(root):
+                  return "unresolved"
               for _, week in weeks(root):
                   if not all(known_job(p) for p in files(week, ".job.json")):
                       return "unresolved"
@@ -796,7 +887,10 @@ jobs:
                       # gives its state at the end.
                       statuses += [s for s in found if (s.state, s.detail) != ("submitted", "earlier")]
                       blocked = exposure(root)
-              statuses += run(True, (), list(devices))
+              try:
+                  statuses += run(True, (), list(devices))
+              except Exception as exc:
+                  statuses.append(campaign.Status("-", "-", "-", "error", type(exc).__name__))
               return statuses, blocked
 
 

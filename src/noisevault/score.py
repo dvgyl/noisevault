@@ -22,7 +22,7 @@ import numpy as np
 from .compare import _duration, _wrap
 from .counts import counts_lineage, outcome_probabilities, program_hash, refuse_wide
 from .errors import CountsError, NoiseVaultError, did_you_mean, joined, plural, qubit_loci
-from .profile import iso_z, ref_on_day
+from .profile import _sha256, iso_z, ref_on_day
 from .qualification import (
     ClassBAttestation,
     EvidenceClass,
@@ -446,8 +446,10 @@ def training_overlap(
     "reused" when the scored circuits can share shots with the fitted counts: the same
     ``sha256``, or the same root run without the other part of the same split, and in both
     cases a fitted program or a fitted circuit name among the scored circuits. Complementary
-    parts of one split share no shot. "reused" also when the fit records a program that its own
-    run does not hold, because such a record cannot show which shots the fit used. "unknown"
+    parts of one split share no shot. "reused" also when the fit records a circuit or a program
+    that counts with every fitted circuit do not hold, because such a record cannot show which
+    shots the fit used. Counts with every fitted circuit are the fitted counts, the unsplit root,
+    and each part of a split of the root, of the fitted counts or of the fitted split. "unknown"
     when the fit records no lineage and the counts ran on the same calibration or device.
     "unknown" also when the counts have another root but the same run time, calibration and
     device as the fit, and a fitted program among the scored programs, such as a copy of the
@@ -465,10 +467,10 @@ def training_overlap(
     lineage = counts_lineage(counts)
     root = counts.sha256 if lineage is None else lineage["root_counts_sha256"]
     same_counts = fit.counts == counts.sha256
-    same_or_root = same_counts or (lineage is None and fit.root_counts == counts.sha256)
     if not same_counts and fit.root_counts is None:
         if root == fit.counts:
-            return "reused" if shares_program or reuses_name else None
+            contradicts = _fit_contradicts(fit, counts, lineage)
+            return "reused" if shares_program or reuses_name or contradicts else None
         same_run = fit.calibration == counts.profile.fingerprint
         return "unknown" if same_run or profile.device.name == counts.backend else None
     if not same_counts and fit.root_counts != root:
@@ -480,10 +482,10 @@ def training_overlap(
         return (
             "unknown"
             if same_run
-            and (shares_program or reuses_name or _fit_contradicts(fit, counts, same_or_root=False))
+            and (shares_program or reuses_name or _fit_contradicts(fit, counts, lineage=None))
             else None
         )
-    if _fit_contradicts(fit, counts, same_or_root=same_or_root):
+    if _fit_contradicts(fit, counts, lineage):
         return "reused"
     if (
         not same_counts
@@ -491,30 +493,117 @@ def training_overlap(
         and fit.split_id is not None
         and lineage.get("split_id") == fit.split_id
         and {fit.split_partition, lineage.get("partition")} == {"first", "second"}
+        and not _partition_forged(fit, counts, lineage)
     ):
         return None
     return "reused" if shares_program or reuses_name else None
 
 
-def _fit_contradicts(fit: CountsFit, counts: MeasuredCounts, *, same_or_root: bool) -> bool:
-    """True when the fit records a program or circuit that the counts of its own run do not hold.
+def _holds_fitted_circuits(
+    fit: CountsFit, counts: MeasuredCounts, lineage: dict[str, Any] | None
+) -> bool:
+    """True when ``counts`` hold every circuit of the counts that the fit used.
 
-    Counts of the fitted run hold each fitted circuit with its fitted program. A fit whose
-    record disagrees with those counts gives no proof of which shots it used.
+    Those are the fitted counts, the unsplit root, and each part of a split of the root or of
+    the fitted counts. Both parts of the fitted split hold every circuit of its parent too. A
+    selection can leave out the fitted circuits, so it is never one of these counts.
+    """
+    if fit.counts == counts.sha256:
+        return True
+    if lineage is None:
+        return fit.root_counts == counts.sha256
+    if lineage.get("op") != "split":
+        return False
+    parent = lineage.get("parent_counts_sha256")
+    same_split = fit.split_id is not None and lineage.get("split_id") == fit.split_id
+    return parent in (fit.counts, fit.root_counts) or same_split
+
+
+def _complete_programs(
+    fit: CountsFit, counts: MeasuredCounts, lineage: dict[str, Any] | None, by_name: dict[str, str]
+) -> tuple[dict[str, str] | None, bool]:
+    """The complete circuit map of the run when known, and whether ``root_programs`` is invalid."""
+    if lineage is not None and "root_programs" in lineage:
+        recorded = lineage["root_programs"]
+        if not isinstance(recorded, Mapping) or any(
+            not isinstance(k, str) or not isinstance(v, str) for k, v in recorded.items()
+        ):
+            return None, True
+        if any(recorded.get(name) != prog for name, prog in by_name.items()):
+            return None, True
+        return dict(recorded), False
+    if _holds_fitted_circuits(fit, counts, lineage):
+        return by_name, False
+    return None, False
+
+
+def _fit_contradicts(
+    fit: CountsFit, counts: MeasuredCounts, lineage: dict[str, Any] | None
+) -> bool:
+    """True when the fit records a program or circuit that disagrees with ``counts``.
+
+    When ``counts`` hold the complete circuit map (directly or via ``root_programs``), each
+    fitted name and each fitted program must appear in that map and agree. In all counts, any
+    fitted name present in ``counts`` must match its fitted program.
     """
     by_name = {c.name: program_hash(c) for c in counts.circuits}
-    if same_or_root and fit.fit_circuits is not None and not set(fit.fit_circuits) <= set(by_name):
+    complete, invalid = _complete_programs(fit, counts, lineage, by_name)
+    if invalid:
         return True
-    if fit.fit_programs is None:
-        return False
-    if same_or_root and not set(fit.fit_programs) <= set(by_name.values()):
-        return True
-    if fit.fit_circuits is None:
+    if complete is not None:
+        if fit.fit_circuits is not None and not set(fit.fit_circuits) <= set(complete):
+            return True
+        if fit.fit_programs is not None and not set(fit.fit_programs) <= set(complete.values()):
+            return True
+        if fit.fit_circuits is not None and fit.fit_programs is not None:
+            if any(
+                complete.get(name) != program
+                for name, program in zip(fit.fit_circuits, fit.fit_programs, strict=True)
+            ):
+                return True
+    if fit.fit_programs is None or fit.fit_circuits is None:
         return False
     return any(
         name in by_name and by_name[name] != program
         for name, program in zip(fit.fit_circuits, fit.fit_programs, strict=True)
     )
+
+
+def _partition_forged(fit: CountsFit, counts: MeasuredCounts, lineage: dict[str, Any]) -> bool:
+    """True when a complementary partition label is forged from the fitted split half."""
+    if lineage.get("parent_counts_sha256") == fit.counts:
+        return True
+    if lineage.get("op") == "split":
+        keys = ("parent_counts_sha256", "fraction", "seed", "algorithm")
+        if not all(k in lineage for k in keys):
+            return True
+        try:
+            expected = "sha256:" + _sha256(
+                [
+                    lineage["parent_counts_sha256"],
+                    float(lineage["fraction"]),
+                    lineage["seed"],
+                    lineage["algorithm"],
+                ]
+            )
+        except (TypeError, ValueError):
+            return True
+        if lineage.get("split_id") != expected:
+            return True
+    if fit.split_partition not in ("first", "second"):
+        return True
+    raw_lineage = dict(counts.execution.options["lineage"])
+    raw_lineage["partition"] = fit.split_partition
+    execution = counts.execution.model_copy(
+        update={"options": {**counts.execution.options, "lineage": raw_lineage}}
+    )
+    flipped = counts.model_copy(update={"execution": execution})
+    if flipped.sha256 == fit.counts:
+        return True
+    if fit.fit_circuits is not None and set(fit.fit_circuits) <= {c.name for c in flipped.circuits}:
+        if flipped.select(fit.fit_circuits).sha256 == fit.counts:
+            return True
+    return False
 
 
 def overlap_note(overlap: TrainingOverlap | None) -> str | None:

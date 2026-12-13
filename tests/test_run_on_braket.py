@@ -2983,3 +2983,174 @@ def test_a_preview_never_replaces_the_manifest_of_a_collected_run(
     assert (manifest.read_bytes(), pre.read_bytes()) == before
     assert _attempt(garnet)["manifest_sha256"] == hashlib.sha256(before[0]).hexdigest()
     capsys.readouterr()
+
+
+# Round 3: recovery keeps every response, one attempt per name, positive identity, exact tasks --
+
+
+def _raw_tasks(run: Run) -> list[dict[str, Any]]:
+    raw = json.loads(run.output.with_name("dev.raw-response.json").read_text(encoding="utf-8"))
+    tasks: list[dict[str, Any]] = raw["tasks"]
+    return tasks
+
+
+def test_a_partial_retry_keeps_every_valid_response_of_an_earlier_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _run(tmp_path, FORTE)
+    _submitted_and_stopped(run, monkeypatch, shots=100)
+    inner = dict(run.hardware.tasks)
+    order = list(inner)
+    assert len(order) == 4
+    bodies = [json.dumps({"capture": i}).encode() for i in range(len(order))]
+
+    def stage(body: Any, failing: int | None) -> None:
+        for i, task_id in enumerate(order):
+            error = ValueError(f"decode failed on {i}") if i == failing else None
+            run.hardware.tasks[task_id] = _Stored(inner[task_id], body(i), error)
+
+    def check() -> None:
+        tasks = _raw_tasks(run)
+        assert [t["task"] for t in tasks] == order
+        for i, task in enumerate(tasks):
+            response = task["provider_response"]
+            assert response["available"] is True, i
+            assert response["raw_text"].encode("utf-8") == bodies[i]
+
+    stage(lambda i: bodies[i], 3)
+    with pytest.raises(NoiseVaultError, match="decode failed on 3"):
+        run(confirm_cost=None, collect_only=True)
+    check()
+    summaries = [t["sdk_summary"] for t in _raw_tasks(run)]
+
+    stage(lambda i: None, 0)
+    with pytest.raises(NoiseVaultError, match="decode failed on 0"):
+        run(confirm_cost=None, collect_only=True)
+    check()
+    # A failed decode never replaces the SDK summary that an earlier collection saved.
+    assert _raw_tasks(run)[0]["sdk_summary"] == summaries[0]
+
+    stage(lambda i: None, None)
+    assert run(confirm_cost=None, collect_only=True) is not None
+    check()
+    assert not run.pending.exists()
+
+
+def test_a_confirmation_never_submits_a_second_task_for_an_attempt_that_exists(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    original = _attempt(garnet)
+    garnet(output=garnet.output.with_name("new.counts.json"), confirm_cost=None, collect_only=True)
+    collected = _attempt(garnet)
+    assert (collected["status"], collected["counts_file"]) == ("collected", "new.counts.json")
+    assert not garnet.pending.exists()
+    tasks = dict(garnet.hardware.tasks)
+
+    for confirm in (Decimal("1000"), None):
+        with pytest.raises(NoiseVaultError, match="another run uses this file name") as caught:
+            garnet(confirm_cost=confirm, confirm_hash=original["manifest_sha256"][:12])
+        assert "choose a new -o output path" in str(caught.value.hint)
+    assert garnet.hardware.tasks == tasks
+    assert _attempt(garnet) == collected
+    assert not garnet.output.exists() and not garnet.pending.exists()
+    capsys.readouterr()
+
+
+def test_a_collection_beside_another_device_capture_writes_nothing(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    _store(garnet, ORIGINAL)
+    attempt = garnet.output.with_name("dev.attempt.json")
+    before = attempt.read_bytes()
+    post = garnet.output.with_name("dev.device-post.json")
+    post.write_text("another run's capture", encoding="utf-8")
+    with pytest.raises(NoiseVaultError, match="exists, so the script collected nothing"):
+        garnet(confirm_cost=None, collect_only=True)
+    assert post.read_text(encoding="utf-8") == "another run's capture"
+    assert not garnet.output.with_name("dev.raw-response.json").exists()
+    assert attempt.read_bytes() == before
+    assert garnet.pending.exists() and not garnet.output.exists()
+
+
+def _edit_job(run: Run, change: Any) -> None:
+    lines = run.pending.read_bytes().splitlines(keepends=True)
+    header = json.loads(lines[0])
+    change(header)
+    run.pending.write_bytes(b"".join([(json.dumps(header) + "\n").encode(), *lines[1:]]))
+
+
+def _edit_attempt(run: Run, change: Any) -> bytes:
+    path = run.output.with_name("dev.attempt.json")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    change(record)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("case", ["no_manifest_hash", "no_attempt_id_on_either_side"])
+def test_a_job_file_without_positive_identity_never_changes_the_attempt_record(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    if case == "no_manifest_hash":
+        _edit_job(garnet, lambda header: header.pop("manifest_sha256"))
+        before = _edit_attempt(garnet, lambda record: record.update(manifest_sha256="f" * 64))
+        message = "records no manifest hash to verify"
+    else:
+        _edit_job(garnet, lambda header: header["identity"].pop("attempt_id"))
+        before = _edit_attempt(garnet, lambda record: record.pop("attempt_id"))
+        message = "records no attempt id to verify"
+
+    measured = garnet(confirm_cost=None, collect_only=True)
+    assert load_counts(garnet.output) == measured
+    assert garnet.output.with_name("dev.attempt.json").read_bytes() == before
+    assert garnet.pending.exists()
+    assert message in capsys.readouterr().err
+
+
+def test_the_task_list_must_be_exactly_the_accepted_tasks_of_the_planned_circuits() -> None:
+    _, planned = _legacy_plan()
+    names = [c.name for c in planned]
+    tasks = tuple((f"task-{i}", (name,)) for i, name in enumerate(names))
+    ids = tuple(t for t, _ in tasks)
+    cases = {
+        "one_id_for_every_task": (tuple(("same", (n,)) for n in names), names, ("same",)),
+        "one_id_for_every_task_repeated": (
+            tuple(("same", (n,)) for n in names),
+            names,
+            tuple("same" for _ in names),
+        ),
+        "a_returned_id_twice": (tasks, names, (*ids[:-1], ids[0])),
+        "returned_ids_in_another_order": (tasks, names, tuple(reversed(ids))),
+        "extra_task_for_an_unplanned_circuit": (
+            (*tasks, ("task-x", ("unplanned",))),
+            names,
+            (*ids, "task-x"),
+        ),
+        "a_circuit_in_two_tasks": ((*tasks, ("task-x", (names[0],))), names, (*ids, "task-x")),
+    }
+    for case, (given, counted, returned) in cases.items():
+        profile, _, counts = _legacy(given, counted, returned)
+        options = counts.execution.options
+        assert options["completion"] == "partial", case
+        assert "do not" in options["unconfirmed"], case
+        qual = profile.compare(counts).qualification
+        assert qual is not None and qual.interval_eligible is False, case
+        assert "incomplete_run" in qual.ineligible_reasons, case
+
+
+def test_a_refused_submission_keeps_its_attempt_and_points_to_a_new_output_path(
+    garnet: Run,
+) -> None:
+    garnet.hardware.refuse_from = 0
+    with pytest.raises(NoiseVaultError, match="Braket refused the task") as caught:
+        garnet()
+    assert "new -o output path" in str(caught.value.hint)
+    refused = _attempt(garnet)
+    assert refused["failure_code"] == "submission_refused"
+    garnet.hardware.refuse_from = None
+    with pytest.raises(NoiseVaultError, match="another run uses this file name"):
+        garnet()
+    assert not garnet.hardware.tasks and _attempt(garnet) == refused

@@ -1226,7 +1226,10 @@ def _kept_response(
 
 
 def _previous_responses(path: Path, submitted: Submitted) -> dict[str, dict[str, Any]]:
-    """The valid provider responses that an earlier collection of these tasks saved at ``path``.
+    """The task records that an earlier collection of these tasks saved at ``path``, by task id.
+
+    Each record keeps its provider response and its SDK summary. Of two records of one task, the
+    first with a valid provider response wins.
 
     Raises NoiseVaultError when ``path`` holds anything else, so the script never replaces it.
     """
@@ -1253,10 +1256,19 @@ def _previous_responses(path: Path, submitted: Submitted) -> dict[str, dict[str,
         raise refused
     kept: dict[str, dict[str, Any]] = {}
     for item in tasks:
-        response = item.get("provider_response")
-        if _valid_response(response):
-            kept.setdefault(item["task"], dict(response))
+        task_id = item["task"]
+        earlier = kept.get(task_id)
+        if earlier is None or (
+            _valid_response(item.get("provider_response"))
+            and not _valid_response(earlier.get("provider_response"))
+        ):
+            kept[task_id] = json.loads(json.dumps(item))
     return kept
+
+
+def _valid_summary(summary: Any) -> bool:
+    """True for an SDK summary of a result, not None and not the error of a failed decode."""
+    return isinstance(summary, Mapping) and set(summary) != {"error"}
 
 
 def _raw_response_bytes(records: Sequence[Mapping[str, Any]], submitted: Submitted) -> bytes:
@@ -1283,26 +1295,44 @@ def collect(
     saves the provider response of a task before the SDK decodes the result, and again with the
     SDK summary after the result returns and before the script waits for the next task. So a
     decoding error, a later wait or a failure never loses a response that is already
-    available. ``previous`` holds the valid responses that an earlier collection saved, and a
-    retry never replaces them. Parsing starts after the last task returns.
+    available. ``previous`` holds the task records that an earlier collection saved (see
+    ``_previous_responses``). Every write holds each of them, in the order of the tasks, and a
+    retry never replaces a valid response or a valid SDK summary. Parsing starts after the last
+    task returns.
     """
     from braket.aws import AwsQuantumTask
 
-    kept = previous or {}
+    known: dict[str, dict[str, Any]] = {
+        task_id: dict(item) for task_id, item in (previous or {}).items()
+    }
+    kept = {
+        task_id: item["provider_response"]
+        for task_id, item in known.items()
+        if _valid_response(item.get("provider_response"))
+    }
+    order = list(dict.fromkeys(task_id for task_id, _ in submitted.tasks))
+
+    def save() -> None:
+        assert persist is not None
+        records = [known[task_id] for task_id in order if task_id in known]
+        persist(_raw_response_bytes(records, submitted))
+
+    def summarize(record: dict[str, Any], summary: Any) -> None:
+        if _valid_summary(summary) or not _valid_summary(record.get("sdk_summary")):
+            record["sdk_summary"] = summary
+
     fetched: list[tuple[Any, str, tuple[str, ...], Any, str | None]] = []
-    records: list[dict[str, Any]] = []
     for task, (task_id, names) in zip(tasks, submitted.tasks, strict=True):
         record: dict[str, Any] | None = None
         if persist is not None:
-            record = {
-                "task": task_id,
-                "circuits": list(names),
-                "state": None,
-                "provider_response": _kept_response(task, task_id, kept),
-                "sdk_summary": None,
-            }
-            records.append(record)
-            persist(_raw_response_bytes(records, submitted))
+            record = {"state": None, "sdk_summary": None, **known.get(task_id, {})}
+            record.update(
+                task=task_id,
+                circuits=list(names),
+                provider_response=_kept_response(task, task_id, kept),
+            )
+            known[task_id] = record
+            save()
         try:
             result = task.result()
         except Exception as exc:
@@ -1310,8 +1340,8 @@ def collect(
                 if record["provider_response"].get("available") is not True:
                     # The provider may have written the results file before decoding failed.
                     record["provider_response"] = _kept_response(task, task_id, kept)
-                record["sdk_summary"] = {"error": _reason(exc)}
-                persist(_raw_response_bytes(records, submitted))
+                summarize(record, {"error": _reason(exc)})
+                save()
             raise
         state = None
         if result is None:
@@ -1325,8 +1355,8 @@ def collect(
                 # The provider writes the results file when the task ends.
                 record["provider_response"] = _kept_response(task, task_id, kept)
             record["state"] = state
-            record["sdk_summary"] = _sdk_summary(result, task_id, names, ps=submitted.program_set)
-            persist(_raw_response_bytes(records, submitted))
+            summarize(record, _sdk_summary(result, task_id, names, ps=submitted.program_set))
+            save()
 
     counts: dict[str, dict[str, int]] = {}
     times: list[dict[str, Any]] = []
@@ -1670,9 +1700,10 @@ def _resolve_attempt(pending: Path, submitted: Submitted) -> tuple[Path | None, 
     """The attempt record of the submission that ``pending`` records, or why there is none.
 
     A job file names its record by file name, and the record is in the folder of the job file,
-    whatever the output path of the collection is. The record must hold the attempt id and the
-    manifest hash of the job file. Returns the path and None, or None and the problem. A job
-    file that names no record gives None and None.
+    whatever the output path of the collection is. The job file must record an attempt id and
+    a manifest hash, and the record must hold the same two. Without both, the script never
+    changes the record. Returns the path and None, or None and the problem. A job file that
+    names no record gives None and None.
     """
     recorded = submitted.attempt_path
     if recorded is None:
@@ -1685,17 +1716,21 @@ def _resolve_attempt(pending: Path, submitted: Submitted) -> tuple[Path | None, 
     if not isinstance(current, dict):
         return None, f"the attempt record {path} is not a JSON object"
     want_id = submitted.identity.get("attempt_id")
-    if want_id is None and current.get("attempt_id") is not None:
+    if not isinstance(want_id, str) or not want_id:
         return None, (
             f"{pending} records no attempt id to verify against the attempt record {path}"
         )
-    if want_id is not None and current.get("attempt_id") != want_id:
+    if current.get("attempt_id") != want_id:
         return None, (
             f"the attempt record {path} names attempt {current.get('attempt_id')!r}, not the"
             f" {want_id!r} of {pending}"
         )
     want_manifest = submitted.manifest_sha256
-    if want_manifest is not None and current.get("manifest_sha256") != want_manifest:
+    if not isinstance(want_manifest, str) or not want_manifest:
+        return None, (
+            f"{pending} records no manifest hash to verify against the attempt record {path}"
+        )
+    if current.get("manifest_sha256") != want_manifest:
         return None, f"the attempt record {path} names another manifest than {pending}"
     return path, None
 
@@ -1749,8 +1784,10 @@ def counts_file(
 
     ``planned_circuits`` always lists every planned circuit, also for an old job file with no
     identity. A planned circuit that no accepted task holds, or that gave no counts, makes the
-    completion "partial". Raises ValueError when the identity lists other planned circuits
-    than the job file plans.
+    completion "partial". So does a task list that is not exactly the accepted tasks, in order
+    and with each task once, and an accepted task with a circuit that is not planned or that
+    another accepted task also holds. Raises ValueError when the identity lists other planned
+    circuits than the job file plans.
     """
     series = submitted.identity.get("series")
     logical = _logical_order(submitted.planned, series)
@@ -1798,8 +1835,14 @@ def counts_file(
     if unexpected:
         recorded["unexpected_circuits"] = unexpected
         problems.append("the counts do not match the accepted tasks")
-    if submitted.tasks and set(ran.task_ids) != {task_id for task_id, _ in submitted.tasks}:
+    submitted_ids = [task_id for task_id, _ in submitted.tasks]
+    if submitted.tasks and (
+        list(ran.task_ids) != submitted_ids or len(set(submitted_ids)) != len(submitted_ids)
+    ):
         problems.append("the returned task ids do not match the submitted tasks")
+    assigned = [name for _, names in submitted.tasks for name in names]
+    if any(name not in planned_names for name in assigned) or len(set(assigned)) != len(assigned):
+        problems.append("the accepted tasks do not assign each planned circuit to one task")
     if problems:
         recorded["completion"] = "partial"
     if series is not None:
@@ -2074,6 +2117,14 @@ def run(
                     " The script submitted nothing",
                     hint="run a fresh preview and confirm with the new manifest hash",
                 )
+            # A confirmation never submits a second task for an attempt that already exists,
+            # also when that attempt saved its counts under another output name.
+            if attempt_path.exists():
+                raise NoiseVaultError(
+                    f"{attempt_path} exists, so another run uses this file name. The script"
+                    " submitted nothing",
+                    hint="choose a new -o output path for a new run",
+                )
             pre_profile_path = beside(output, ".profile.json")
             pre_profile_sha = hashlib.sha256(
                 file_bytes(batch.profile, pre_profile_path)
@@ -2127,7 +2178,7 @@ def run(
         # Another run can have saved its counts and deleted its job file after the first check.
         written = [
             path
-            for path in (*_files(output), beside(output, ".raw-response.json"))
+            for path in (*_collection_files(output), beside(output, ".raw-response.json"))
             if path.exists()
         ]
         if written:
@@ -2201,7 +2252,12 @@ def run(
                     raise
                 raise NoiseVaultError(
                     f"Braket refused the task ({_reason(exc)})",
-                    hint="the script submitted nothing. Run the same command again",
+                    hint=(
+                        "the script submitted nothing. Run the same command again"
+                        if active_attempt is None
+                        else "the script submitted nothing. The attempt record keeps the"
+                        " refusal, so run the command again with a new -o output path"
+                    ),
                 ) from None
             _end(record, created, None if refused else _reason(exc))
             os.close(record.fd)
@@ -2252,8 +2308,9 @@ def run(
     again = f"run the same command again to collect them. {_new_run(pending)}"
     raw_response_path = beside(output, ".raw-response.json")
     raw_response_meta: dict[str, Any] = {}
-    # The script checks every output path before it writes any file, also the raw responses.
-    existing = [path for path in _files(output) if path.exists()]
+    # The script checks every output path before it writes any file or changes the attempt
+    # record. A raw response file of these tasks can stay, so a retry keeps its responses.
+    existing = [path for path in _collection_files(output) if path.exists()]
     try:
         if existing:
             raise NoiseVaultError(
@@ -2814,6 +2871,11 @@ def _new_run(pending: Path) -> str:
 
 def _files(output: Path) -> tuple[Path, Path, Path]:
     return output, beside(output, ".profile.json"), beside(output, ".raw-results.json")
+
+
+def _collection_files(output: Path) -> tuple[Path, ...]:
+    """Every file that a collection creates beside ``output``, except the raw responses."""
+    return (*_files(output), beside(output, ".device-post.json"))
 
 
 def _reason(exc: BaseException) -> str:

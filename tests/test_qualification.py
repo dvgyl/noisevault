@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+import json
 import math
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -13,6 +15,7 @@ import pytest
 from noisevault.counts import MeasuredCounts, load_counts, plan, program_hash, simulate
 from noisevault.profile import Profile
 from noisevault.qualification import (
+    HISTORICAL_EARLY_IBM_COUNTS,
     ClassBAttestation,
     attempt_contradicts,
     classify_counts,
@@ -21,6 +24,8 @@ from noisevault.qualification import (
     publication_permitted,
     qualify_attempt,
     qualify_run,
+    reconcile_publication,
+    series_conflict,
     validate_class_b_probabilities,
 )
 from noisevault.suite import role, suite
@@ -1427,6 +1432,18 @@ def test_a_recorded_route_never_hides_the_braket_structure() -> None:
     assert qualify_run(agreed, factors_identified=True).interval_eligible is True
 
 
+@pytest.mark.parametrize("claimed", ["ibm_open", "braket_single_task"])
+def test_a_non_matching_client_cannot_claim_a_provider_route(claimed: str) -> None:
+    counts = _hardware_counts(
+        options={"route": claimed, "executed_mapping_verified": True, "default_shots": 200},
+        client="test-runner 1",
+    )
+    qual = qualify_run(counts, factors_identified=True)
+    assert qual.route == "unknown"
+    assert {"contradictory_attempt", "missing_executed_mapping"} <= set(qual.ineligible_reasons)
+    assert qual.interval_eligible is False
+
+
 @pytest.mark.parametrize("status", ["unconfirmed", "unknown", "running", "submitted"])
 def test_an_entry_that_never_confirmed_its_result_makes_the_run_partial(status: str) -> None:
     counts = _garnet_program_set({"shots": 200}, entry={"status": status})
@@ -1483,12 +1500,22 @@ def test_a_braket_run_without_a_recorded_mitigation_state_is_class_c(null: bool)
     [
         ({"source": "simulated"}, True),
         ({"source": "simulated", "publication_permitted": False}, False),
-        ({"source": "hardware", "scheduled_role": "early", "route": "ibm_open"}, True),
         (
             {
                 "source": "hardware",
                 "scheduled_role": "early",
                 "route": "ibm_open",
+                "run_counts": min(HISTORICAL_EARLY_IBM_COUNTS),
+            },
+            True,
+        ),
+        ({"source": "hardware", "scheduled_role": "early", "route": "ibm_open"}, False),
+        (
+            {
+                "source": "hardware",
+                "scheduled_role": "early",
+                "route": "ibm_open",
+                "run_counts": min(HISTORICAL_EARLY_IBM_COUNTS),
                 "publication_permitted": "pending",
             },
             False,
@@ -1508,3 +1535,186 @@ def test_new_hardware_rows_need_explicit_publication_permission(
     row: dict[str, Any], permitted: bool
 ) -> None:
     assert publication_permitted(row) is permitted
+
+
+# Round 3: entry states, shot totals, historical permission and run groups ---------------------
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["pending", "error", "canceled", "cancelled", "unconfirmed", "", "  ", 1, True, ["ok"]],
+    ids=[
+        "pending",
+        "error",
+        "canceled",
+        "cancelled",
+        "unconfirmed",
+        "empty",
+        "blank",
+        "int",
+        "bool",
+        "list",
+    ],
+)
+def test_an_entry_status_outside_the_complete_states_makes_the_run_partial(status: Any) -> None:
+    control = qualify_run(_garnet_program_set({"shots": 200}), factors_identified=True)
+    assert control.interval_eligible is True, control.ineligible_reasons
+    qual = qualify_run(
+        _garnet_program_set({"shots": 200}, entry={"status": status}), factors_identified=True
+    )
+    assert qual.completion == "partial"
+    assert "incomplete_run" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+@pytest.mark.parametrize(
+    "status", ["complete", "completed", "COMPLETED", " ok ", "Succeeded", "success"]
+)
+def test_a_complete_entry_status_keeps_the_run_complete(status: str) -> None:
+    qual = qualify_run(
+        _garnet_program_set({"shots": 200}, entry={"status": status}), factors_identified=True
+    )
+    assert qual.completion == "complete"
+    assert qual.interval_eligible is True, qual.ineligible_reasons
+
+
+def test_an_entry_histogram_total_other_than_the_histogram_is_contradictory() -> None:
+    agreed = {"provider_shots": 200, "acquired_shots": 200, "histogram_shots": 200}
+    control = qualify_run(
+        _garnet_program_set({"shots": 200}, entry=agreed), factors_identified=True
+    )
+    assert control.ineligible_reasons == ()
+    changed = agreed | {"histogram_shots": 100}
+    qual = qualify_run(_garnet_program_set({"shots": 200}, entry=changed), factors_identified=True)
+    assert "contradictory_attempt" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+def test_a_provider_total_below_the_histogram_is_a_shortfall_and_a_contradiction() -> None:
+    entry = {"provider_shots": 100, "acquired_shots": 200, "histogram_shots": 200}
+    qual = qualify_run(_garnet_program_set({"shots": 200}, entry=entry), factors_identified=True)
+    assert {"contradictory_attempt", "shot_shortfall"} <= set(qual.ineligible_reasons)
+    assert qual.interval_eligible is False
+
+
+def test_a_provider_total_that_only_the_histogram_contradicts_is_contradictory() -> None:
+    entry = {"provider_shots": 190, "acquired_shots": 190, "histogram_shots": 200}
+    qual = qualify_run(_garnet_program_set({"shots": 200}, entry=entry), factors_identified=True)
+    assert "contradictory_attempt" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+@pytest.mark.parametrize("field", ["provider_shots", "histogram_shots"])
+@pytest.mark.parametrize("value", [-1, 200.0, "200", True], ids=["neg", "float", "str", "bool"])
+def test_a_malformed_entry_shot_total_is_unreconciled(field: str, value: Any) -> None:
+    qual = qualify_run(
+        _garnet_program_set({"shots": 200}, entry={field: value}), factors_identified=True
+    )
+    assert "unreconciled_attempt" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+def test_a_provider_total_of_none_records_no_provider_report() -> None:
+    entry = {"provider_shots": None, "acquired_shots": 200, "histogram_shots": 200}
+    qual = qualify_run(_garnet_program_set({"shots": 200}, entry=entry), factors_identified=True)
+    assert qual.ineligible_reasons == ()
+
+
+def test_only_the_eight_historical_early_ibm_rows_need_no_recorded_permission() -> None:
+    table = json.loads((ROOT / "docs" / "realism" / "table.json").read_text(encoding="utf-8"))
+    committed = table["early_rows"]
+    assert len(HISTORICAL_EARLY_IBM_COUNTS) == 8
+    assert {r["run_counts"] for r in committed} == HISTORICAL_EARLY_IBM_COUNTS
+    assert all("publication_permitted" not in r and publication_permitted(r) for r in committed)
+    for value in (False, "pending"):
+        assert not publication_permitted(committed[0] | {"publication_permitted": value})
+
+    new = {
+        "source": "hardware",
+        "scheduled_role": "early",
+        "route": "ibm_open",
+        "date": "2027-01-04",
+        "run_counts": "sha256:" + "d" * 64,
+        "counts": "sha256:" + "d" * 64,
+    }
+    assert not publication_permitted(new)
+    assert not publication_permitted({k: v for k, v in new.items() if "counts" not in k})
+    # A historical digest in ``counts`` alone never stands for the run of another digest.
+    assert not publication_permitted(new | {"counts": sorted(HISTORICAL_EARLY_IBM_COUNTS)[0]})
+    assert publication_permitted(new | {"publication_permitted": True})
+
+
+def test_a_new_ibm_sampler_v2_early_row_without_permission_stays_private() -> None:
+    counts = _eligible_ibm(scheduled_role="early")
+    qual = qualify_run(counts, factors_identified=True)
+    row = {
+        "source": "hardware",
+        "scheduled_role": "early",
+        "route": qual.route,
+        "run_counts": counts.sha256,
+    }
+    assert qual.route == "ibm_open"
+    assert not publication_permitted(row)
+
+
+DIGEST = "sha256:" + "b" * 64
+AID = "att_" + "a" * 16
+
+
+def test_one_restriction_blocks_every_record_of_the_run_in_any_order() -> None:
+    by_counts = {"run_counts": DIGEST, "counts": DIGEST, "publication_permitted": True}
+    by_id = {"attempt_id": AID, "publication_permitted": False}
+    link = {"counts_sha256": DIGEST, "attempt_id": AID}
+    other = {"run_counts": "sha256:" + "c" * 64, "publication_permitted": True}
+    for records in itertools.permutations([by_counts, by_id, other]):
+        reconciled = reconcile_publication(list(records), [link])
+        found = {json.dumps(r.get("run_counts")): r["publication_permitted"] for r in reconciled}
+        assert found == {
+            json.dumps(DIGEST): False,
+            "null": False,
+            json.dumps(other["run_counts"]): True,
+        }
+    # Without the link, the two records name no common run.
+    alone = reconcile_publication([by_counts, by_id])
+    assert alone[0]["publication_permitted"] is True
+
+
+def test_a_run_without_a_restriction_keeps_its_records_unchanged() -> None:
+    records = [{"run_counts": DIGEST}, {"run_counts": DIGEST, "publication_permitted": True}]
+    assert reconcile_publication(records) == records
+    assert "publication_permitted" not in reconcile_publication(records)[0]
+    pending = reconcile_publication(
+        [*records, {"counts": DIGEST, "publication_permitted": "pending"}]
+    )
+    assert [r["publication_permitted"] for r in pending] == ["pending", "pending", "pending"]
+
+
+def test_two_series_records_conflict_on_any_field_of_the_locked_design() -> None:
+    series = {
+        "rule": "nv_paid_series_1",
+        "fixed_seed": 2,
+        "fresh_seed": 7,
+        "order_seed": 9,
+        "fixed_test": "deep_d8_s2",
+        "fresh_test": "deep_d8_f7",
+        "logical_circuits": ["a", "deep_d8_s2", "deep_d8_f7"],
+        "permutation": [2, 0, 1],
+        "inverse_permutation": [1, 2, 0],
+    }
+    assert not series_conflict(series, series | {"execution_order": "unknown"})
+    assert not series_conflict(series, series | {"permutation": (2, 0, 1)})
+    for key in series:
+        assert series_conflict(series, {k: v for k, v in series.items() if k != key}), key
+    assert series_conflict(series, series | {"fixed_seed": True})
+    assert series_conflict(series, series | {"order_seed": 10})
+
+    counts = _garnet_program_set({"shots": 200, "series": series})
+    assert not attempt_contradicts(counts, {"series": series})
+    assert attempt_contradicts(counts, {"series": series | {"fresh_test": "readout"}})
+    assert attempt_contradicts(counts, {"series": "locked"})
+    qual = qualify_run(
+        counts,
+        factors_identified=True,
+        attempt={"status": "collected", "series": series | {"order_seed": 10}},
+    )
+    assert "contradictory_attempt" in qual.ineligible_reasons

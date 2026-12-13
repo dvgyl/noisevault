@@ -7,11 +7,11 @@ file below the campaign folder, as ``.counts.json`` or ``.counts.json.gz``, with
 profile beside it (``<name>.profile.json``). It reads each run one time by the SHA-256 of its
 counts, so a copy of a file is one run. For each run, it does these steps:
 
-1. It gives the cohort of the run: ``trial`` for a trial file, ``early`` for a run before
-   2026-11-16, ``scheduled`` for a run in a slot of the calendar of ``study.summarize``, else
-   ``unknown``. The planned week is the week of the folder date. When the counts record a role
-   (``execution.options.scheduled_role``) that differs, the run is contradictory and takes the
-   more restrictive cohort.
+1. It gives the cohort of the run: ``trial`` for a trial file, ``scheduled`` for a run in a
+   slot of the calendar of ``study.summarize``, ``early`` for another run before 2026-11-16,
+   else ``unknown``. The planned week is the week of the folder date. When the counts record a
+   role (``execution.options.scheduled_role``) that differs, the run is contradictory and takes
+   the more restrictive cohort. A run in the folder of another device is contradictory too.
 2. It runs ``nv compare`` on the full counts and the execution profile one time. The fit uses
    only the ``train`` circuits and scores the held-out circuits. The script checks that no test
    circuit is in the fit.
@@ -25,9 +25,14 @@ gives another device, cohort or chain, or marks the run, makes the run ineligibl
 frozen rows of one run that differ. Two runs with different counts for one device, planned week,
 chain and kind of run are both ineligible.
 
+A hardware run needs one job ID in its counts, from the SamplerV2 client of qiskit-ibm-runtime.
+The attempt of the run is ``ibm_campaign:<job ID>``. Simulated counts, another client, no job ID
+or more than one job ID give no attempt, so the run is ineligible and completes no slot.
+
 A run whose job started in another UTC week than its planned week is ``early`` or ``late``. It
-is ineligible, and the slot ledger gives that state to the slot of its planned week. A marked
-run, from its counts or from the frozen analysis, is ``marked`` in the ledger.
+is ineligible, and the slot ledger gives that state to the slot of its planned week. A run of a
+slot with a conflict or with no hardware attempt is ``unmatched`` in the ledger. A marked run,
+from its counts or from the frozen analysis, is ``marked`` in the ledger.
 
 The summary keeps the historical coverage (early and trial runs) apart from the scheduled runs
 that can qualify.
@@ -56,7 +61,7 @@ from noisevault.compare import Comparison, compare
 from noisevault.counts import MeasuredCounts, load_counts
 from noisevault.errors import NoiseVaultError
 from noisevault.profile import iso_z
-from noisevault.qualification import qualify_run
+from noisevault.qualification import _is_ibm_sampler_v2, qualify_run
 from noisevault.suite import role
 from study.summarize import FIRST_WEEK, SLOT_STATES, expected_slots, slot_ledger
 
@@ -171,26 +176,40 @@ def _replay_run(
     kinds = {kind for _, kind in names}
     trial = "trial" in kinds
     planned = {_planned_week(path) for path, _ in found} - {None}
+    folders = {_folder_device(path) for path, _ in found} - {None}
     profiles = {}
     for path, _ in found:
         beside = path.with_name(path.name.split(".")[0] + ".profile.json")
         if beside.is_file():
             loaded = nv.load(beside)
             profiles[loaded.calibration_fingerprint] = loaded
-    contradictory = len(names) > 1 or len(planned) > 1 or len(profiles) > 1
+    conflicts = [
+        name
+        for name, conflict in (
+            ("file_names", len(names) > 1),
+            ("planned_week", len(planned) > 1),
+            ("execution_profile", len(profiles) > 1),
+        )
+        if conflict
+    ]
     chain = chains.pop() if len(chains) == 1 else None
     when = counts.run_at.astimezone(UTC)
     week = _monday(when.date())
     planned_week = planned.pop() if len(planned) == 1 else week
     profile = next(iter(profiles.values())) if len(profiles) == 1 else None
     device = counts.profile.id if profile is None else profile.device.name
+    if folders - {device}:
+        conflicts.append("folder_device")
     by_path = _cohort(trial, when, planned_week, device, chain)
     stated = counts.execution.options.get("scheduled_role")
     cohort = by_path
     if stated is not None:
         recorded = stated if stated in RESTRICTIVE else "unknown"
         cohort = min(by_path, recorded, key=RESTRICTIVE.index)
-        contradictory = contradictory or recorded != by_path
+        if recorded != by_path:
+            conflicts.append("stated_role")
+    contradictory = bool(conflicts)
+    job_id, unverified = _hardware_job(counts)
     run: dict[str, Any] = {
         "counts_sha256": counts.sha256,
         "copies": len(found),
@@ -218,7 +237,7 @@ def _replay_run(
         if profile is None
         else profile.calibration_fingerprint == counts.profile.fingerprint,
     }
-    result, row, error = _fit(counts, profile, cohort, contradictory)
+    result, row, error = _fit(counts, profile, cohort, contradictory, job_id)
     test_in_fit = None if result is None else _test_circuits_in_fit(result)
     if test_in_fit:
         row["interval_eligible"] = False
@@ -234,13 +253,34 @@ def _replay_run(
     run["row"] = row
     run["frozen"] = _sensitivity(frozen.get(counts.sha256, ()), run)
     run["conflicts"] = []
+    if conflicts:
+        _disqualify(run, conflicts, ["contradictory_attempt"])
+    if unverified:
+        _disqualify(run, unverified, ["unreconciled_attempt"])
     if run["week_status"] != "on_time":
         _disqualify(run, [f"{run['week_status']}_execution"], ["contradictory_attempt"])
     _reconcile(run)
-    run["marked"] = row.get("calibration_binding") == "transition" or (
-        run["frozen"] is not None and run["frozen"]["marked"] is True
+    run["marked"] = (
+        counts.execution.options.get("marked") is True
+        or row.get("calibration_binding") == "transition"
+        or (run["frozen"] is not None and run["frozen"]["marked"] is True)
     )
     return run
+
+
+def _hardware_job(counts: MeasuredCounts) -> tuple[str | None, list[str]]:
+    """The IBM job ID of hardware counts, and the conflicts that leave the run with no hardware
+    attempt. Hardware counts come from the SamplerV2 client of qiskit-ibm-runtime and record
+    exactly one job ID with no spaces around it."""
+    found = []
+    if counts.source == "simulated" or not _is_ibm_sampler_v2(counts.execution.client):
+        found.append("non_hardware_counts")
+    ids = counts.execution.job_ids
+    if len(ids) > 1:
+        found.append("multiple_job_ids")
+    elif not ids or not ids[0].strip() or ids[0] != ids[0].strip():
+        found.append("missing_job_id")
+    return (None if found else ids[0]), found
 
 
 def _reconcile(run: dict[str, Any]) -> None:
@@ -318,9 +358,11 @@ def _fit(
     profile: nv.Profile | None,
     cohort: str,
     contradictory: bool,
+    job_id: str | None,
 ) -> tuple[Comparison | None, dict[str, Any], str | None]:
     """The fit and the public table row of one run. With no profile, or a fit that fails, the
-    row has the qualification of the counts alone."""
+    row has the qualification of the counts alone. ``job_id`` is the IBM job of hardware
+    counts. With no job, the row has no attempt record."""
     error = "no execution profile beside the counts" if profile is None else None
     if profile is not None:
         try:
@@ -328,17 +370,18 @@ def _fit(
         except NoiseVaultError as exc:
             error = type(exc).__name__
         else:
-            attempt: dict[str, Any] = {
-                "attempt_id": counts.execution.options.get("attempt_id")
-                or f"ibm_campaign:{counts.sha256}",
-                "status": "collected",
-                "counts_sha256": counts.sha256,
-                "device": counts.backend,
-                "profile_fingerprint": profile.calibration_fingerprint,
-                "scheduled_role": cohort,
-            }
-            if counts.source != "simulated":
-                attempt["route"] = "ibm_open"
+            attempt = None
+            if job_id is not None:
+                attempt = {
+                    "attempt_id": counts.execution.options.get("attempt_id")
+                    or f"ibm_campaign:{job_id}",
+                    "status": "collected",
+                    "counts_sha256": counts.sha256,
+                    "device": counts.backend,
+                    "profile_fingerprint": profile.calibration_fingerprint,
+                    "scheduled_role": cohort,
+                    "route": "ibm_open",
+                }
             table = _table_script().row(
                 counts,
                 result,
@@ -383,12 +426,14 @@ def _test_circuits_in_fit(result: Comparison) -> int:
 def _cohort(
     trial: bool, when: datetime, planned_week: date, device: str | None, chain: str | None
 ) -> str:
+    """A run in a slot of the calendar is scheduled, even when its job started before the first
+    week: it is then an early run of that slot."""
     if trial:
         return "trial"
-    if when < FIRST_WEEK:
-        return "early"
     slots = {s.key for s in expected_slots()}
-    return "scheduled" if (planned_week, device, chain) in slots else "unknown"
+    if (planned_week, device, chain) in slots:
+        return "scheduled"
+    return "early" if when < FIRST_WEEK else "unknown"
 
 
 def _sensitivity(
@@ -471,13 +516,21 @@ def _ledger(runs: Sequence[Mapping[str, Any]], as_of: datetime | None) -> dict[s
     """The slot ledger of the scheduled runs. A run whose job started in its planned week is in
     the slot of that week. A run that started in another week gives the slot of its planned week
     the state ``early`` or ``late``, as the receipt of the study workflow does, and gives no
-    credit to the slot of the week in which it started."""
+    credit to the slot of the week in which it started.
+
+    A slot with one run takes the first state of the run that applies, in the order of the
+    receipt: ``unmatched`` for a conflict other than a mark or for no hardware attempt,
+    ``marked``, ``unscorable``, else ``complete``."""
     scheduled = [r for r in runs if r["cohort"] == "scheduled"]
+    on_time = {r["counts_sha256"]: r for r in scheduled if r["week_status"] == "on_time"}
     ledger = slot_ledger(
-        [_ledger_row(r) for r in scheduled if r["week_status"] == "on_time"],
+        [_ledger_row(r) for r in on_time.values()],
         as_of,
         can_score=lambda row: bool(row["scorable"]),
     )
+    for slot in ledger["slots"]:
+        if slot["state"] in ("complete", "marked", "unscorable") and len(slot["runs"]) == 1:
+            slot["state"] = _run_state(on_time[slot["runs"][0]["counts_sha256"]])
     by_slot = {(s["week"], s["device"], s["chain"]): s for s in ledger["slots"]}
     for run in scheduled:
         slot = by_slot.get((run["planned_week"], run["device"], run["chain"]))
@@ -496,11 +549,22 @@ def _ledger(runs: Sequence[Mapping[str, Any]], as_of: datetime | None) -> dict[s
             state: sum(
                 1 for s in ledger["slots"] if s["registered"] is registered and s["state"] == state
             )
-            for state in (*SLOT_STATES, "early")
+            for state in (*SLOT_STATES, "early", "unmatched")
         }
         for name, registered in (("registered", True), ("follow_up", False))
     }
     return ledger
+
+
+def _run_state(run: Mapping[str, Any]) -> str:
+    """The state of the slot of one run that started in its planned week."""
+    if set(run["conflicts"]) - {"marked"}:
+        return "unmatched"
+    if run["marked"]:
+        return "marked"
+    if run["row"]["held_out"] is None:
+        return "unscorable"
+    return "complete"
 
 
 def _ledger_row(run: Mapping[str, Any]) -> dict[str, Any]:
@@ -536,6 +600,12 @@ def _planned_week(path: Path) -> date | None:
         return _monday(date.fromisoformat(path.parent.name))
     except ValueError:
         return None
+
+
+def _folder_device(path: Path) -> str | None:
+    """The device folder of a counts file in ``<device>/<YYYY-MM-DD>/``, or None for a file in
+    any other folder."""
+    return path.parent.parent.name if _planned_week(path) is not None else None
 
 
 def _monday(day: date) -> date:

@@ -31,7 +31,8 @@ A submission with no known outcome is a usage file with no counts, no confirmed 
 terminal disposition, a job file that is damaged or has no single job id that IBM confirmed, a
 damaged counts file, or a ``.counts.json.gz`` file with no whole ``.counts.json`` beside it. IBM
 may have accepted the job. While the campaign folder holds one, the script submits no new job on any
-chain. ``--resolve`` records the outcome in a run with ``--collect-only``.
+chain. ``--resolve`` records the outcome in a run with ``--collect-only``. Two week folders of one
+device in one ISO week also stop every new job, until the owner moves their files into one folder.
 
 The script needs an IBM Quantum account. Save the account with
 ``QiskitRuntimeService.save_account``, or put an API key in ``IBM_QUANTUM_TOKEN``.
@@ -90,6 +91,9 @@ NO_JOB = "none"
 NO_JOB_IN_ACCOUNT = "no job in the IBM account"
 NOT_SUBMITTED = "not submitted"
 TERMINAL = (NO_JOB_IN_ACCOUNT, NOT_SUBMITTED)
+# The chain name of a device and ISO week that has more than one week folder. The frozen code
+# reads only the first folder of the week, so it can submit a chain that the other folder holds.
+DUPLICATE_WEEK = "duplicate_week_folder"
 
 
 @dataclass(frozen=True)
@@ -225,10 +229,24 @@ class Campaign:
         """Each chain of the campaign folder with a submission with no known outcome, as
         (device, week, chain): a damaged or unconfirmed job file, a damaged counts file, a
         compressed counts file with no whole ``.counts.json``, or an unresolved usage file. A job
-        id that ``resolve`` gives in this run makes its job file known."""
+        id that ``resolve`` gives in this run makes its job file known.
+
+        Each folder of a device and ISO week with more than one week folder is unknown too, as
+        (device, week, ``DUPLICATE_WEEK``), until the owner moves its files into one folder."""
         if not self.root.is_dir():
             return []
         found = set()
+        for device in self.root.iterdir():
+            if not device.is_dir() or device.name.startswith("."):
+                continue
+            by_week: dict[tuple[int, int], list[Path]] = {}
+            for folder in device.iterdir():
+                if _is_week(folder):
+                    key = date.fromisoformat(folder.name).isocalendar()[:2]
+                    by_week.setdefault(key, []).append(folder)
+            for folders in by_week.values():
+                if len(folders) > 1:
+                    found.update((device.name, f.name, DUPLICATE_WEEK) for f in folders)
         patterns = (
             "*/*/*.job.json",
             "*/*/*.usage.json",
@@ -718,20 +736,42 @@ def _usage_s(folder: Path, kind: str) -> float:
 
 
 def _valid_counts(path: Path) -> bool:
-    """True for a whole counts file: a JSON object with a list of circuits and the start of the
-    job. A file that is missing, cut short or not JSON gives False. The check before submission
-    in the IBM campaign workflow reads counts files in the same way."""
+    """True for a whole counts file: a JSON object with the start of the job, with its time zone,
+    and a list of circuits. Each circuit has a name, a positive number of shots and counts whose
+    sum is that number. A file that is missing, cut short or not JSON gives False. The check
+    before submission in the IBM campaign workflow reads counts files in the same way."""
     try:
         data = json.loads(path.read_bytes())
     except (OSError, ValueError):
         return False
+    if not isinstance(data, dict) or not isinstance(data.get("run_at"), str):
+        return False
+    try:
+        start = datetime.fromisoformat(data["run_at"].replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    circuits = data.get("circuits")
     return (
-        isinstance(data, dict)
-        and isinstance(data.get("circuits"), list)
-        and bool(data["circuits"])
-        and isinstance(data.get("run_at"), str)
-        and bool(data["run_at"].strip())
+        start.tzinfo is not None
+        and isinstance(circuits, list)
+        and bool(circuits)
+        and all(_whole_circuit(c) for c in circuits)
     )
+
+
+def _whole_circuit(circuit: Any) -> bool:
+    """True for a circuit of a counts file with a name, a positive whole number of shots and
+    counts of bit strings that sum to the shots."""
+    if not isinstance(circuit, dict):
+        return False
+    name, shots, counts = circuit.get("name"), circuit.get("shots"), circuit.get("counts")
+    if not isinstance(name, str) or not name or type(shots) is not int or shots <= 0:
+        return False
+    if not isinstance(counts, dict) or not counts:
+        return False
+    if not all(isinstance(k, str) and k and type(v) is int and v >= 0 for k, v in counts.items()):
+        return False
+    return sum(counts.values()) == shots
 
 
 def _unresolved(folder: Path, kind: str) -> bool:
@@ -766,9 +806,10 @@ def _confirmed_id(job: Path) -> str | None:
     """The job id of a whole job file that IBM confirmed, or None.
 
     A job file is JSON lines: the plan, then the job id, or a mark that IBM did not confirm the
-    job. A line that is not a JSON object, an empty or padded job id, a mark of no confirmation
-    and two lines with a job id all give None. The check before submission in the IBM campaign
-    workflow reads job files in the same way."""
+    job. A line that is not a JSON object, a key two times in one line, no plan or an empty plan,
+    an empty or padded job id, a mark of no confirmation and two lines with a job id all give
+    None. The check before submission in the IBM campaign workflow reads job files in the same
+    way."""
     try:
         lines = job.read_bytes().splitlines()
     except OSError:
@@ -777,7 +818,7 @@ def _confirmed_id(job: Path) -> str | None:
     ids = 0
     for line in lines:
         try:
-            entry = json.loads(line)
+            entry = json.loads(line, object_pairs_hook=_unique_keys)
         except ValueError:
             return None
         if not isinstance(entry, dict):
@@ -786,10 +827,24 @@ def _confirmed_id(job: Path) -> str | None:
         record.update(entry)
     if ids != 1:
         return None
+    planned = record.get("planned")
+    if not isinstance(planned, list) or not planned:
+        return None
     job_id = record.get("job_id")
     if "unconfirmed" in record or not isinstance(job_id, str) or not job_id.strip():
         return None
     return job_id if job_id == job_id.strip() else None
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """The JSON object of ``pairs``. A key two times in one object raises ValueError: the JSON
+    reader would keep only its last value."""
+    found: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError(f"the key {key!r} is two times in one object")
+        found[key] = value
+    return found
 
 
 def _known_job(job: Path) -> bool:

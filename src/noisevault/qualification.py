@@ -8,7 +8,9 @@ multinomial p-values. Simulated runs keep normal inference.
 
 from __future__ import annotations
 
+import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast, get_args
@@ -94,19 +96,21 @@ _ATTEMPT_STATUS: Mapping[str, CompletionStatus] = {
     "running": "partial",
     "pending": "partial",
 }
-# Entry states that prove no complete result for the circuit of the entry.
-_INCOMPLETE_ENTRY_STATES = frozenset(
+# Entry states that prove a complete result for the circuit of the entry. Any other recorded
+# state, such as "pending", "error" or "canceled", proves no complete result.
+_COMPLETE_ENTRY_STATES = frozenset({"complete", "completed", "ok", "succeeded", "success"})
+# The run_counts digests of the eight early IBM rows that the committed table showed before
+# runs recorded a permission. Only these rows need no recorded permission.
+HISTORICAL_EARLY_IBM_COUNTS = frozenset(
     {
-        "failed",
-        "cancelled",
-        "partial",
-        "unconfirmed",
-        "unknown",
-        "incomplete",
-        "running",
-        "queued",
-        "created",
-        "submitted",
+        "sha256:1cf320f02abc86c95c98d14fcb899df5e4b2156a3e1dd541948a9ef02738b751",
+        "sha256:7e8d5c7db67d3461912174bed7f44a2bdfe59df71aa89c841cf6de37f264ef3c",
+        "sha256:f66051bfe2e9b5c5af007b3617bcb2c454c47a227929810ba759a97d70d85200",
+        "sha256:739f8aeb99e8c4bb4c11c971e58af0940bd47bd372aa5012212316fc0210866d",
+        "sha256:6d3375ad01749d5d14356b8c663b6668f32ba3b354cc07401b366002541670f9",
+        "sha256:e53fa6bdd2c18fc8ade7bbafa15c7effa2688ddc87c95f22f908d761fa68dff9",
+        "sha256:27f2a0a2e3ccace54e4e5db8517eb2486b70657f1a94d57c152087689d54778b",
+        "sha256:2bdf8523deede69e59cfaafce2f3aeef1e03eb1072f1d8c558d5d4748299446f",
     }
 )
 _MITIGATION_KEYS = ("mitigation", "mitigation_status", "error_mitigation")
@@ -814,8 +818,8 @@ def attempt_contradicts(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> b
     """True when an attempt record and the counts that it names disagree on an execution field.
 
     The fields are the device and its ARN, the profile fingerprint, the device capture before
-    the run, the route and the requested shots. A field that only one side records is no
-    contradiction.
+    the run, the route, the requested shots and the series design. A field that only one side
+    records is no contradiction.
     """
     device_type: DeviceType = "simulator" if counts.source == "simulated" else "qpu"
     route, _ = _route_and_conflict(counts, device_type)
@@ -879,7 +883,39 @@ def _execution_conflicts(counts: MeasuredCounts, attempt: Mapping[str, Any], *, 
         not isinstance(claimed_route, str) or claimed_route.strip() != route
     ):
         return True
+    mine, theirs = options.get("series"), attempt.get("series")
+    if mine is not None and theirs is not None:
+        if not isinstance(mine, Mapping) or not isinstance(theirs, Mapping):
+            return True
+        if series_conflict(mine, theirs):
+            return True
     return _requests_conflict(counts, attempt)
+
+
+# The fields of the locked paired-test design of a paid series run.
+SERIES_FIELDS = (
+    "rule",
+    "fixed_seed",
+    "fresh_seed",
+    "order_seed",
+    "fixed_test",
+    "fresh_test",
+    "logical_circuits",
+    "permutation",
+    "inverse_permutation",
+)
+
+
+def series_conflict(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """True when two series records disagree on a field of ``SERIES_FIELDS``.
+
+    A field that only one record holds is a disagreement.
+    """
+
+    def canonical(value: Any) -> str:
+        return json.dumps(value, sort_keys=True, default=str)
+
+    return any(canonical(left.get(key)) != canonical(right.get(key)) for key in SERIES_FIELDS)
 
 
 def _requests_conflict(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bool:
@@ -911,15 +947,93 @@ def publication_permitted(row: Mapping[str, Any]) -> bool:
     """True when a table row may appear in public output and earn public credit.
 
     A row with ``publication_permitted`` true is permitted. Any other recorded value blocks
-    it. Without a recorded value, only a simulated row and a historical early IBM row are
-    permitted. Every other hardware row needs explicit permission.
+    it. Without a recorded value, only a simulated row and one of the eight historical early IBM
+    rows of ``HISTORICAL_EARLY_IBM_COUNTS`` are permitted. Every other hardware row needs
+    explicit permission.
     """
     value = row.get("publication_permitted")
     if value is not None:
         return value is True
     if row.get("source") == "simulated" or row.get("device_type") == "simulator":
         return True
-    return row.get("scheduled_role") == "early" and row.get("route") == "ibm_open"
+    return (
+        row.get("scheduled_role") == "early"
+        and row.get("route") == "ibm_open"
+        and (row.get("run_counts") or row.get("counts")) in HISTORICAL_EARLY_IBM_COUNTS
+    )
+
+
+def run_groups(records: Sequence[Mapping[str, Any]]) -> list[int]:
+    """The group of each record: records that name one run share a group number.
+
+    Two records name one run when they share a counts digest (``run_counts``, ``counts`` or
+    ``counts_sha256``) or a unique attempt id, directly or through other records. A record with
+    no digest and no unique attempt id is a group of its own.
+    """
+    parent = list(range(len(records)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    owner: dict[tuple[str, str], int] = {}
+    for index, record in enumerate(records):
+        for key in _run_keys(record):
+            other = owner.setdefault(key, index)
+            parent[find(index)] = find(other)
+    return [find(i) for i in range(len(records))]
+
+
+def reconcile_publication(
+    records: Sequence[Mapping[str, Any]], sources: Sequence[Mapping[str, Any]] = ()
+) -> list[dict[str, Any]]:
+    """Copies of ``records`` in which every record of one run keeps its most restrictive permission.
+
+    ``run_groups`` decides which records name one run. ``sources``, such as attempt records,
+    add restrictions and links, but the result holds only ``records``. Any recorded
+    ``publication_permitted`` other than true is a restriction, so one denial blocks every copy
+    of the run. A record of a run without a restriction stays as it is.
+    """
+    everything = [*records, *sources]
+    groups = run_groups(everything)
+    restrictions: dict[int, list[Any]] = {}
+    for group, record in zip(groups, everything, strict=True):
+        value = record.get("publication_permitted")
+        if value is not None and value is not True:
+            restrictions.setdefault(group, []).append(value)
+    reconciled: list[dict[str, Any]] = []
+    for group, record in zip(groups[: len(records)], records, strict=True):
+        copy = dict(record)
+        own = copy.get("publication_permitted")
+        found = restrictions.get(group)
+        if found and (own is None or own is True):
+            copy["publication_permitted"] = min(
+                found, key=lambda v: (v is not False, json.dumps(v, sort_keys=True, default=str))
+            )
+        reconciled.append(copy)
+    return reconciled
+
+
+_UNIQUE_ATTEMPT_ID = re.compile(r"^att_[0-9a-f]{16}$")
+
+
+def _run_keys(record: Mapping[str, Any]) -> set[tuple[str, str]]:
+    """The counts digests and the unique attempt id that name the run of ``record``.
+
+    Old records reused the manifest hash as the attempt id, and one design can have several
+    submissions, so only an id of the form ``att_`` and 16 hex digits names one run.
+    """
+    keys: set[tuple[str, str]] = set()
+    for field in ("run_counts", "counts", "counts_sha256"):
+        digest = _hex_digest(record.get(field))
+        if digest is not None:
+            keys.add(("counts", digest))
+    attempt_id = record.get("attempt_id")
+    if isinstance(attempt_id, str) and _UNIQUE_ATTEMPT_ID.fullmatch(attempt_id):
+        keys.add(("attempt", attempt_id))
+    return keys
 
 
 def _is_ibm_sampler_v2(client: str) -> bool:
@@ -1252,6 +1366,8 @@ def _route_and_conflict(counts: MeasuredCounts, device_type: DeviceType) -> tupl
         return ("braket_local_emulator" if options.get("emulator") else "local_simulator"), False
     structural = _structural_route(counts)
     if structural is None:
+        if explicit is not None and (explicit.startswith("braket_") or explicit.startswith("ibm")):
+            return "unknown", True
         return explicit or "unknown", False
     return structural, explicit is not None and explicit != structural
 
@@ -1319,9 +1435,11 @@ def _completion(counts: MeasuredCounts) -> CompletionStatus:
     entries = options.get("entries")
     if _is_list(entries):
         for entry in entries:
-            if isinstance(entry, Mapping):
-                status = str(entry.get("status") or "").strip().lower()
-                if status in _INCOMPLETE_ENTRY_STATES:
+            if isinstance(entry, Mapping) and entry.get("status") is not None:
+                status = entry["status"]
+                if not isinstance(status, str) or (
+                    status.strip().lower() not in _COMPLETE_ENTRY_STATES
+                ):
                     found.append("partial")
     return cast(CompletionStatus, _worst(_COMPLETION_ORDER, *found))
 
@@ -1355,10 +1473,16 @@ def _requested_shots(options: Mapping[str, Any], entry: Mapping[str, Any] | None
 def _acquired_reports(
     options: Mapping[str, Any], entry: Mapping[str, Any] | None, name: str
 ) -> list[Any]:
-    """Every provider report of the shots of one circuit: the entry first, then the run."""
+    """Every provider report of the shots of one circuit: the entry first, then the run.
+
+    The entry reports ``acquired_shots`` and ``provider_shots``. A ``provider_shots`` of None
+    records that the provider reported no total, so it is no report.
+    """
     found: list[Any] = []
     if entry is not None and "acquired_shots" in entry:
         found.append(entry["acquired_shots"])
+    if entry is not None and entry.get("provider_shots") is not None:
+        found.append(entry["provider_shots"])
     if "acquired_shots" in options:
         value = options["acquired_shots"]
         if not isinstance(value, Mapping):
@@ -1382,11 +1506,14 @@ def _shot_issues(
 
     The shortfall test is exact in integers: ``100 * executed >= round(100 *
     min_shot_fraction) * requested`` passes. The executed shots are the histogram total, or
-    the smallest provider ``acquired_shots`` when that is smaller. On hardware, a circuit with
-    no usable positive integer request, a malformed provider total, or unexplained extra shots
-    fails closed with ``unreconciled_attempt``. An entry and a run total that disagree add
-    ``contradictory_attempt``. A ``shot_reconciliation`` note explains extra
-    shots. Filtered counts are Class C, so their histogram total is not compared.
+    the smallest provider total (``acquired_shots`` or ``provider_shots``) when that is smaller.
+    On hardware, a circuit with no usable positive integer request, a malformed provider or
+    histogram total, or unexplained extra shots fails closed with ``unreconciled_attempt``.
+    Provider totals that disagree add ``contradictory_attempt``. So do an entry
+    ``histogram_shots`` other than the histogram total, and an unfiltered ``provider_shots`` other
+    than the histogram total without a ``shot_reconciliation`` note. A ``shot_reconciliation``
+    note explains extra shots. Filtered counts are Class C, so their histogram total is not
+    compared with a provider total.
     """
     percent = round(100 * min_shot_fraction)
     options = counts.execution.options
@@ -1402,6 +1529,19 @@ def _shot_issues(
                 _add(found, "unreconciled_attempt")
             continue
         filtered = _is_filtered(options) or (entry is not None and _is_filtered(entry))
+        explained = _has_reconciliation(options) or (
+            entry is not None and _has_reconciliation(entry)
+        )
+        histogram = None if entry is None else entry.get("histogram_shots")
+        if histogram is not None:
+            if not _is_count(histogram):
+                if qpu:
+                    _add(found, "unreconciled_attempt")
+            elif histogram != circuit.shots:
+                _add(found, "contradictory_attempt")
+        provider = None if entry is None else entry.get("provider_shots")
+        if _is_count(provider) and not filtered and provider != circuit.shots and not explained:
+            _add(found, "contradictory_attempt")
         reports = _acquired_reports(options, entry, circuit.name)
         valid = [value for value in reports if _is_count(value)]
         if len(valid) != len(reports) and qpu:
@@ -1420,9 +1560,6 @@ def _shot_issues(
             continue
         excess = (not filtered and circuit.shots > requested) or (provided and acquired > requested)
         mismatch = provided and not filtered and circuit.shots != acquired
-        explained = _has_reconciliation(options) or (
-            entry is not None and _has_reconciliation(entry)
-        )
         if (excess or mismatch) and not explained:
             _add(found, "unreconciled_attempt")
     return found

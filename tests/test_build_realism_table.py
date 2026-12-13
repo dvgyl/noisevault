@@ -661,7 +661,9 @@ QUALIFIED_OPTIONS = {
 }
 
 
-def _hardware(options: dict[str, Any], seed: int = 5) -> MeasuredCounts:
+def _hardware(
+    options: dict[str, Any], seed: int = 5, *, client: str = "qiskit-ibm-runtime 0.49.0 SamplerV2"
+) -> MeasuredCounts:
     profile = _line_profile()
     truth = profile.model_copy(
         update={"unmodeled_error": {"gates": {"factor": 1.8}, "readout": {"factor": 1.2}}}
@@ -669,7 +671,7 @@ def _hardware(options: dict[str, Any], seed: int = 5) -> MeasuredCounts:
     sim = simulate(truth, suite(profile), shots=400, seed=seed, run_at=RUN_AT)
     data = sim.to_dict()
     data["source"] = "hardware"
-    data["execution"]["client"] = "test-runner 1"
+    data["execution"]["client"] = client
     data["execution"]["options"] = options
     return MeasuredCounts.model_validate(data)
 
@@ -1528,3 +1530,192 @@ def test_a_failed_trial_adds_an_attempt_but_no_run_or_run_date() -> None:
         assert (stats["distinct_dates"], stats["distinct_runs"]) == (0, 0)
         page = script.markdown({"rows": [failed], "summary": summary}, "Realism table")
         assert "0 dates, 0 runs" in page
+
+
+# Round 3: a direct row needs a physical link, and one restriction blocks every copy -----------
+
+
+OTHER_AID = "att_" + "c" * 16
+
+
+@pytest.mark.parametrize(
+    "attempt",
+    [
+        {"status": "collected", "publication_permitted": True, "manifest_sha256": MANIFEST},
+        {"status": "collected"},
+        {"status": "collected", "attempt_id": OTHER_AID},
+        {"status": "collected", "counts_sha256": "sha256:" + "0" * 64},
+    ],
+    ids=["manifest_only", "status_only", "other_attempt_id", "other_counts"],
+)
+def test_a_direct_row_needs_an_attempt_that_names_the_physical_run(
+    bound_run: MeasuredCounts, attempt: dict[str, Any]
+) -> None:
+    built = script.row(
+        bound_run, _line_profile().compare(bound_run), scheduled_role="scheduled", attempt=attempt
+    )
+    assert "unreconciled_attempt" in built["ineligible_reasons"]
+    assert built["interval_eligible"] is False
+    assert script.summary_counts([built])["per_device"]["line"]["qualified"] == 0
+
+
+@pytest.mark.parametrize(
+    "attempt",
+    [
+        {"status": "collected", "attempt_id": AID},
+        {"status": "collected", "counts_sha256": "<counts>"},
+    ],
+    ids=["attempt_id", "counts_sha256"],
+)
+def test_a_direct_row_links_by_the_counts_digest_or_the_recorded_attempt_id(
+    bound_run: MeasuredCounts, attempt: dict[str, Any]
+) -> None:
+    if attempt.get("counts_sha256") == "<counts>":
+        attempt = attempt | {"counts_sha256": bound_run.sha256}
+    built = script.row(
+        bound_run, _line_profile().compare(bound_run), scheduled_role="scheduled", attempt=attempt
+    )
+    assert built["interval_eligible"] is True, built["ineligible_reasons"]
+
+
+DENIED_DIGEST = "sha256:" + "b" * 64
+
+
+def _saved_early(**changes: Any) -> dict[str, Any]:
+    return (
+        _row(
+            scheduled_role="early",
+            route="braket_program_set",
+            date="2027-01-04",
+            run_at="2027-01-04T10:00:00Z",
+            p_value=0.005,
+            publication_permitted=True,
+            counts=DENIED_DIGEST,
+            run_counts=DENIED_DIGEST,
+            attempt_id=AID,
+        )
+        | changes
+    )
+
+
+def test_a_denial_without_counts_keeps_a_saved_early_row_out_of_every_public_output(
+    tmp_path: Path,
+) -> None:
+    old = _saved_early()
+    denial = {key: old[key] for key in ("device", "vendor", "route", "scheduled_role", "date")}
+    denial |= {
+        "attempt_id": AID,
+        "status": "collected",
+        "counts_sha256": DENIED_DIGEST,
+        "publication_permitted": False,
+    }
+    folder = tmp_path / "in"
+    folder.mkdir()
+    (folder / "run.attempt.json").write_text(json.dumps(denial), encoding="utf-8")
+    saved = tmp_path / "old.json"
+    saved.write_text(json.dumps([old]), encoding="utf-8")
+
+    out = tmp_path / "out" / "table"
+    assert script.main([str(folder), "--early-rows", str(saved), "-o", str(out)]) == 0
+    public = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+    assert public["rows"] == [] and "early_rows" not in public
+    assert public["summary"]["count_1_vendors"] == 0
+    assert public["summary"]["per_device"] == {}
+    page = out.with_suffix(".md").read_text(encoding="utf-8")
+    assert "iqm_garnet" not in page and "2027-01-04" not in page and "0.005" not in page
+
+    private = tmp_path / "private" / "table"
+    args = [str(folder), "--early-rows", str(saved), "--include-unpermitted", "-o", str(private)]
+    assert script.main(args) == 0
+    inventory = json.loads(private.with_suffix(".json").read_text(encoding="utf-8"))
+    # The denial and the saved early row are one run, so the inventory holds one attempt.
+    assert inventory["rows"] == []
+    (kept,) = inventory["early_rows"]
+    assert kept["publication_permitted"] is False
+    stats = inventory["summary"]["per_device"]["iqm_garnet"]
+    assert (stats["attempted"], stats["acquired"], stats["permitted"]) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("denied_first", [False, True], ids=["permitted_first", "denied_first"])
+@pytest.mark.parametrize("copy", ["full_copy", "attempt_id_only"])
+def test_a_denied_copy_blocks_the_permitted_copy_in_any_order(
+    denied_first: bool, copy: str
+) -> None:
+    old = _saved_early(scheduled_role="scheduled")
+    if copy == "full_copy":
+        denied = old | {"publication_permitted": False}
+    else:
+        denied = script.attempt_row(
+            {
+                "device": "iqm_garnet",
+                "vendor": "iqm",
+                "attempt_id": AID,
+                "status": "collected",
+                "scheduled_role": "scheduled",
+                "publication_permitted": False,
+            }
+        )
+    pair = [denied, old] if denied_first else [old, denied]
+    for rows, early in ((pair, []), ([], pair), ([pair[0]], [pair[1]])):
+        summary = script.summary_counts(rows, early)
+        assert summary["count_1_vendors"] == summary["count_2_vendors"] == 0
+        assert summary["per_device"]["iqm_garnet"]["permitted"] == 0
+        page = script.markdown(
+            {"rows": rows, "early_rows": early, "summary": summary}, "Realism table"
+        )
+        assert "iqm_garnet" not in page and "2027-01-04" not in page
+    built = script.build(None, early_rows=pair)
+    assert "early_rows" not in built and built["rows"] == []
+    assert built["summary"]["count_1_vendors"] == 0
+
+
+def test_two_denied_claims_of_one_permitted_counts_file_stay_private_with_both_ids(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    assert bound_run.execution.options["publication_permitted"] is True
+    _save(tmp_path, bound_run, "run.counts.json")
+    claims = [
+        _collected(bound_run, attempt_id=AID, publication_permitted=False),
+        _collected(bound_run, attempt_id=OTHER_AID, publication_permitted=False),
+    ]
+    for attempts in (claims, list(reversed(claims))):
+        public = script.build(tmp_path, attempts=attempts)
+        assert public["rows"] == [] and public["summary"]["per_device"] == {}
+        assert "`line`" not in script.markdown(public, "Realism table")
+
+        private = script.build(tmp_path, attempts=attempts, include_unpermitted=True)
+        stats = private["summary"]["per_device"]["line"]
+        assert (stats["attempted"], stats["acquired"], stats["qualified"]) == (2, 1, 0)
+        assert sorted(r["attempt_id"] for r in private["rows"]) == [AID, OTHER_AID]
+        assert all(r["publication_permitted"] is False for r in private["rows"])
+
+
+def test_a_single_denied_claim_of_a_permitted_counts_file_keeps_it_private(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    claims = [
+        _collected(bound_run, attempt_id=AID, publication_permitted=True),
+        _collected(bound_run, attempt_id=OTHER_AID, publication_permitted=False),
+    ]
+    public = script.build(tmp_path, attempts=claims)
+    assert public["rows"] == [] and public["summary"]["per_device"] == {}
+
+
+def test_the_committed_table_rebuilds_byte_for_byte_from_its_early_rows(tmp_path: Path) -> None:
+    out = tmp_path / "table"
+    committed = ROOT / "docs" / "realism" / "table"
+    assert script.main(["--early-rows", str(committed.with_suffix(".json")), "-o", str(out)]) == 0
+    for suffix in (".json", ".md"):
+        assert out.with_suffix(suffix).read_bytes() == committed.with_suffix(suffix).read_bytes()
+
+
+def test_copies_with_one_row_key_keep_the_denial_whatever_the_digest_form() -> None:
+    permitted = _row(counts="sha256:00", run_counts="sha256:00", publication_permitted=True)
+    denied = permitted | {"publication_permitted": "pending"}
+    for pair in ([permitted, denied], [denied, permitted]):
+        summary = script.summary_counts(pair)
+        assert summary["count_1_vendors"] == 0
+        assert summary["per_device"]["iqm_garnet"]["permitted"] == 0
+        page = script.markdown({"rows": pair, "summary": summary}, "Realism table")
+        assert "iqm_garnet" not in page

@@ -718,10 +718,14 @@ def _usage(week: Path, kind: str, **record: Any) -> None:
     (week / f"{kind}.usage.json").write_text(json.dumps({"usage_s": 14.0, **record}))
 
 
+# The plan line of a job file: the frozen runner saves the planned circuits before it submits.
+PLAN_LINE = {"planned": [{"name": "readout"}]}
+
+
 def _job_file(week: Path, name: str, *lines: Any) -> None:
     """A job file of JSON lines. The default is a plan and a confirmed job id."""
     week.mkdir(parents=True, exist_ok=True)
-    found = lines or ({"planned": []}, {"job_id": "job-1"})
+    found = lines or (PLAN_LINE, {"job_id": "job-1"})
     text = "".join(line if isinstance(line, str) else json.dumps(line) + "\n" for line in found)
     (week / name).write_text(text)
 
@@ -762,7 +766,7 @@ def test_a_chain_with_counts_a_job_or_a_recorded_outcome_blocks_nothing(tmp_path
     _usage(week, "best-deep")
     _counts(week, "best-deep", datetime(2026, 12, 8, 9, tzinfo=UTC))
     _usage(week, "median-deep")
-    _job_file(week, "median-deep.abc.job.json", {"planned": []}, {"job_id": "abc"})
+    _job_file(week, "median-deep.abc.job.json", PLAN_LINE, {"job_id": "abc"})
     _usage(week, "best", disposition="no job in the IBM account")
     _usage(week, "median", disposition="not submitted", detail="IBM refused the job")
     (tmp_path / "ibm_fez" / "notes").mkdir()
@@ -779,17 +783,46 @@ def test_a_damaged_usage_file_blocks_submission(tmp_path: Path) -> None:
     week = tmp_path / "ibm_fez" / "2026-12-07"
     week.mkdir(parents=True)
     (week / "best-deep.usage.json").write_text("{")
+    # A damaged file is no usable record, so the folder alone proves no restored state.
+    assert _check(tmp_path, date(2026, 12, 10))[2] == "restore_unverified"
+    assert preflight.exposure(tmp_path) == "unresolved"
+    _usage(week, "median-deep", disposition="not submitted")
     assert _check(tmp_path, date(2026, 12, 10))[2] == "unresolved"
+
+
+CIRCUIT = {"name": "readout_1", "shots": 1250, "counts": {"0000": 1250}}
+
+
+def _circuits(*circuits: Any) -> str:
+    """The text of a counts file with a valid start and ``circuits``."""
+    return json.dumps({"run_at": "2026-12-15T09:00:00Z", "circuits": list(circuits)})
 
 
 DAMAGED_COUNTS = {
     "cut short": "{",
     "empty object": "{}",
     "not an object": "[]",
-    "no circuits": json.dumps({"run_at": "2026-12-15T09:00:00Z", "circuits": []}),
+    "no circuits": _circuits(),
     "circuits not a list": json.dumps({"run_at": "2026-12-15T09:00:00Z", "circuits": {}}),
-    "no start": json.dumps({"circuits": [{"name": "readout_1"}]}),
-    "empty start": json.dumps({"run_at": " ", "circuits": [{"name": "readout_1"}]}),
+    "no start": json.dumps({"circuits": [CIRCUIT]}),
+    "empty start": json.dumps({"run_at": " ", "circuits": [CIRCUIT]}),
+    # The cases of the review of 13 December: a start that is no time, and a circuit of null.
+    "invalid start, null circuit": json.dumps({"run_at": "invalid", "circuits": [None]}),
+    "invalid start": json.dumps({"run_at": "invalid", "circuits": [CIRCUIT]}),
+    "null circuit": _circuits(None),
+    "start with no time zone": json.dumps({"run_at": "2026-12-15T09:00:00", "circuits": [CIRCUIT]}),
+    "date only": json.dumps({"run_at": "2026-12-15", "circuits": [CIRCUIT]}),
+    "start not text": json.dumps({"run_at": 1765789200, "circuits": [CIRCUIT]}),
+    "no name": _circuits(CIRCUIT | {"name": ""}),
+    "no shots": _circuits({"name": "r", "counts": {"0": 5}}),
+    "shots true": _circuits({"name": "r", "shots": True, "counts": {"0": 1}}),
+    "zero shots": _circuits({"name": "r", "shots": 0, "counts": {"0": 0}}),
+    "no counts": _circuits({"name": "r", "shots": 5, "counts": {}}),
+    "negative count": _circuits({"name": "r", "shots": 1, "counts": {"0": 2, "1": -1}}),
+    "count true": _circuits({"name": "r", "shots": 1, "counts": {"0": True}}),
+    "empty bit string": _circuits({"name": "r", "shots": 1, "counts": {"": 1}}),
+    "counts that do not sum to the shots": _circuits({"name": "r", "shots": 9, "counts": {"0": 5}}),
+    "one whole circuit and one damaged circuit": _circuits(CIRCUIT, {"name": "r"}),
 }
 
 
@@ -832,6 +865,10 @@ def test_compressed_counts_alone_are_no_known_outcome_in_either_check(tmp_path: 
     for unresolved in (preflight.unresolved, script._unresolved):
         assert unresolved(week, "best-deep") is True
     (week / "best-deep.usage.json").unlink()
+    # A compressed counts file is no usable record of a restored folder, so the run would be
+    # blocked for that reason. A resolved chain beside it is a usable record.
+    assert _check(tmp_path, DECEMBER_14) == ("collect", [], "restore_unverified")
+    _usage(week, "median-deep", disposition="not submitted")
     assert _check(tmp_path, DECEMBER_14) == ("collect", [], "unresolved")
     assert script.Campaign(root=tmp_path, account=None, budget=None)._unknown() == [
         ("ibm_fez", DECEMBER_14.isoformat(), "best-deep")
@@ -850,32 +887,47 @@ def test_compressed_counts_alone_are_no_known_outcome_in_either_check(tmp_path: 
 # agrees with it.
 NOT_A_KNOWN_JOB = {
     "truncated": ("best-deep.job.json", ["{"]),
-    "plan only": ("best-deep.job.json", [{"planned": []}]),
-    "unconfirmed": ("best-deep.job.json", [{"planned": []}, {"unconfirmed": "timeout"}]),
+    "plan only": ("best-deep.job.json", [PLAN_LINE]),
+    "unconfirmed": ("best-deep.job.json", [PLAN_LINE, {"unconfirmed": "timeout"}]),
     "confirmed, then unconfirmed": (
         "best-deep.job.json",
-        [{"planned": []}, {"job_id": "job-1"}, {"unconfirmed": "timeout"}],
+        [PLAN_LINE, {"job_id": "job-1"}, {"unconfirmed": "timeout"}],
     ),
-    "null id": ("best-deep.job.json", [{"planned": []}, {"job_id": None}]),
-    "empty id": ("best-deep.job.json", [{"planned": []}, {"job_id": " "}]),
-    "padded id": ("best-deep.job.json", [{"planned": []}, {"job_id": " job-1"}]),
+    "null id": ("best-deep.job.json", [PLAN_LINE, {"job_id": None}]),
+    "empty id": ("best-deep.job.json", [PLAN_LINE, {"job_id": " "}]),
+    "padded id": ("best-deep.job.json", [PLAN_LINE, {"job_id": " job-1"}]),
     "not an object": ("best-deep.job.json", [["job_id", "job-1"]]),
-    "blank line": ("best-deep.job.json", [{"job_id": "job-1"}, "\n"]),
+    "blank line": ("best-deep.job.json", [PLAN_LINE, {"job_id": "job-1"}, "\n"]),
     "two different ids": (
         "best-deep.job.json",
-        [{"planned": []}, {"job_id": "a"}, {"job_id": "b"}],
+        [PLAN_LINE, {"job_id": "a"}, {"job_id": "b"}],
     ),
     "the same id twice": (
         "best-deep.job.json",
-        [{"planned": []}, {"job_id": "a"}, {"job_id": "a"}],
+        [PLAN_LINE, {"job_id": "a"}, {"job_id": "a"}],
     ),
     "an id in the plan and after it": (
         "best-deep.job.json",
-        [{"planned": [], "job_id": "a"}, {"job_id": "a"}],
+        [PLAN_LINE | {"job_id": "a"}, {"job_id": "a"}],
     ),
-    "suffix under another name": ("best-deep.other.job.json", [{"job_id": "job-1"}]),
+    # The cases of the review of 13 December. The JSON reader keeps only the last of two equal
+    # keys, so a line with two job ids looked like a line with one.
+    "two ids in one line": ("best-deep.job.json", [PLAN_LINE, '{"job_id":"a","job_id":"b"}\n']),
+    "the same id two times in one line": (
+        "best-deep.job.json",
+        [PLAN_LINE, '{"job_id":"a","job_id":"a"}\n'],
+    ),
+    "two plans in one line": (
+        "best-deep.job.json",
+        ['{"planned":[{"name":"r"}],"planned":[{"name":"r"}]}\n', {"job_id": "a"}],
+    ),
+    "no plan": ("best-deep.job.json", [{"job_id": "a"}]),
+    "empty plan": ("best-deep.job.json", [{"planned": []}, {"job_id": "a"}]),
+    "plan not a list": ("best-deep.job.json", [{"planned": {"name": "r"}}, {"job_id": "a"}]),
+    "null plan": ("best-deep.job.json", [{"planned": None}, {"job_id": "a"}]),
+    "suffix under another name": ("best-deep.other.job.json", [PLAN_LINE, {"job_id": "job-1"}]),
     "junk under the chain name": ("best-deep.x.job.json", ["plan\n"]),
-    "unknown chain": ("best-deeper.job.json", [{"job_id": "job-1"}]),
+    "unknown chain": ("best-deeper.job.json", [PLAN_LINE, {"job_id": "job-1"}]),
 }
 
 
@@ -963,6 +1015,169 @@ def test_a_campaign_folder_without_a_proven_origin_blocks_submission(tmp_path: P
     _usage(missing / "ibm_fez" / "2026-12-07", "best-deep", disposition="not submitted")
     assert _check(missing, DECEMBER_14) == ("submit", [], None)
     assert _check(missing, DECEMBER_14, origin="")[2] == "restore_unverified"
+
+
+CALIBRATION = {"noisevault": "1", "device": {"name": "ibm_fez"}}
+CHAINS = {"best": {"qubits": [0, 1], "error": 0.1}, "median": {"qubits": [2, 3], "error": 0.2}}
+
+
+def _week_plan(week: Path) -> None:
+    """The calibration and the chains that the first run of a week saves."""
+    week.mkdir(parents=True, exist_ok=True)
+    (week / "calibration.json").write_text(json.dumps(CALIBRATION))
+    (week / "chains.json").write_text(json.dumps(CHAINS))
+
+
+def test_two_week_folders_of_one_iso_week_block_every_submission(tmp_path: Path) -> None:
+    # The case of the review of 13 December: the plan of the week in 2026-12-14, and the
+    # accepted median job in 2026-12-15. The frozen runner reads only 2026-12-14, so it would
+    # submit the median chain a second time.
+    from fake_ibm import load_script
+
+    script = load_script("ibm_campaign")
+    device = tmp_path / "ibm_fez"
+    _week_plan(device / "2026-12-14")
+    _job_file(device / "2026-12-15", "median.job.json", PLAN_LINE, {"job_id": "fake-job-2"})
+    _usage(device / "2026-12-15", "median")
+    today = date(2026, 12, 16)
+    assert _check(tmp_path, today, "ibm_fez", "compare") == ("collect", ["ibm_fez"], "unresolved")
+    assert preflight.exposure(tmp_path) == "unresolved"
+    assert script.Campaign(root=tmp_path, account=None, budget=None)._unknown() == [
+        ("ibm_fez", "2026-12-14", script.DUPLICATE_WEEK),
+        ("ibm_fez", "2026-12-15", script.DUPLICATE_WEEK),
+    ]
+    # The submission step submits nothing and only collects.
+    calls: list[tuple[Any, ...]] = []
+    statuses, blocked = submit.submit_week(
+        _fake_campaign(set(), calls),
+        SimpleNamespace(remaining_s=lambda: 600.0),
+        tmp_path,
+        ["ibm_fez"],
+        ("median",),
+        100,
+        today,
+        preflight.exposure,
+    )
+    assert blocked == "unresolved"
+    assert calls == [(("ibm_fez",), (), True, 100)]
+    # An empty second folder of the week blocks too: the frozen runner would choose it first.
+    for name in ("median.job.json", "median.usage.json"):
+        (device / "2026-12-15" / name).rename(device / "2026-12-14" / name)
+    assert _check(tmp_path, today, "ibm_fez", "compare")[2] == "unresolved"
+    # One folder for the week submits again.
+    (device / "2026-12-15").rmdir()
+    assert _check(tmp_path, today, "ibm_fez", "compare") == ("submit", [], None)
+    assert script.Campaign(root=tmp_path, account=None, budget=None)._unknown() == []
+    # Folders of different ISO weeks, or of one week on different devices, are not duplicates.
+    _week_plan(device / "2026-12-13")
+    _week_plan(tmp_path / "ibm_kingston" / "2026-12-15")
+    assert _check(tmp_path, today, "ibm_fez", "compare") == ("submit", [], None)
+    assert script.Campaign(root=tmp_path, account=None, budget=None)._unknown() == []
+
+
+USABLE_RECORDS: dict[str, tuple[str, Any]] = {
+    "counts": ("best-deep.counts.json", None),
+    "confirmed job": ("best-deep.job.json", None),
+    "usage estimate": ("best-deep.usage.json", {"usage_s": 14.0}),
+    "whole-number usage estimate": ("best-deep.usage.json", {"usage_s": 14}),
+    "usage disposition": ("best-deep.usage.json", {"disposition": "not submitted"}),
+    "chains": ("chains.json", CHAINS),
+    "one chain": ("chains.json", {"median": CHAINS["median"]}),
+    "calibration": ("calibration.json", CALIBRATION),
+}
+NO_RECORD: dict[str, tuple[str, Any]] = {
+    "empty profile": ("best-deep.profile.json", {}),
+    "whole profile": ("best-deep.profile.json", CALIBRATION),
+    "damaged counts": ("best-deep.counts.json", {"run_at": "invalid", "circuits": [None]}),
+    "unconfirmed job": ("best-deep.job.json", [PLAN_LINE, {"unconfirmed": "timeout"}]),
+    "job with no plan": ("best-deep.job.json", [{"job_id": "a"}]),
+    "empty usage": ("best-deep.usage.json", {}),
+    "usage as text": ("best-deep.usage.json", {"usage_s": "14"}),
+    "usage true": ("best-deep.usage.json", {"usage_s": True}),
+    "usage not an object": ("best-deep.usage.json", [14.0]),
+    "empty chains": ("chains.json", {}),
+    "chains of other names": ("chains.json", {"third": {}}),
+    "calibration with no device": ("calibration.json", {"noisevault": "1"}),
+    "calibration with no format": ("calibration.json", {"device": {"name": "ibm_fez"}}),
+    "damaged calibration": ("calibration.json", "{"),
+    "other file": ("notes.txt", "notes"),
+    "AppleDouble file": ("._chains.json", CHAINS),
+}
+
+
+def _record(week: Path, name: str, data: Any) -> None:
+    week.mkdir(parents=True, exist_ok=True)
+    if name.endswith(".counts.json") and data is None:
+        _counts(week, name.removesuffix(".counts.json"), datetime(2026, 12, 15, 9, tzinfo=UTC))
+    elif name.endswith(".job.json"):
+        _job_file(week, name, *(data or ()))
+    elif isinstance(data, str):
+        (week / name).write_text(data)
+    else:
+        (week / name).write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize("case", USABLE_RECORDS, ids=list(USABLE_RECORDS))
+def test_a_usable_campaign_record_proves_a_restored_folder(tmp_path: Path, case: str) -> None:
+    _record(tmp_path / "ibm_fez" / "2026-12-07", *USABLE_RECORDS[case])
+    assert preflight.has_state(tmp_path) is True
+    assert _check(tmp_path, DECEMBER_14)[2] != "restore_unverified"
+
+
+@pytest.mark.parametrize("case", NO_RECORD, ids=list(NO_RECORD))
+def test_a_folder_with_no_usable_campaign_record_is_no_restored_state(
+    tmp_path: Path, case: str
+) -> None:
+    name, data = NO_RECORD[case]
+    _record(tmp_path / "ibm_fez" / "2026-12-14", name, data)
+    assert preflight.has_state(tmp_path) is False
+    waiting = ["ibm_fez"] if name.endswith(".job.json") else []
+    assert _check(tmp_path, DECEMBER_14) == ("collect", waiting, "restore_unverified")
+
+
+def test_logs_or_records_in_a_subfolder_of_a_week_are_no_restored_state(tmp_path: Path) -> None:
+    # The case of the review of 13 December: only ibm_fez/2026-12-14/logs/ in the folder.
+    week = tmp_path / "ibm_fez" / DECEMBER_14.isoformat()
+    (week / "logs").mkdir(parents=True)
+    (week / "logs" / "2026-12-14T0741Z.log").write_text("log")
+    assert _check(tmp_path, DECEMBER_14) == ("collect", [], "restore_unverified")
+    _week_plan(week / "logs")
+    assert _check(tmp_path, DECEMBER_14) == ("collect", [], "restore_unverified")
+    _week_plan(week)
+    assert _check(tmp_path, DECEMBER_14) == ("submit", [], None)
+
+
+REVIEW_INPUTS = {
+    "counts with no time and a null circuit": (
+        "best-deep.counts.json",
+        '{"run_at":"invalid","circuits":[null]}',
+    ),
+    "two job ids in one line": (
+        "best-deep.job.json",
+        json.dumps(PLAN_LINE) + '\n{"job_id":"a","job_id":"b"}\n',
+    ),
+    "a job id with no plan": ("best-deep.job.json", '{"job_id":"a"}\n'),
+}
+
+
+@pytest.mark.parametrize("case", REVIEW_INPUTS, ids=list(REVIEW_INPUTS))
+def test_each_input_of_the_review_blocks_submission_in_both_checks(
+    tmp_path: Path, case: str
+) -> None:
+    from fake_ibm import load_script
+
+    script = load_script("ibm_campaign")
+    # The reservation of the review: 14 s with a null disposition, beside the plan of the week.
+    week = tmp_path / "ibm_fez" / DECEMBER_14.isoformat()
+    _week_plan(week)
+    _usage(week, "best-deep", disposition=None)
+    name, text = REVIEW_INPUTS[case]
+    (week / name).write_text(text)
+    assert _check(tmp_path, DECEMBER_14)[2] == "unresolved"
+    assert preflight.unresolved(week, "best-deep") is script._unresolved(week, "best-deep") is True
+    assert script.Campaign(root=tmp_path, account=None, budget=None)._unknown() == [
+        ("ibm_fez", DECEMBER_14.isoformat(), "best-deep")
+    ]
 
 
 def test_weeks_1_to_8_submit_only_the_registered_revision_on_the_registered_devices(
@@ -1482,7 +1697,9 @@ def test_an_archive_of_a_rerun_never_counts_for_an_earlier_attempt() -> None:
 
 
 @pytest.mark.parametrize(
-    "updated_at", [None, "", "not a time", 5], ids=["null", "empty", "text", "number"]
+    "updated_at",
+    [None, "", "not a time", 5, "2026-12-11T10:00:00", "2026-12-12"],
+    ids=["null", "empty", "text", "number", "no time zone", "date only"],
 )
 def test_a_latest_parent_attempt_with_no_verified_end_is_blocked(updated_at: Any) -> None:
     # Run 801, attempt 1, gives no valid time of its last update. Without that upper bound the
@@ -1501,6 +1718,64 @@ def test_a_latest_parent_attempt_with_no_verified_end_is_blocked(updated_at: Any
     bounded = _run_record(801, 11, updated_at=_when(11, 10))
     found = study_restore.parent_archive(FakeGitHub([bounded], artifacts), _study_ctx(), 801, 1)
     assert (found[1]["id"], found[2]) == (101, None)
+
+
+@pytest.mark.parametrize("started", ["2026-12-11T08:00:00", "2026-12-11"])
+def test_a_parent_start_with_no_time_zone_is_blocked(started: str) -> None:
+    # A time with no offset cannot be compared with the times of the archives. Before the
+    # review of 13 December the comparison raised TypeError and lost the reason.
+    artifacts = [_artifact(101, 801, 11, 9), _artifact(102, 801, 12, 9)]
+    run = _run_record(801, 11, run_started_at=started)
+    found = study_restore.parent_archive(FakeGitHub([run], artifacts), _study_ctx(), 801, 1)
+    assert found[1:] == (None, "parent_window_unverified")
+
+
+@pytest.mark.parametrize("created", ["2026-12-11T09:00:00", "2026-12-11", None, 5])
+def test_an_archive_with_no_readable_time_makes_the_parent_archive_ambiguous(
+    created: Any,
+) -> None:
+    artifacts = [_artifact(101, 801, 11, 9), _artifact(102, 801, 11, 9, created_at=created)]
+    run = _run_record(801, 11, updated_at=_when(11, 10))
+    found = study_restore.parent_archive(FakeGitHub([run], artifacts), _study_ctx(), 801, 1)
+    assert found[1:] == (None, "parent_archive_ambiguous")
+
+
+@pytest.mark.parametrize("module", ["restore", "study_restore", "receipt"])
+@pytest.mark.parametrize("text", ["2026-12-11T10:00:00", "2026-12-12", None, 5])
+def test_every_time_of_the_workflows_needs_a_time_zone_offset(module: str, text: Any) -> None:
+    when = {"restore": restore, "study_restore": study_restore, "receipt": receipt}[module].when
+    with pytest.raises(ValueError, match="timestamp"):
+        when(text)
+    assert when("2026-12-11T10:00:00Z") == datetime(2026, 12, 11, 10, tzinfo=UTC)
+    assert when("2026-12-11T11:00:00+01:00") == datetime(2026, 12, 11, 10, tzinfo=UTC)
+
+
+def test_the_campaign_restore_stops_at_a_run_start_with_no_time_zone(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    runs = [_run_record(701, 10, run_started_at="2026-12-10T08:00:00")]
+    api = FakeGitHub(runs, [_artifact(1, 701, 10)])
+    with pytest.raises(ValueError, match="timezone"):
+        restore.choose(api, _ctx())
+    env = {
+        "GITHUB_REPOSITORY_ID": str(REPO_ID),
+        "DEFAULT_BRANCH": BRANCH,
+        "ARTIFACT": "ibm-campaign",
+        "ARCHIVE": "campaign.tar.gz.enc",
+        "GITHUB_RUN_ID": "900",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "RESTORE_RUN": "",
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+    }
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    # The step is a namespace copy, so main() reads GitHub from the globals of the step.
+    monkeypatch.setitem(restore.main.__globals__, "GitHub", lambda repo, branch: api)
+    with _inside(tmp_path):
+        assert restore.main() == 1
+    assert "timestamp lacks timezone offset" in capsys.readouterr().out
+    assert not (tmp_path / "output").exists() and not (tmp_path / "campaign").exists()
 
 
 def test_a_parent_without_its_own_archive_is_blocked_and_gets_no_other_one() -> None:
@@ -1632,7 +1907,7 @@ def _counts(week: Path, kind: str, run_at: datetime, *, gz: bool = False) -> str
     parsed = {
         "run_at": run_at.isoformat().replace("+00:00", "Z"),
         "execution": {"job_ids": [JOB_ID]},
-        "circuits": [{"name": "readout_1", "counts": {"0000": 1250}}],
+        "circuits": [{"name": "readout_1", "shots": 1250, "counts": {"0000": 1250}}],
     }
     data = json.dumps(parsed, indent=1).encode()
     path = week / f"{kind}.counts.json"
@@ -1833,6 +2108,25 @@ def test_every_row_of_a_slot_counts_in_any_order(tmp_path: Path) -> None:
         for ordered in (rows, rows[::-1]):
             slots, _, _, _ = receipt.ledger(tmp_path, {"rows": ordered, "failures": []}, NOW)
             assert _status(slots, 1, "ibm_fez", "best") == (status, "2026-11-16"), ordered
+
+
+def test_a_counts_start_with_no_time_zone_credits_no_slot(tmp_path: Path) -> None:
+    # Before the review of 13 December the receipt read such a start as UTC and could credit
+    # the slot. The start is no known time, so the slot is unscorable.
+    week = tmp_path / "ibm_fez" / _week_start(1).isoformat()
+    _counts(week, "best-deep", _start(1))
+    path = week / "best-deep.counts.json"
+    data = json.loads(path.read_text())
+    data["run_at"] = data["run_at"].removesuffix("Z")
+    path.write_text(json.dumps(data))
+    rows = [_row("ibm_fez", "best", _start(1), _canonical(data))]
+    slots = receipt.ledger(tmp_path, {"rows": rows}, NOW)[0]
+    assert _status(slots, 1, "ibm_fez", "best") == ("unscorable", None)
+    data["run_at"] += "Z"
+    path.write_text(json.dumps(data))
+    rows = [_row("ibm_fez", "best", _start(1), _canonical(data))]
+    slots = receipt.ledger(tmp_path, {"rows": rows}, NOW)[0]
+    assert _status(slots, 1, "ibm_fez", "best") == ("complete", _week_start(1).isoformat())
 
 
 def test_a_counts_file_that_the_analysis_could_not_read_is_unscorable(tmp_path: Path) -> None:

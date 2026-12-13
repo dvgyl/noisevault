@@ -648,6 +648,16 @@ class MeasuredCounts(_Model):
             "op": op,
             "program_hashes": {c.name: program_hash(c) for c in kept},
         }
+        # Record the complete root circuit map on selections and nested splits so fit-membership
+        # checks work to any depth without changing the hash of a first-level split of a root run.
+        if op == "select" or parent is not None:
+            root_programs = (
+                {c.name: program_hash(c) for c in self.circuits}
+                if parent is None
+                else parent.get("root_programs") or parent.get("program_hashes")
+            )
+            if isinstance(root_programs, Mapping):
+                lineage["root_programs"] = dict(root_programs)
         # A part of a suite run keeps the role of each circuit, so a fit on a part never uses
         # a test circuit. A part of a plan run records no role, and its lineage stays as before.
         roles = circuit_roles(self)

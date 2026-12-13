@@ -52,6 +52,7 @@ from noisevault.counts import (  # noqa: E402
     plan,
     simulate,
 )
+from noisevault.design import permute_circuits  # noqa: E402
 from noisevault.errors import NoiseVaultError  # noqa: E402
 from noisevault.profile import POOR_FIT_P_VALUE, ErrorFactor, Profile, iso_z  # noqa: E402
 from noisevault.qualification import (  # noqa: E402
@@ -61,7 +62,12 @@ from noisevault.qualification import (  # noqa: E402
     publication_permitted,
     qualify_attempt,
     qualify_run,
+    reconcile_publication,
+    run_groups,
+    series_conflict,
 )
+from noisevault.suite import TEST_SEED  # noqa: E402
+from noisevault.suite import role as circuit_role  # noqa: E402
 
 ScheduledRole = Literal["scheduled", "spare", "early", "trial", "unknown"]
 _ROLES = ("scheduled", "spare", "early", "trial")
@@ -100,8 +106,9 @@ _ATTEMPT_STATUS = {
     "running": "partial",
     "pending": "partial",
 }
-# The design record of a paid series run, without which a Braket main run earns no Count 2.
-_SERIES_KEYS = ("fixed_test", "fresh_test", "permutation", "inverse_permutation")
+# The rule of the locked paired-test design of a paid series run. See scripts/run_on_braket.py.
+SERIES_RULE = "nv_paid_series_1"
+_HELD_OUT = ("test_near", "test_far")
 
 TABLE_FORMAT = "1"
 DEMO = ROOT / "docs" / "realism" / "demo"
@@ -181,9 +188,10 @@ def row(
     hardware run that no attempt record supports.
 
     The role of the counts and ``scheduled_role`` reconcile: the most restrictive role wins, and
-    a difference marks the row contradictory. A scheduled or spare hardware run without an
-    attempt record is unreconciled on every hardware route. A Braket main run also needs the
-    locked series record of its slot.
+    a difference marks the row contradictory. A scheduled or spare hardware run is unreconciled
+    on every hardware route unless ``attempt`` names the physical run (see
+    ``_has_physical_link``). A status or a manifest hash names no physical run. A Braket main
+    run also needs the locked series record of its slot, in the counts and in ``attempt``.
     """
     profile = result.profile
     device = profile.device
@@ -206,13 +214,13 @@ def row(
             contradictory = True
         scheduled_role = resolved
     hardware_credit = counts.source != "simulated" and scheduled_role in _CREDIT_ROLES
-    if hardware_credit and attempt is None:
+    if hardware_credit and (attempt is None or not _has_physical_link(counts, attempt)):
         unreconciled = True
     if (
         hardware_credit
         and qual.device_type == "qpu"
         and qual.route.startswith("braket_")
-        and not _series_locked(counts)
+        and not _series_locked(counts, attempt)
     ):
         unreconciled = True
 
@@ -395,8 +403,9 @@ def summary_counts(
     ``attempted`` counts every attempt, also a failed attempt without counts. The dates and runs
     count acquisitions only, so a failed attempt adds no run and no run date.
     """
-    main_dedup = _dedupe_rows(rows)
-    early_dedup = _dedupe_rows(early_rows)
+    main, early = _reconciled(rows, early_rows)
+    main_dedup = _dedupe_rows(main)
+    early_dedup = _dedupe_rows(early)
     all_rows = _dedupe_rows([*main_dedup, *early_dedup])
 
     count_1_vendors = sorted(
@@ -524,41 +533,52 @@ def build(
             if len(found) > 1 or (conflict and options.get("scheduled_role") is None)
             else role
         )
-        rows.append(
-            row(
-                counts,
-                result,
-                scheduled_role=effective_role,
-                replaces_date=(
-                    raw_replaces
-                    if isinstance(raw_replaces, str) and len(raw_replaces) >= 10
-                    else None
-                ),
-                attempt=attempt,
-                contradictory=conflict,
-                unreconciled=(attempt is None or sha in design_only)
-                and counts.source != "simulated",
-            )
+        built = row(
+            counts,
+            result,
+            scheduled_role=effective_role,
+            replaces_date=(
+                raw_replaces if isinstance(raw_replaces, str) and len(raw_replaces) >= 10 else None
+            ),
+            attempt=attempt,
+            contradictory=conflict,
+            unreconciled=(attempt is None or sha in design_only) and counts.source != "simulated",
         )
+        if len(found) > 1:
+            # The counts row stands for the first claim, and keeps every claim's restriction.
+            built["attempt_id"] = _safe_attempt_id(found[0])
+            permission = _resolve_permission(
+                options.get("publication_permitted"),
+                *(item.get("publication_permitted") for item in found),
+            )
+            if permission is not None:
+                built["publication_permitted"] = permission
+        rows.append(built)
     for root, found in sorted(linked.items()):
         if root not in originals:
             rows.extend(attempt_row(item) for item in found)
     rows.extend(attempt_row(item) for item in unlinked)
 
-    early_list = sorted((dict(r) for r in early_rows), key=_sort_key)
-    later = {_row_key(r): r for r in rows}
-    for early in early_list:
-        # A saved early row never outlives a later restriction of the same run.
-        newer = later.get(_row_key(early))
-        if newer is None:
-            continue
-        permission = _resolve_permission(
-            early.get("publication_permitted"), newer.get("publication_permitted")
-        )
-        if permission is not None and permission is not True:
-            early["publication_permitted"] = permission
+    # Every record of one run keeps the most restrictive permission of every copy and attempt,
+    # so a saved early row never outlives a later restriction of the same run. Lineage records
+    # link the counts that ``select`` or ``split`` made to their root.
+    lineage = [{"counts": sha, "run_counts": roots[sha]} for sha in sorted(loaded)]
+    sources = [*all_attempts, *lineage]
+    reconciled = reconcile_publication([*rows, *(dict(r) for r in early_rows)], sources)
+    rows, early_list = reconciled[: len(rows)], reconciled[len(rows) :]
+    # A run that a saved early row holds gives no other row, so it counts as one attempt.
+    groups = run_groups([*rows, *early_list, *sources])
+    early_groups = set(groups[len(rows) : len(rows) + len(early_list)])
     early_keys = {_row_key(r) for r in early_list}
-    rows = sorted((r for r in rows if _row_key(r) not in early_keys), key=_sort_key)
+    rows = sorted(
+        (
+            r
+            for r, group in zip(rows, groups[: len(rows)], strict=True)
+            if group not in early_groups and _row_key(r) not in early_keys
+        ),
+        key=_sort_key,
+    )
+    early_list.sort(key=_sort_key)
     if not include_unpermitted:
         rows = [r for r in rows if _is_permitted(r)]
         early_list = [r for r in early_list if _is_permitted(r)]
@@ -640,37 +660,111 @@ def _conflicts(counts: MeasuredCounts, root: str, attempt: Mapping[str, Any]) ->
     return attempt_contradicts(counts, attempt)
 
 
-def _series_locked(counts: MeasuredCounts) -> bool:
+def _has_physical_link(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bool:
+    """True when ``attempt`` names the physical run of ``counts``, not only its design.
+
+    The attempt names the run by a ``counts_sha256`` of the counts or of their root counts, or
+    by the ``attempt_id`` that the counts record. A status, a permission or a manifest hash
+    names no physical run.
+    """
+    claimed = _digest(attempt.get("counts_sha256"))
+    if claimed is not None:
+        lineage = counts_lineage(counts)
+        known = {counts.sha256} | ({lineage["root_counts_sha256"]} if lineage else set())
+        if claimed in {_digest(sha) for sha in known}:
+            return True
+    recorded = counts.execution.options.get("attempt_id")
+    given = attempt.get("attempt_id")
+    return isinstance(recorded, str) and bool(recorded) and recorded == given
+
+
+def series_seeds(arn: str, slot_id: str) -> tuple[int, int]:
+    """The fresh-stream seed and the order seed of one slot of a paid series on ``arn``.
+
+    This is the rule of ``series_seeds`` in scripts/run_on_braket.py: each seed is the first 4
+    bytes of the SHA-256 of its own domain record.
+    """
+
+    def derive(domain: str) -> int:
+        key = {"rule": SERIES_RULE, "domain": domain, "device_arn": arn, "slot_id": slot_id}
+        text = json.dumps(key, sort_keys=True) + "\n"
+        return int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
+
+    return derive("fresh"), derive("order")
+
+
+def _is_index_list(value: Any, count: int) -> bool:
+    return (
+        isinstance(value, list | tuple)
+        and len(value) == count
+        and all(type(x) is int for x in value)
+    )
+
+
+def _series_locked(counts: MeasuredCounts, attempt: Mapping[str, Any] | None = None) -> bool:
     """True when the counts record the slot and the locked paired-test design of a series run.
 
-    The record names a fixed and a fresh test circuit of the counts, and a permutation of the
-    planned circuits with its inverse.
+    The design follows ``prepare`` in scripts/run_on_braket.py. The record names the rule and
+    the fixed seed ``TEST_SEED``. The fresh seed and the order seed are the seeds of the device
+    and the slot. The two tests are a fixed-stream and a fresh-stream test of the counts, and
+    the run holds no other held-out circuit. The counts hold the logical circuits in order,
+    and the permutation and its inverse are the ones that the order seed gives. An ``attempt``
+    must record the same series.
     """
     options = counts.execution.options
     series = options.get("series")
     slot = options.get("slot_id")
+    arn = options.get("device")
     if not isinstance(slot, str) or not slot or not isinstance(series, Mapping):
         return False
-    if any(series.get(key) is None for key in _SERIES_KEYS):
+    if not isinstance(arn, str) or not arn.startswith("arn:aws:braket:"):
         return False
-    names = {c.name for c in counts.circuits}
-    tests = (series["fixed_test"], series["fresh_test"])
-    if not all(isinstance(t, str) and t in names for t in tests) or tests[0] == tests[1]:
+    if series.get("rule") != SERIES_RULE or type(series.get("fixed_seed")) is not int:
         return False
-    permutation, inverse = series["permutation"], series["inverse_permutation"]
-    if not isinstance(permutation, list | tuple) or not isinstance(inverse, list | tuple):
+    if series["fixed_seed"] != TEST_SEED:
         return False
-    count = len(permutation)
-    if (
-        count < len(counts.circuits)
-        or count == 0
-        or len(inverse) != count
-        or not all(type(x) is int for x in permutation)
-        or not all(type(x) is int for x in inverse)
-        or sorted(permutation) != list(range(count))
-    ):
+    fresh_seed, order_seed = series.get("fresh_seed"), series.get("order_seed")
+    if type(fresh_seed) is not int or type(order_seed) is not int:
         return False
-    return all(0 <= j < count and permutation[j] == i for i, j in enumerate(inverse))
+    if (fresh_seed, order_seed) != series_seeds(arn, slot):
+        return False
+
+    names = [c.name for c in counts.circuits]
+    logical = series.get("logical_circuits")
+    if not isinstance(logical, list | tuple) or not logical:
+        return False
+    if not all(isinstance(n, str) and n for n in logical) or len(set(logical)) != len(logical):
+        return False
+    position = iter(logical)
+    if not all(name in position for name in names):
+        # The counts must hold the logical circuits in their order.
+        return False
+
+    fixed, fresh = series.get("fixed_test"), series.get("fresh_test")
+    if not isinstance(fixed, str) or not isinstance(fresh, str) or fixed == fresh:
+        return False
+    if fixed not in names or fresh not in names:
+        return False
+    if circuit_role(fixed) != "test_near" or not fixed.endswith(f"_s{TEST_SEED}"):
+        return False
+    if circuit_role(fresh) != "test_near" or not fresh.endswith(f"_f{fresh_seed}"):
+        return False
+    if any(circuit_role(n) in _HELD_OUT and n not in (fixed, fresh) for n in (*logical, *names)):
+        return False
+
+    count = len(logical)
+    permutation, inverse = series.get("permutation"), series.get("inverse_permutation")
+    if not _is_index_list(permutation, count) or not _is_index_list(inverse, count):
+        return False
+    _, expected, expected_inverse = permute_circuits(list(logical), order_seed)
+    if list(permutation) != list(expected) or list(inverse) != list(expected_inverse):
+        return False
+
+    if attempt is not None:
+        recorded = attempt.get("series")
+        if not isinstance(recorded, Mapping) or series_conflict(series, recorded):
+            return False
+    return True
 
 
 def _legacy_planned(attempt: Mapping[str, Any]) -> list[str] | None:
@@ -880,10 +974,11 @@ def markdown(table: Mapping[str, Any], title: str) -> str:
     """Render ``table`` as public Markdown with Count 1/Count 2 headers and framing columns.
 
     The page builds its rows and totals from permitted rows alone, so unpermitted rows never
-    appear in the page or its totals.
+    appear in the page or its totals. A restriction of one copy of a run blocks every copy.
     """
-    rows = [r for r in table.get("rows", ()) if _is_permitted(r)]
-    early_rows = [r for r in table.get("early_rows", ()) if _is_permitted(r)]
+    given, early_given = _reconciled(table.get("rows", ()), table.get("early_rows", ()))
+    rows = [r for r in given if _is_permitted(r)]
+    early_rows = [r for r in early_given if _is_permitted(r)]
     all_rows = [*rows, *early_rows]
     counts_summary = summary_counts(rows, early_rows)
     only_simulated = bool(all_rows) and all(r.get("source") == "simulated" for r in all_rows)
@@ -1143,10 +1238,37 @@ def _row_key(r: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _dedupe_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """One row for each row key, the last one. Each kept row holds the most restrictive
+    permission of every row of its run, so the order of the copies never matters."""
     seen: dict[tuple[Any, ...], Mapping[str, Any]] = {}
-    for r in rows:
+    for r in _reconciled(rows)[0]:
         seen[_row_key(r)] = r
     return list(seen.values())
+
+
+def _reconciled(*lists: Sequence[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Copies of each list of rows, in which every row of one run holds the most restrictive
+    permission of every row of that run, over all the lists.
+
+    Rows name one run when ``noisevault.qualification.run_groups`` puts them in one group, or
+    when they share a row key.
+    """
+    flat = reconcile_publication([r for rows in lists for r in rows])
+    restrictions: dict[tuple[Any, ...], Any] = {}
+    for r in flat:
+        value = r.get("publication_permitted")
+        if value is not None and value is not True:
+            restrictions.setdefault(_row_key(r), value)
+    for r in flat:
+        found = restrictions.get(_row_key(r))
+        if found is not None and r.get("publication_permitted") in (None, True):
+            r["publication_permitted"] = found
+    split: list[list[dict[str, Any]]] = []
+    start = 0
+    for rows in lists:
+        split.append(flat[start : start + len(rows)])
+        start += len(rows)
+    return split
 
 
 def _sort_key(r: Mapping[str, Any]) -> tuple[str, str, str, str]:

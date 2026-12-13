@@ -233,3 +233,45 @@ def test_a_permitted_weekly_row_still_reaches_the_page() -> None:
     status = SITE.hardware_status(table([row], []))
     assert (status["weekly"], status["qualified"]) == (1, 1)
     assert "1 of them qualify for an interval" in SITE.status_html(status)
+
+
+AID = "att_" + "a" * 16
+
+
+@pytest.mark.parametrize("denied_first", [False, True], ids=["permitted_first", "denied_first"])
+@pytest.mark.parametrize("place", ["rows", "early_rows", "split"])
+def test_a_denied_copy_of_a_run_keeps_every_copy_off_the_page(
+    denied_first: bool, place: str
+) -> None:
+    old = weekly("iqm_garnet", "iqm", "2027-01-04", "early", False)
+    old.update(route="braket_program_set", p_value=0.005, attempt_id=AID)
+    denial = {key: old[key] for key in ("device", "vendor", "route", "scheduled_role", "date")}
+    denial.update(attempt_id=AID, status="collected", publication_permitted=False)
+    for denied in (old | {"publication_permitted": False}, TABLES.attempt_row(denial)):
+        pair = [denied, old] if denied_first else [old, denied]
+        if place == "rows":
+            given = {"rows": pair, "early_rows": []}
+        elif place == "early_rows":
+            given = {"rows": [], "early_rows": pair}
+        else:
+            given = {"rows": [pair[0]], "early_rows": [pair[1]]}
+        status = SITE.hardware_status(
+            given | {"summary": TABLES.summary_counts(given["rows"], given["early_rows"])}
+        )
+        assert (status["weekly"], status["early"], status["devices"]) == (0, 0, 0)
+        assert status["latest"] is None and status["mismatch"] is None
+        assert status["count1"] == []
+        html = SITE.status_html(status)
+        for shown in ("iqm_garnet", "4 January 2027", "0.936", "0.005"):
+            assert shown not in html
+
+
+def test_a_new_early_ibm_row_without_permission_never_reaches_the_page() -> None:
+    row = weekly("ibm_fez", "ibm", "2027-01-04", "early", False)
+    del row["publication_permitted"]
+    assert row["route"] == "ibm_open"
+    status = SITE.hardware_status(table([], [row]))
+    assert (status["early"], status["devices"], status["latest"]) == (0, 0, None)
+    assert "4 January 2027" not in SITE.status_html(status)
+    # The eight committed early rows still need no recorded permission.
+    assert SITE.hardware_status(REALISM)["early"] == 8

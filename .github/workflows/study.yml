@@ -112,7 +112,14 @@ jobs:
 
 
           def when(text):
-              return datetime.fromisoformat(text.replace("Z", "+00:00"))
+              """The time of a GitHub record. A time with no time zone offset raises ValueError,
+              because it cannot be compared with the other times."""
+              if not isinstance(text, str):
+                  raise ValueError("timestamp is not text")
+              parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+              if parsed.tzinfo is None:
+                  raise ValueError("timestamp lacks timezone offset")
+              return parsed
 
 
           def unverified(run, ctx):
@@ -188,10 +195,14 @@ jobs:
                   attempt == latest.get("run_attempt") and after.get("status") != "completed"
               ):
                   return parent, None, "parent_attempt_changed"
-              found = sorted(
-                  (a for a in listed if valid_artifact(a, run_id, ctx) and inside(when(a["created_at"]))),
-                  key=lambda a: when(a["created_at"]),
-              )
+              try:
+                  found = sorted(
+                      (a for a in listed if valid_artifact(a, run_id, ctx) and inside(when(a["created_at"]))),
+                      key=lambda a: when(a["created_at"]),
+                  )
+              except (KeyError, TypeError, ValueError):
+                  # An archive with no readable time could be the newest one of the attempt.
+                  return parent, None, "parent_archive_ambiguous"
               if not found:
                   return parent, None, "parent_archive_missing"
               if len(found) > 1 and when(found[-1]["created_at"]) == when(found[-2]["created_at"]):
@@ -372,8 +383,14 @@ jobs:
 
 
           def when(text):
-              found = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
-              return found if found.tzinfo else found.replace(tzinfo=UTC)
+              """The time of a record. A time with no time zone offset raises ValueError: it is
+              not a known UTC time."""
+              if not isinstance(text, str):
+                  raise ValueError("timestamp is not text")
+              parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+              if parsed.tzinfo is None:
+                  raise ValueError("timestamp lacks timezone offset")
+              return parsed
 
 
           def sha256(data):

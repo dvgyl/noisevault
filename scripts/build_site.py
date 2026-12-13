@@ -27,7 +27,10 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import noisevault as nv  # noqa: E402
 from noisevault.profile import gate_stats, qubit_medians  # noqa: E402
-from noisevault.qualification import publication_permitted  # noqa: E402
+from noisevault.qualification import (  # noqa: E402
+    publication_permitted,
+    reconcile_publication,
+)
 
 INDEX = json.loads((Path(nv.__file__).parent / "data" / "profiles" / "index.json").read_text())
 NAMES = {"qiskit": "Qiskit", "cirq": "Cirq", "pennylane": "PennyLane", "stim": "Stim"}
@@ -248,9 +251,14 @@ def _mismatch(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
 
 
 def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
-    """The numbers of the hardware status block, all from the realism table."""
-    rows = _hardware(table.get("rows", ()))
-    early = _hardware(table.get("early_rows", ()))
+    """The numbers of the hardware status block, all from the realism table.
+
+    A restriction of one copy of a run blocks every copy, in the main and the early rows.
+    """
+    given = list(table.get("rows", ()))
+    joined = reconcile_publication([*given, *table.get("early_rows", ())])
+    rows = _hardware(joined[: len(given)])
+    early = _hardware(joined[len(given) :])
     summary = table["summary"]
     cohorts = Counter(str(r.get("scheduled_role") or "unknown") for r in rows)
     dates = sorted(r["date"] for r in [*rows, *early] if r.get("date"))

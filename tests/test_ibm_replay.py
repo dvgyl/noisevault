@@ -318,6 +318,11 @@ def test_the_join_with_the_frozen_analysis_gives_the_difference_of_the_fits(
     assert kingston_run["contradictory"] is True and kingston_run["conflicts"] == ["chain"]
     assert kingston_run["row"]["interval_eligible"] is False
     assert "contradictory_attempt" in kingston_run["row"]["ineligible_reasons"]
+    # The frozen row gives another chain for the counts of the Kingston best slot, so the
+    # replay cannot tell which slot the run fills. The slot is unmatched, not complete.
+    assert _slot(data, WEEK_1.isoformat(), "ibm_kingston", "best")["state"] == "unmatched"
+    assert _slot(data, WEEK_1.isoformat(), "ibm_fez", "best")["state"] == "complete"
+    assert data["slot_ledger"]["states"]["registered"]["unmatched"] == 1
     assert by_sha[campaign.shas["early"]]["frozen"] is None
     assert data["frozen_only"] == ["sha256:" + "f" * 64]
     assert campaign.analysis["rows"][0]["fits"]["two_factor"]["p_value"] == 0.01
@@ -402,7 +407,7 @@ def test_a_frozen_row_of_another_chain_marked_as_a_trial_disqualifies_the_run(
     run = _replayed(tmp_path, {"rows": [frozen]})
     assert run["cohort"] == "trial" and run["frozen"]["cohort_agrees"] is True
     assert run["frozen"]["chain_agrees"] is False and run["frozen"]["marked"] is True
-    assert run["contradictory"] is True and run["conflicts"] == ["chain", "marked"]
+    assert run["contradictory"] is True and run["conflicts"] == ["stated_role", "chain", "marked"]
     row = run["row"]
     assert row["interval_eligible"] is False
     assert {"contradictory_attempt", "calibration_transition"} <= set(row["ineligible_reasons"])
@@ -593,3 +598,165 @@ def test_a_run_of_another_week_in_a_week_folder_is_disqualified_and_credits_no_s
     assert data["slot_ledger"]["states"]["registered"][status] == 1
     assert data["slot_ledger"]["states"]["registered"]["complete"] == 0
     assert data["slot_ledger"]["runs_outside_slots"] == 0
+
+
+# The cases of the review of 13 December. Each one is a fresh folder with the Fez best run of the
+# week of 16 November, replayed on 1 December.
+
+AS_OF = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+def _fez_best(data: dict[str, Any]) -> dict[str, Any]:
+    return _slot(data, WEEK_1.isoformat(), "ibm_fez", "best")
+
+
+def _states(data: dict[str, Any]) -> dict[str, int]:
+    return data["slot_ledger"]["states"]["registered"]
+
+
+def test_a_mark_in_the_counts_marks_the_run_and_its_slot(tmp_path: Path) -> None:
+    _one_run(tmp_path, marked=True)
+    data = ibm_replay.replay(tmp_path, as_of=AS_OF)
+    (run,) = data["runs"]
+    assert run["marked"] is True and run["row"]["interval_eligible"] is False
+    assert "calibration_inconclusive" in run["row"]["ineligible_reasons"]
+    assert _fez_best(data)["state"] == "marked"
+    assert (_states(data)["marked"], _states(data)["complete"]) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"device": "ibm_kingston"}, {"run_at": "2026-11-17T03:01:00Z"}, {"chain": "median"}],
+    ids=["device", "time", "chain"],
+)
+def test_conflicting_frozen_rows_leave_the_slot_unmatched_in_either_order(
+    tmp_path: Path, changes: dict[str, Any]
+) -> None:
+    counts = _one_run(tmp_path)
+    clean = _clean_frozen(counts)
+    assert _fez_best(ibm_replay.replay(tmp_path, {"rows": [clean]}, as_of=AS_OF))["state"] == (
+        "complete"
+    )
+    for rows in ([clean, clean | changes], [clean | changes, clean], [clean | changes]):
+        data = ibm_replay.replay(tmp_path, {"rows": rows}, as_of=AS_OF)
+        assert data["runs"][0]["row"]["interval_eligible"] is False
+        assert _fez_best(data)["state"] == "unmatched"
+        assert (_states(data)["unmatched"], _states(data)["complete"]) == (1, 0)
+
+
+def test_a_conflict_comes_before_a_mark_in_the_slot_ledger(tmp_path: Path) -> None:
+    counts = _one_run(tmp_path, marked=True)
+    rows = [_clean_frozen(counts, chain="median", marked=True)]
+    data = ibm_replay.replay(tmp_path, {"rows": rows}, as_of=AS_OF)
+    assert data["runs"][0]["marked"] is True
+    assert _fez_best(data)["state"] == "unmatched"
+
+
+def test_a_run_in_the_folder_of_another_device_completes_no_slot(tmp_path: Path) -> None:
+    folder = tmp_path / "ibm_kingston" / WEEK_1.isoformat()
+    _save_run(folder, "best-deep", "ibm_fez", datetime(2026, 11, 17, 3, tzinfo=UTC), seed=50)
+    data = ibm_replay.replay(tmp_path, as_of=AS_OF)
+    (run,) = data["runs"]
+    assert run["device"] == "ibm_fez" and run["conflicts"] == ["folder_device"]
+    assert run["contradictory"] is True and run["row"]["interval_eligible"] is False
+    assert "contradictory_attempt" in run["row"]["ineligible_reasons"]
+    assert data["interval_eligible"] == 0
+    assert _fez_best(data)["state"] == "unmatched"
+    assert _slot(data, WEEK_1.isoformat(), "ibm_kingston", "best")["state"] == "missing"
+    assert _states(data)["complete"] == 0
+
+
+def _rewrite(root: Path, source: str | None = None, **execution: Any) -> MeasuredCounts:
+    """Change the execution record of the Fez best counts of ``_one_run``, validate it and save
+    it over the file."""
+    path = root / "ibm_fez" / WEEK_1.isoformat() / "best-deep.counts.json"
+    data = load_counts(path).to_dict()
+    data["execution"].update(execution)
+    if source is not None:
+        data["source"] = source
+    counts = MeasuredCounts.model_validate(data)
+    counts.save(path)
+    return counts
+
+
+@pytest.mark.parametrize(
+    ("job_ids", "conflict"),
+    [
+        ([], "missing_job_id"),
+        (["one", "two"], "multiple_job_ids"),
+        ([" padded"], "missing_job_id"),
+    ],
+    ids=["none", "two", "padded"],
+)
+def test_a_run_needs_exactly_one_job_id_to_complete_a_slot(
+    tmp_path: Path, job_ids: list[str], conflict: str
+) -> None:
+    _one_run(tmp_path)
+    _rewrite(tmp_path, job_ids=job_ids)
+    data = ibm_replay.replay(tmp_path, as_of=AS_OF)
+    (run,) = data["runs"]
+    assert run["conflicts"] == [conflict] and run["contradictory"] is True
+    assert run["row"]["interval_eligible"] is False
+    assert "unreconciled_attempt" in run["row"]["ineligible_reasons"]
+    assert data["coverage"]["main"] == {"runs": 1, "contradictory": 1, "interval_eligible": 0}
+    assert _fez_best(data)["state"] == "unmatched"
+    assert _states(data)["complete"] == 0
+
+
+@pytest.mark.parametrize(
+    ("changes", "conflicts"),
+    [
+        (
+            {"source": "simulated", "client": "simulator", "job_ids": []},
+            ["non_hardware_counts", "missing_job_id"],
+        ),
+        ({"source": "simulated", "client": "simulator"}, ["non_hardware_counts"]),
+        ({"client": "qiskit 2.5.2 BackendSamplerV2"}, ["non_hardware_counts"]),
+    ],
+    ids=["simulated with no job", "simulated with a job", "other client"],
+)
+def test_counts_that_are_not_from_ibm_hardware_complete_no_slot(
+    tmp_path: Path, changes: dict[str, Any], conflicts: list[str]
+) -> None:
+    _one_run(tmp_path)
+    _rewrite(tmp_path, **changes)
+    data = ibm_replay.replay(tmp_path, as_of=AS_OF)
+    (run,) = data["runs"]
+    assert run["conflicts"] == conflicts
+    assert run["row"]["interval_eligible"] is False
+    assert "unreconciled_attempt" in run["row"]["ineligible_reasons"]
+    assert data["interval_eligible"] == 0 and data["coverage"]["main"]["interval_eligible"] == 0
+    assert _fez_best(data)["state"] == "unmatched"
+    assert _states(data)["complete"] == 0
+
+
+def test_an_execution_before_the_first_week_in_its_folder_is_an_early_run_of_its_slot(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "ibm_fez" / WEEK_1.isoformat()
+    _save_run(folder, "best-deep", "ibm_fez", datetime(2026, 11, 13, 3, tzinfo=UTC), seed=50)
+    data = ibm_replay.replay(tmp_path, as_of=AS_OF)
+    (run,) = data["runs"]
+    assert (run["cohort"], run["planned_week"], run["week_status"]) == (
+        "scheduled",
+        WEEK_1.isoformat(),
+        "early",
+    )
+    assert run["conflicts"] == ["early_execution"] and run["row"]["interval_eligible"] is False
+    assert _fez_best(data)["state"] == "early"
+    assert (_states(data)["early"], _states(data)["complete"]) == (1, 0)
+    assert data["coverage"]["historical"]["early"] == 0
+    # A run in the folder of 12 November belongs to no slot. It stays a historical early run.
+    other = tmp_path / "other"
+    _save_run(
+        other / "ibm_fez" / "2026-11-12",
+        "best-deep",
+        "ibm_fez",
+        datetime(2026, 11, 12, 4, tzinfo=UTC),
+        seed=41,
+    )
+    data = ibm_replay.replay(other, as_of=AS_OF)
+    (run,) = data["runs"]
+    assert (run["cohort"], run["planned_week"], run["conflicts"]) == ("early", "2026-11-09", [])
+    assert _fez_best(data)["state"] == "missing"
+    assert _states(data)["early"] == 0 and data["coverage"]["historical"]["early"] == 1

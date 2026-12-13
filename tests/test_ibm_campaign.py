@@ -25,6 +25,8 @@ from noisevault.suite import role, suite
 campaign = load_script("ibm_campaign")
 
 LIVE = Path(__file__).parent / "fixtures" / "ibm" / "live"
+# The plan line of a job file, as the runner saves it before it submits.
+PLAN_LINE = '{"planned": [{"name": "readout"}]}'
 MONDAY = date(2026, 11, 2)
 THURSDAY = date(2026, 11, 5)
 NEXT_MONDAY = date(2026, 11, 9)
@@ -707,8 +709,28 @@ def test_the_command_rejects_a_resolution_without_collect_only(
             '{"usage_s": 3.0, "disposition": null}',
         ),
         ("ibm_marrakesh/2026-10-26/median-deep.usage.json", '{"usage_s": 3.0, "disposition": ""}'),
+        (
+            "ibm_marrakesh/2026-10-26/median-deep.job.json",
+            PLAN_LINE + '\n{"job_id": "a", "job_id": "b"}\n',
+        ),
+        ("ibm_marrakesh/2026-10-26/median-deep.job.json", '{"job_id": "a"}\n'),
+        ("ibm_marrakesh/2026-10-26/median-deep.job.json", '{"planned": []}\n{"job_id": "a"}\n'),
+        (
+            "ibm_marrakesh/2026-10-26/median-deep.counts.json",
+            '{"run_at": "invalid", "circuits": [null]}',
+        ),
     ],
-    ids=["truncated job", "unconfirmed job", "copy under another name", "null", "empty"],
+    ids=[
+        "truncated job",
+        "unconfirmed job",
+        "copy under another name",
+        "null",
+        "empty",
+        "two ids in one line",
+        "no plan",
+        "empty plan",
+        "damaged counts",
+    ],
 )
 def test_unknown_exposure_on_another_device_blocks_every_new_job(
     tmp_path: Path, damage: tuple[str, str]
@@ -726,12 +748,28 @@ def test_unknown_exposure_on_another_device_blocks_every_new_job(
     assert not (root / "ibm_fez" / "2026-11-02").exists()
 
 
+def test_two_week_folders_of_one_iso_week_block_every_new_job(tmp_path: Path) -> None:
+    # The frozen runner reads only the first folder of the week. A job in the second folder
+    # would get a second job, so no chain of any device gets a new job.
+    root = tmp_path / "campaign"
+    (root / "ibm_fez" / "2026-11-02").mkdir(parents=True)
+    second = root / "ibm_fez" / "2026-11-03"
+    second.mkdir()
+    (second / "best.job.json").write_text(PLAN_LINE + '\n{"job_id": "job-1"}\n')
+    with _fake_ibm(tmp_path / "nv_home") as ibm:
+        statuses = _run(root, ibm, MONDAY, wait=False, devices=("ibm_fez", "ibm_kingston"))
+        assert ibm.submitted == []
+    found = [(s.device, s.week, s.chain, s.state) for s in statuses]
+    for week in ("2026-11-02", "2026-11-03"):
+        assert ("ibm_fez", week, campaign.DUPLICATE_WEEK, "unresolved") in found
+
+
 def test_a_resolution_that_does_not_fit_the_folder_changes_nothing(tmp_path: Path) -> None:
     root = tmp_path / "campaign"
     week = root / "ibm_fez" / "2026-11-02"
     week.mkdir(parents=True)
     (week / "best.usage.json").write_text('{"usage_s": 5.0}\n')
-    (week / "median.job.json").write_text('{"job_id": "known"}\n')
+    (week / "median.job.json").write_text(PLAN_LINE + '\n{"job_id": "known"}\n')
     account = campaign.Account(
         pull=lambda device, at: pytest.fail("pulled"),
         open_backend=lambda device, fractional: pytest.fail("opened"),

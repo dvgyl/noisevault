@@ -908,3 +908,202 @@ def test_a_braket_main_run_without_its_locked_series_earns_no_count_2(
     table = _rebuilt(positive, tmp_path, counts, series=_DROP, slot_id=_DROP)
     _assert_blocked(table, "unreconciled_attempt")
     assert _summary(table) == (1, 0)
+
+
+# Round 3: physical links, entry states and shot totals, and the full locked series ----------
+
+
+@pytest.mark.parametrize(
+    "attempt",
+    [
+        {"status": "collected", "publication_permitted": True, "manifest_sha256": "<manifest>"},
+        {"status": "collected"},
+    ],
+    ids=["manifest_only", "status_only"],
+)
+def test_a_direct_row_with_an_attempt_that_names_no_physical_run_earns_no_count_2(
+    positive: Positive, attempt: dict[str, Any]
+) -> None:
+    if attempt.get("manifest_sha256") == "<manifest>":
+        attempt = attempt | {"manifest_sha256": positive.run.attempt["manifest_sha256"]}
+    built = table_script.row(
+        positive.run.counts, positive.result, scheduled_role="scheduled", attempt=attempt
+    )
+    assert "unreconciled_attempt" in built["ineligible_reasons"]
+    assert built["interval_eligible"] is False
+    summary = table_script.summary_counts([built | {"publication_permitted": True}])
+    assert (summary["count_1_vendors"], summary["count_2_vendors"]) == (1, 0)
+
+    control = table_script.row(
+        positive.run.counts,
+        positive.result,
+        scheduled_role="scheduled",
+        attempt=positive.run.attempt,
+    )
+    assert control["interval_eligible"] is True, control["ineligible_reasons"]
+    assert table_script.summary_counts([control])["count_2_vendors"] == 1
+
+
+@pytest.mark.parametrize(
+    ("fields", "reasons"),
+    [
+        ({"status": "pending"}, ("incomplete_run",)),
+        ({"status": "error"}, ("incomplete_run",)),
+        ({"status": "canceled"}, ("incomplete_run",)),
+        ({"provider_shots": 100}, ("contradictory_attempt", "shot_shortfall")),
+        ({"histogram_shots": 100}, ("contradictory_attempt",)),
+    ],
+    ids=["pending", "error", "canceled", "provider_shots", "histogram_shots"],
+)
+def test_an_entry_that_proves_no_complete_run_of_its_shots_earns_no_count_2(
+    positive: Positive, tmp_path: Path, fields: dict[str, Any], reasons: tuple[str, ...]
+) -> None:
+    counts = _entries(positive.run.counts, **fields)
+    table = _rebuilt(positive, tmp_path, counts)
+    _assert_blocked(table, *reasons)
+    assert _summary(table) == (1, 0)
+
+
+def test_the_table_derives_the_series_seeds_as_the_runner_does() -> None:
+    for arn in (braket_runner.GARNET, braket_runner.FORTE):
+        for slot in (SLOT, "rigetti-d2", "x"):
+            assert table_script.series_seeds(arn, slot) == braket_runner.series_seeds(arn, slot)
+    assert table_script.SERIES_RULE == braket_runner.SERIES_RULE
+
+
+def _locked_series(positive: Positive) -> dict[str, Any]:
+    series = dict(positive.run.counts.execution.options["series"])
+    series.pop("execution_order", None)
+    return series
+
+
+def _shuffled(count: int) -> tuple[list[int], list[int]]:
+    permutation = [(i + 1) % count for i in range(count)]
+    inverse = [0] * count
+    for position, index in enumerate(permutation):
+        inverse[index] = position
+    return permutation, inverse
+
+
+def _series_cases(positive: Positive) -> dict[str, dict[str, Any]]:
+    series = _locked_series(positive)
+    names = [c.name for c in positive.run.counts.circuits]
+    count = len(names)
+    permutation, inverse = _shuffled(count)
+    train = [n for n in names if role(n) == "train"]
+    return {
+        "training_tests": {"fixed_test": train[0], "fresh_test": train[1]},
+        "negative_fresh_seed": {"fresh_seed": -15},
+        "other_fresh_seed": {"fresh_seed": series["fresh_seed"] + 1},
+        "other_order_seed": {"order_seed": series["order_seed"] + 1},
+        "no_rule": {"rule": None},
+        "other_rule": {"rule": "nv_paid_series_0"},
+        "bool_fixed_seed": {"fixed_seed": True},
+        "other_fixed_seed": {"fixed_seed": 3},
+        "swapped_tests": {"fixed_test": series["fresh_test"], "fresh_test": series["fixed_test"]},
+        "other_permutation": {"permutation": permutation, "inverse_permutation": inverse},
+        "reversed_logical": {"logical_circuits": list(reversed(series["logical_circuits"]))},
+        "no_logical": {"logical_circuits": None},
+        "review_record": {
+            "rule": None,
+            "fixed_seed": None,
+            "fresh_seed": None,
+            "order_seed": None,
+            "logical_circuits": None,
+            "fixed_test": "readout",
+            "fresh_test": "readout_1",
+            "permutation": list(range(count)),
+            "inverse_permutation": list(range(count)),
+        },
+    }
+
+
+SERIES_CASES = [
+    "training_tests",
+    "negative_fresh_seed",
+    "other_fresh_seed",
+    "other_order_seed",
+    "no_rule",
+    "other_rule",
+    "bool_fixed_seed",
+    "other_fixed_seed",
+    "swapped_tests",
+    "other_permutation",
+    "reversed_logical",
+    "no_logical",
+    "review_record",
+]
+
+
+@pytest.mark.parametrize("case", SERIES_CASES)
+def test_a_false_record_of_the_locked_series_earns_no_count_2(
+    positive: Positive, tmp_path: Path, case: str
+) -> None:
+    changes = _series_cases(positive)[case]
+    series = {
+        key: value
+        for key, value in (_locked_series(positive) | changes).items()
+        if value is not None
+    }
+    counts = _changed(positive.run.counts, series=series | {"execution_order": "unknown"})
+    # The attempt records the same false series, so only the series check can block the run.
+    table = _rebuilt(positive, tmp_path, counts, series=series)
+    _assert_blocked(table, "unreconciled_attempt")
+    assert _summary(table) == (1, 0)
+
+
+def test_a_series_test_beside_another_held_out_circuit_earns_no_count_2(
+    plan: Plan, positive: Positive, tmp_path: Path
+) -> None:
+    series = _locked_series(positive)
+    extra = next(
+        c
+        for c in suite(plan.profile, fresh=series["fresh_seed"])
+        if role(c.name) == "test_near"
+        and len(c.qubits) <= MAX_QUBITS
+        and c.name not in series["logical_circuits"]
+    )
+    data = positive.run.counts.to_dict()
+    sampled = simulate(plan.profile, [extra], shots=SHOTS, seed=13, run_at=RUN_AT)
+    data["circuits"].append(sampled.to_dict()["circuits"][0])
+    counts = MeasuredCounts.model_validate(data)
+    _assert_blocked(_rebuilt(positive, tmp_path, counts), "unreconciled_attempt")
+
+
+@pytest.mark.parametrize(
+    "attempt_series",
+    ["dropped", "other_order_seed", "other_fresh_test"],
+)
+def test_an_attempt_that_records_another_series_earns_no_count_2(
+    positive: Positive, tmp_path: Path, attempt_series: str
+) -> None:
+    series = _locked_series(positive)
+    changed: Any = {
+        "dropped": _DROP,
+        "other_order_seed": series | {"order_seed": series["order_seed"] + 1},
+        "other_fresh_test": series | {"fresh_test": series["fixed_test"]},
+    }[attempt_series]
+    table = _rebuilt(positive, tmp_path, series=changed)
+    _assert_blocked(table, "unreconciled_attempt")
+    assert _summary(table) == (1, 0)
+    if attempt_series != "dropped":
+        assert "contradictory_attempt" in table["rows"][0]["ineligible_reasons"]
+
+
+def test_the_positive_control_records_the_full_series_in_the_counts_and_the_attempt(
+    positive: Positive,
+) -> None:
+    series = _locked_series(positive)
+    assert set(series) >= {
+        "rule",
+        "fixed_seed",
+        "fresh_seed",
+        "order_seed",
+        "fixed_test",
+        "fresh_test",
+        "logical_circuits",
+        "permutation",
+        "inverse_permutation",
+    }
+    assert positive.run.attempt["series"] == json.loads(json.dumps(series))
+    assert table_script._series_locked(positive.run.counts, positive.run.attempt)

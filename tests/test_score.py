@@ -1454,3 +1454,104 @@ def test_fitted_names_that_contradict_their_programs_withhold_the_held_out_test(
     tampered = Profile.model_validate(split_fit)
     assert score(tampered, second).training_overlap == "reused"
     assert score(tampered, second).p_value is None
+
+
+def _edited_split_fit(edit: dict[str, list[str]]) -> tuple[Profile, MeasuredCounts, MeasuredCounts]:
+    kingston = nv.load(KINGSTON)
+    first, second = load_counts(SUITE_EXAMPLE).split(0.5, seed=3)
+    data = kingston.compare(first.select(TRAIN)).fitted_profile().to_dict()
+    data["unmodeled_error"]["fit"].update(edit)
+    return Profile.model_validate(data), first, second
+
+
+@pytest.mark.parametrize(
+    ("edit", "half"),
+    [
+        ({"fit_circuits": ["bad1", "bad2", "bad3"], "fit_programs": ["sha256:" + "0" * 64] * 3}, 0),
+        ({"fit_circuits": ["nonexistent", *TRAIN[1:]]}, 1),
+        ({"fit_circuits": ["bad1", "bad2", "bad3"]}, 1),
+        ({"fit_programs": ["sha256:" + "0" * 64] * 3}, 0),
+    ],
+)
+def test_a_fit_record_that_a_full_split_half_contradicts_withholds_the_test(
+    edit: dict[str, list[str]], half: int
+) -> None:
+    edited, *halves = _edited_split_fit(edit)
+
+    found = score(edited, halves[half])
+
+    # Each half of the split holds every circuit of the run, so the fitted names and programs
+    # must all be there.
+    assert found.training_overlap == "reused"
+    assert found.p_value is None and found.excess_noise_95 is None
+
+
+def test_a_full_split_half_of_the_root_checks_a_fit_on_a_selection_of_the_root() -> None:
+    root = load_counts(SUITE_EXAMPLE)
+    data = nv.load(KINGSTON).compare(root.select(TRAIN)).fitted_profile().to_dict()
+    data["unmodeled_error"]["fit"]["fit_circuits"] = ["bad1", "bad2", "bad3"]
+    data["unmodeled_error"]["fit"]["fit_programs"] = ["sha256:" + "0" * 64] * 3
+    edited = Profile.model_validate(data)
+
+    for half in root.split(0.5, seed=3):
+        assert score(edited, half).training_overlap == "reused"
+        assert score(edited, half).p_value is None
+
+
+def test_the_genuine_split_fit_keeps_its_test_on_disjoint_shots() -> None:
+    fit, first, second = _edited_split_fit({})
+    root = load_counts(SUITE_EXAMPLE)
+
+    assert score(fit, first).training_overlap == "reused"
+    for held in (second, second.select(HELD_FAR), first.select(HELD_FAR)):
+        found = score(fit, held)
+        assert found.training_overlap is None and found.p_value is not None
+    assert score(fit, root.select(HELD_FAR)).training_overlap is None
+    # A tampered fit record also fails on selections and nested splits via root_programs.
+    edited, first, _ = _edited_split_fit(
+        {"fit_circuits": ["bad1", "bad2", "bad3"], "fit_programs": ["sha256:" + "0" * 64] * 3}
+    )
+    for target in (
+        first.select(HELD_FAR),
+        first.select(["readout", "mirror"]),
+        first.split(0.5, seed=1)[0],
+    ):
+        found = score(edited, target)
+        assert found.training_overlap == "reused" and found.p_value is None
+
+
+def test_a_forged_split_partition_label_never_hides_training_reuse() -> None:
+    kingston = nv.load(KINGSTON)
+    first, second = load_counts(SUITE_EXAMPLE).split(0.5, seed=3)
+    fit_full = kingston.compare(first).fitted_profile()
+    fit_sub = kingston.compare(first.select(TRAIN)).fitted_profile()
+
+    # Flip only partition="first" -> "second" on first (exact same training shots).
+    data = first.to_dict()
+    data["execution"]["options"]["lineage"]["partition"] = "second"
+    forged_first = MeasuredCounts.model_validate(data)
+    for fit in (fit_full, fit_sub):
+        found = score(fit, forged_first)
+        assert found.training_overlap == "reused" and found.p_value is None
+
+    # Flip partition on first.select(TRAIN) too.
+    sub_data = first.select(TRAIN).to_dict()
+    sub_data["execution"]["options"]["lineage"]["partition"] = "second"
+    forged_sub = MeasuredCounts.model_validate(sub_data)
+    for fit in (fit_full, fit_sub):
+        found = score(fit, forged_sub)
+        assert found.training_overlap == "reused" and found.p_value is None
+
+    # Deleting a split parameter alongside a forged partition still withholds the test.
+    no_seed_data = first.to_dict()
+    no_seed_data["execution"]["options"]["lineage"]["partition"] = "second"
+    del no_seed_data["execution"]["options"]["lineage"]["seed"]
+    forged_no_seed = MeasuredCounts.model_validate(no_seed_data)
+    for fit in (fit_full, fit_sub):
+        found = score(fit, forged_no_seed)
+        assert found.training_overlap == "reused" and found.p_value is None
+
+    # The genuine complementary half keeps its held-out test.
+    for fit in (fit_full, fit_sub):
+        assert score(fit, second).training_overlap is None
+        assert score(fit, second).p_value is not None

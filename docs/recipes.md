@@ -496,10 +496,14 @@ So after a submission with no known outcome, every later run collects known jobs
 A local run with `--resolve` can record the outcome on a decrypted copy of the archive, but the workflow cannot restore that copy.
 
 The frozen tag `realism-study-v1` stays unchanged, so the workflow runs its older campaign runner.
-That runner keeps a job file after an ambiguous submission, but within one call it goes on to submit the other chains.
+When a submission raises an error, for example when the reply of IBM is lost, that runner deletes the pending job file of the chain (`record.drop()` in its `scripts/run_on_ibm.py`).
+Only the usage file of the chain stays, with its reservation of QPU time.
+IBM may still have accepted the job, but no file records a job ID for it.
+Within one call, the runner then goes on to submit the next chain.
 The workflow therefore calls the frozen runner for one chain at a time.
-Before each submission, it repeats the pre-flight check on the campaign folder.
-When a submission ends with no known outcome, the check stops the remaining submissions of the same pass.
+Before and after each submission, it repeats the pre-flight check on the campaign folder.
+A usage file with no counts, no job file and no terminal disposition is a submission with no known outcome, so the check stops the remaining submissions of the same pass.
+Two week folders of one device in one ISO week also stop every submission, because the frozen runner reads only the first of them.
 
 Weeks 1 to 8 of the study, from 2026-11-16 to 2027-01-04, run only the frozen tag `realism-study-v1` on the three registered devices.
 The workflow rejects any other commit in `IBM_CAMPAIGN_REF` before week 9.

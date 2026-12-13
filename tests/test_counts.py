@@ -919,6 +919,7 @@ def test_select_and_split_record_their_lineage_and_keep_the_run_fields(tmp_path:
         "parent_counts_sha256": whole.sha256,
         "op": "select",
         "program_hashes": {names[1]: program_hash(whole.circuits[1])},
+        "root_programs": {c.name: program_hash(c) for c in whole.circuits},
         "selected_circuits": [names[1]],
     }
     assert is_analytical_subset(picked)
