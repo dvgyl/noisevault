@@ -525,3 +525,178 @@ def test_the_misfit_gives_the_median_of_each_device_and_model() -> None:
         "median_misfit": pytest.approx(0.02),
         "median_rare": pytest.approx(0.002),
     }
+
+
+AS_OF = datetime(2026, 12, 13, tzinfo=summarize.UTC)
+WEEK_1 = datetime(2026, 11, 17, 3, 0)
+
+
+def _slot_rows(weeks: range, **more: Any) -> list[dict[str, Any]]:
+    """One run on each chain kind of each device in each week of ``weeks``, from week 1."""
+    return [
+        _row(device, WEEK_1 + timedelta(weeks=w, minutes=i), chain, **more)
+        for w in weeks
+        for device in DEVICES
+        for i, chain in enumerate(("best", "median"))
+    ]
+
+
+def _states(ledger: dict[str, Any], week: str) -> dict[tuple[str, str], str]:
+    return {(s["device"], s["chain"]): s["state"] for s in ledger["slots"] if s["week"] == week}
+
+
+def test_the_calendar_has_48_registered_and_16_follow_up_slots_without_any_run() -> None:
+    slots = summarize.expected_slots()
+    registered = [s for s in slots if s.registered]
+    follow_up = [s for s in slots if not s.registered]
+    assert len(registered) == 48 and len(follow_up) == 16
+    assert {s.week.isoformat() for s in registered} == {
+        f"{d:%Y-%m-%d}" for d in (date(2026, 11, 16) + timedelta(weeks=w) for w in range(8))
+    }
+    assert {s.week.isoformat() for s in follow_up} == {
+        "2027-01-11",
+        "2027-01-18",
+        "2027-01-25",
+        "2027-02-01",
+    }
+    assert {s.device for s in follow_up} == {"ibm_kingston", "ibm_fez"}
+    assert len({s.key for s in slots}) == 64
+
+    summary = summarize.summarize({"rows": []}, AS_OF)
+
+    assert summary["expected_slots"] == {"registered": 48, "follow_up": 16}
+    states = summary["slot_ledger"]["states"]
+    # Weeks 1 to 3 have ended, and week 4 holds 2026-12-13.
+    assert states["registered"]["missing"] == 18 and states["registered"]["pending"] == 6
+    assert states["registered"]["future"] == 24
+    assert states["follow_up"]["future"] == 16
+
+
+def test_complete_weeks_fill_their_slots_and_later_weeks_are_future() -> None:
+    rows = _slot_rows(range(4))
+    ledger = summarize.summarize({"rows": rows}, AS_OF)["slot_ledger"]
+    assert ledger["as_of"] == "2026-12-13T00:00:00Z"
+    assert ledger["states"]["registered"] == dict.fromkeys(summarize.SLOT_STATES, 0) | {
+        "complete": 24,
+        "future": 24,
+    }
+    assert ledger["runs_outside_slots"] == 0
+    (slot,) = [
+        s
+        for s in ledger["slots"]
+        if s["week"] == "2026-11-16" and s["device"] == "ibm_fez" and s["chain"] == "best"
+    ]
+    assert slot["runs"] == [
+        {
+            "counts_sha256": rows[0]["counts_sha256"],
+            "run_at": rows[0]["run_at"],
+            "start_week": "2026-11-16",
+        }
+    ]
+
+
+def test_a_week_with_no_files_stays_in_the_ledger_as_missing_slots() -> None:
+    rows = [r for r in _slot_rows(range(4)) if not r["run_at"].startswith("2026-11-2")]
+    ledger = summarize.summarize({"rows": rows}, AS_OF)["slot_ledger"]
+    assert set(_states(ledger, "2026-11-23").values()) == {"missing"}
+    assert ledger["states"]["registered"]["missing"] == 6
+    assert ledger["states"]["registered"]["complete"] == 18
+    assert sum(ledger["states"]["registered"].values()) == 48
+    text = summarize.markdown(summarize.summarize({"rows": rows}, AS_OF))
+    assert "| 2 (2026-11-23) | ibm_fez | best | missing | - |" in text
+
+
+def test_an_empty_slot_in_the_week_of_as_of_is_pending() -> None:
+    rows = _slot_rows(range(2))
+    ledger = summarize.slot_ledger(rows, datetime(2026, 12, 3, tzinfo=summarize.UTC))
+    assert set(_states(ledger, "2026-11-23").values()) == {"complete"}
+    assert set(_states(ledger, "2026-11-30").values()) == {"pending"}
+    assert set(_states(ledger, "2026-12-07").values()) == {"future"}
+
+
+def test_the_default_as_of_is_never_before_the_newest_run() -> None:
+    ledger = summarize.slot_ledger([_row("ibm_fez", "2099-01-05T03:00:00Z", "best")])
+    assert ledger["as_of"] == "2099-01-05T03:00:00Z"
+    assert ledger["states"]["registered"]["missing"] == 48
+    assert ledger["runs_outside_slots"] == 1
+
+
+def test_a_job_that_starts_in_the_next_week_is_late_and_does_not_duplicate_that_week() -> None:
+    rows = [
+        r
+        for r in _slot_rows(range(4))
+        if not (
+            r["device"] == "ibm_fez"
+            and r["chain"] == "median"
+            and r["run_at"].startswith("2026-11-2")
+        )
+    ]
+    rows.append(_row("ibm_fez", "2026-11-30T00:30:00Z", "median"))
+    ledger = summarize.summarize({"rows": rows}, AS_OF)["slot_ledger"]
+    assert _states(ledger, "2026-11-23")[("ibm_fez", "median")] == "late"
+    assert _states(ledger, "2026-11-30")[("ibm_fez", "median")] == "complete"
+    (late,) = [s for s in ledger["slots"] if s["state"] == "late"]
+    assert late["runs"][0]["start_week"] == "2026-11-30"
+    assert ledger["states"]["registered"]["duplicate"] == 0
+
+
+def test_a_late_run_of_the_last_marrakesh_week_is_late_and_not_outside() -> None:
+    rows = [
+        r
+        for r in _slot_rows(range(8))
+        if not (
+            r["device"] == "ibm_marrakesh" and r["chain"] == "best" and r["run_at"] >= "2027-01-04"
+        )
+    ]
+    rows.append(_row("ibm_marrakesh", "2027-01-11T02:00:00Z", "best"))
+    ledger = summarize.slot_ledger(rows, datetime(2027, 1, 13, tzinfo=summarize.UTC))
+    assert _states(ledger, "2027-01-04")[("ibm_marrakesh", "best")] == "late"
+    assert ledger["runs_outside_slots"] == 0
+
+
+def test_two_runs_in_one_slot_are_a_duplicate() -> None:
+    rows = _slot_rows(range(1))
+    rows.append(_row("ibm_kingston", "2026-11-19T03:00:00Z", "best"))
+    ledger = summarize.summarize({"rows": rows}, AS_OF)["slot_ledger"]
+    slot = next(s for s in ledger["slots"] if s["state"] == "duplicate")
+    assert (slot["week"], slot["device"], slot["chain"]) == ("2026-11-16", "ibm_kingston", "best")
+    assert len(slot["runs"]) == 2
+    assert ledger["states"]["registered"]["duplicate"] == 1
+
+
+def test_marked_pending_and_unscorable_runs_have_their_own_state() -> None:
+    rows = _slot_rows(range(1))
+    rows[0]["marked"] = True
+    rows[1]["pending"] = ["marked"]
+    for test in rows[2]["paired"]:
+        test["log"]["difference"] = None
+    rows[3]["marked"] = None
+    ledger = summarize.summarize({"rows": rows}, AS_OF)["slot_ledger"]
+    states = _states(ledger, "2026-11-16")
+    assert states[("ibm_fez", "best")] == "marked"
+    assert states[("ibm_fez", "median")] == "pending"
+    assert states[("ibm_kingston", "best")] == "unscorable"
+    assert states[("ibm_kingston", "median")] == "complete"
+
+
+def test_trial_early_and_other_vendor_runs_fill_no_slot() -> None:
+    rows = [
+        _row("ibm_fez", "2026-11-12T03:00:00Z", "best"),
+        _row("ibm_fez", "2026-11-18T03:00:00Z", "best", trial=True),
+        _row("iqm_garnet", "2026-11-18T03:00:00Z", "best") | {"vendor": "iqm"},
+    ]
+    ledger = summarize.summarize({"rows": rows}, AS_OF)["slot_ledger"]
+    assert _states(ledger, "2026-11-16")[("ibm_fez", "best")] == "missing"
+    assert ledger["runs_outside_slots"] == 1
+
+
+def test_main_takes_the_date_of_the_ledger(tmp_path: Path) -> None:
+    analysis = tmp_path / "analysis.json"
+    analysis.write_text(json.dumps({"rows": _slot_rows(range(1))}))
+    assert summarize.main([str(analysis), "--out", str(tmp_path), "--as-of", "2026-11-20"]) == 0
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    ledger = summary["slot_ledger"]
+    assert ledger["as_of"] == "2026-11-20T00:00:00Z"
+    assert ledger["states"]["registered"]["complete"] == 6
+    assert ledger["states"]["registered"]["future"] == 42
+    assert "## Calendar slots" in (tmp_path / "summary.md").read_text()

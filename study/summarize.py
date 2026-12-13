@@ -20,6 +20,10 @@ of a run, the sign test of Y, the verdict counts of the runs, the estimate with 
 score and without the marked runs, and the strata. The secondary results use the same estimate.
 
 The verdict counts of the pilot runs, of the late runs and of the trial runs are exploratory.
+
+The slot ledger starts from a calendar that does not depend on the analysis: one slot for each
+device, chain kind and UTC week of the campaign. Then it puts each IBM run in its slot. A week
+with no runs stays in the ledger as missing slots.
 """
 
 from __future__ import annotations
@@ -30,7 +34,8 @@ import math
 import statistics
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, date, datetime
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from math import log, log10, sqrt
 from pathlib import Path
 from typing import Any
@@ -49,7 +54,16 @@ from study.analyze import (
     WIDE_COMPARISONS,
     device_week,
 )
-from study.estimate import CAREFUL_RHO, LEVEL, SMALL, Estimate, estimate, holm, sign_test
+from study.estimate import (
+    CAREFUL_RHO,
+    LEVEL,
+    SMALL,
+    Estimate,
+    estimate,
+    holm,
+    sign_test,
+    week_of,
+)
 
 FORMAT = "3"
 AGE_KINDS = ("readout", "one_qubit", "two_qubit")
@@ -65,6 +79,23 @@ AXIS_PREFIX = "axis_"
 # The forms of a device-week value: the mean of the two runs, the run of one chain kind, the
 # run on the best chain minus the run on the median chain, or the mean of the runs given.
 Mode = str
+# The calendar of the slot ledger. Weeks 1 to 8 are the registered weeks. Weeks 9 to 12 follow
+# on two devices only, outside the registered estimate.
+REGISTERED_DEVICES = ("ibm_kingston", "ibm_fez", "ibm_marrakesh")
+FOLLOW_UP_DEVICES = ("ibm_kingston", "ibm_fez")
+REGISTERED_WEEKS = 8
+FOLLOW_UP_WEEKS = 4
+WEEK = timedelta(days=7)
+SLOT_STATES = (
+    "complete",
+    "marked",
+    "pending",
+    "late",
+    "duplicate",
+    "unscorable",
+    "missing",
+    "future",
+)
 NO_ESTIMATE = (
     "No device has 4 complete device-weeks of runs that count, so the summary gives no estimate"
     " and no test."
@@ -139,7 +170,10 @@ def device_weeks(
     return values, incomplete
 
 
-def summarize(analysis: Mapping[str, Any]) -> dict[str, Any]:
+def summarize(analysis: Mapping[str, Any], as_of: datetime | None = None) -> dict[str, Any]:
+    """The summary of ``analysis``. ``as_of`` is the UTC time of the slot ledger. The default is
+    now, or the time of the newest run when that is later."""
+    slots = expected_slots()
     rows, duplicates = unique(analysis["rows"])
     by_period: dict[str, list[dict[str, Any]]] = {p: [] for p in PERIODS}
     for row in rows:
@@ -178,6 +212,150 @@ def summarize(analysis: Mapping[str, Any]) -> dict[str, Any]:
             name: verdict_family(by_period[name])
             for name in ("pilot", "late", "secondary", "trial")
         },
+        "expected_slots": {
+            "registered": sum(1 for s in slots if s.registered),
+            "follow_up": sum(1 for s in slots if not s.registered),
+        },
+        "slot_ledger": slot_ledger(rows, as_of, slots),
+    }
+
+
+@dataclass(frozen=True)
+class Slot:
+    """One expected run: a device and a chain kind in the UTC week that starts on ``week``."""
+
+    number: int
+    week: date
+    device: str
+    chain: str
+
+    @property
+    def registered(self) -> bool:
+        return self.number <= REGISTERED_WEEKS
+
+    @property
+    def key(self) -> tuple[date, str, str]:
+        return self.week, self.device, self.chain
+
+
+def expected_slots() -> list[Slot]:
+    """The calendar of the campaign, from the plan alone: 8 registered weeks of 3 devices and 4
+    more weeks of 2 devices, with a best and a median chain each. 48 + 16 = 64 slots."""
+    first = FIRST_WEEK.date()
+    slots = []
+    for number in range(1, REGISTERED_WEEKS + FOLLOW_UP_WEEKS + 1):
+        devices = REGISTERED_DEVICES if number <= REGISTERED_WEEKS else FOLLOW_UP_DEVICES
+        week = first + (number - 1) * WEEK
+        slots += [Slot(number, week, d, c) for d in devices for c in CHAIN_KINDS]
+    return slots
+
+
+def scorable(row: Mapping[str, Any]) -> bool:
+    """True when the run has a finite delta for one primary comparison or more."""
+    return any(delta(row, a, b, group) is not None for a, b, group in PRIMARY)
+
+
+def slot_ledger(
+    rows: Sequence[Mapping[str, Any]],
+    as_of: datetime | None = None,
+    slots: Sequence[Slot] | None = None,
+    *,
+    can_score: Callable[[Mapping[str, Any]], bool] = scorable,
+) -> dict[str, Any]:
+    """Each expected slot with its state on ``as_of``, and the number of slots in each state.
+
+    The ledger uses the IBM runs that are not trial runs. A run is in the slot of its device,
+    chain kind and UTC start week. A slot with no run is ``future`` before its week, ``pending``
+    in its week and ``missing`` after it, unless the next week has one more run of the same
+    device and chain kind than it has slots. Then the first run of the next week is a ``late``
+    run of the empty slot. A slot with two runs or more is ``duplicate``. A slot with one run is
+    ``pending`` when a part of the run waits for an outside source, ``unscorable`` when the run
+    has no score, ``marked`` when the run is marked, else ``complete``.
+    """
+    slots = expected_slots() if slots is None else slots
+    runs = [
+        r
+        for r in rows
+        if r.get("vendor", "ibm") == "ibm" and not r.get("trial") and r.get("chain") in CHAIN_KINDS
+    ]
+    newest = max((_time(r["run_at"]) for r in runs), default=None)
+    now = datetime.now(UTC) if as_of is None else as_of.astimezone(UTC)
+    if as_of is None and newest is not None and newest > now:
+        now = newest
+    planned = {s.key for s in slots}
+    by_week: dict[tuple[date, str, str], list[Mapping[str, Any]]] = {}
+    for run in sorted(runs, key=lambda r: _time(r["run_at"])):
+        by_week.setdefault(_slot_key(run), []).append(run)
+    entries = []
+    for slot in sorted(slots, key=lambda s: (s.device, s.chain, s.week)):
+        found = by_week.pop(slot.key, [])
+        state, late = _slot_state(slot, found, now, can_score), None
+        if not found and slot.week + WEEK <= now.date():
+            after = (slot.week + WEEK, slot.device, slot.chain)
+            later = by_week.get(after, [])
+            if later and (len(later) > 1 or after not in planned):
+                late = later.pop(0)
+                state = "late"
+        entries.append(_slot_entry(slot, state, [late] if late else found))
+    entries.sort(key=lambda e: (e["number"], e["device"], e["chain"]))
+    outside = sum(len(found) for found in by_week.values())
+    return {
+        "as_of": now.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "window": [FIRST_WEEK.isoformat(), AFTER_LAST_WEEK.isoformat()],
+        "states": {
+            name: {
+                state: sum(
+                    1 for e in entries if e["registered"] is registered and e["state"] == state
+                )
+                for state in SLOT_STATES
+            }
+            for name, registered in (("registered", True), ("follow_up", False))
+        },
+        "runs_outside_slots": outside,
+        "slots": entries,
+    }
+
+
+def _slot_key(row: Mapping[str, Any]) -> tuple[date, str, str]:
+    return week_of(_time(row["run_at"]).date()), row["device"], row["chain"]
+
+
+def _slot_state(
+    slot: Slot,
+    runs: Sequence[Mapping[str, Any]],
+    now: datetime,
+    can_score: Callable[[Mapping[str, Any]], bool],
+) -> str:
+    if len(runs) > 1:
+        return "duplicate"
+    if runs:
+        (run,) = runs
+        if run.get("pending"):
+            return "pending"
+        if not can_score(run):
+            return "unscorable"
+        return "marked" if run.get("marked") is True else "complete"
+    if now.date() < slot.week:
+        return "future"
+    return "pending" if now.date() < slot.week + WEEK else "missing"
+
+
+def _slot_entry(slot: Slot, state: str, runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    return {
+        "number": slot.number,
+        "week": slot.week.isoformat(),
+        "device": slot.device,
+        "chain": slot.chain,
+        "registered": slot.registered,
+        "state": state,
+        "runs": [
+            {
+                "counts_sha256": r["counts_sha256"],
+                "run_at": r["run_at"],
+                "start_week": week_of(_time(r["run_at"]).date()).isoformat(),
+            }
+            for r in runs
+        ],
     }
 
 
@@ -527,6 +705,7 @@ def markdown(summary: Mapping[str, Any]) -> str:
     ]
     if summary["duplicate_rows_removed"]:
         lines.append(f"Duplicate rows removed: {summary['duplicate_rows_removed']}.")
+    lines += _slots_md(summary["slot_ledger"])
     lines += ["", "## Primary comparisons", ""]
     if summary["primary_note"]:
         lines += [summary["primary_note"], ""]
@@ -562,17 +741,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("analysis", type=Path, help="analysis.json of study.analyze")
     parser.add_argument("--out", type=Path, default=Path("results"), help="the output folder")
+    parser.add_argument(
+        "--as-of",
+        type=_as_of,
+        help="the UTC date or time of the slot ledger, such as 2026-12-13 (default: now)",
+    )
     args = parser.parse_args(argv)
     if not args.analysis.is_file():
         print(f"error: {args.analysis} is not a file", file=sys.stderr)
         return 2
-    summary = summarize(json.loads(args.analysis.read_text(encoding="utf-8")))
+    summary = summarize(json.loads(args.analysis.read_text(encoding="utf-8")), args.as_of)
     args.out.mkdir(parents=True, exist_ok=True)
     text = json.dumps(summary, indent=1, allow_nan=False) + "\n"
     (args.out / "summary.json").write_text(text, encoding="utf-8")
     (args.out / "summary.md").write_text(markdown(summary), encoding="utf-8")
     print(f"wrote the summary of {summary['runs']} runs to {args.out}")
     return 0
+
+
+def _as_of(text: str) -> datetime:
+    try:
+        found = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a date such as 2026-12-13") from None
+    return found.replace(tzinfo=UTC) if found.tzinfo is None else found.astimezone(UTC)
 
 
 def _primary(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -868,6 +1060,39 @@ def _primary_details(c: Mapping[str, Any]) -> list[str]:
         f"Verdict counts of the runs (log score): first better {total['a']}, second better"
         f" {total['b']}, neither {total['neither']}.",
     ]
+    return lines
+
+
+def _slots_md(ledger: Mapping[str, Any]) -> list[str]:
+    lines = [
+        "",
+        "## Calendar slots",
+        "",
+        f"State on {ledger['as_of']} of each expected slot: one device, one chain kind and one UTC"
+        " week. Weeks 1 to 8 are registered. Weeks 9 to 12 are outside the registered estimate.",
+        "",
+        "| Weeks | Slots | " + " | ".join(s.capitalize() for s in SLOT_STATES) + " |",
+        "| --- | --- |" + " --- |" * len(SLOT_STATES),
+    ]
+    for name, label in (("registered", "1 to 8"), ("follow_up", "9 to 12")):
+        states = ledger["states"][name]
+        counts = " | ".join(str(states[s]) for s in SLOT_STATES)
+        lines.append(f"| {label} | {sum(states.values())} | {counts} |")
+    other = [s for s in ledger["slots"] if s["state"] not in ("complete", "future")]
+    if other:
+        lines += [
+            "",
+            "| Week | Device | Chain | State | Start weeks of the runs |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for s in other:
+            starts = ", ".join(r["start_week"] for r in s["runs"]) or "-"
+            lines.append(
+                f"| {s['number']} ({s['week']}) | {s['device']} | {s['chain']} | {s['state']} |"
+                f" {starts} |"
+            )
+    if ledger["runs_outside_slots"]:
+        lines += ["", f"IBM runs outside the slots: {ledger['runs_outside_slots']}."]
     return lines
 
 

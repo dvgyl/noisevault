@@ -2,16 +2,23 @@ r"""Write a drift report from the folders of the weekly IBM campaign.
 
     python scripts/drift_report.py
 
-The script reads ``campaign/<device>/<date>/``, which ``scripts/ibm_campaign.py`` writes. For
-each device, it does these steps:
+The script reads ``campaign/<device>/<date>/``, which ``scripts/ibm_campaign.py`` writes. It
+reads these counts files: ``best`` and ``median`` (the ``nv compare`` circuits), ``best-deep`` and
+``median-deep`` (the deep circuit set), each as ``.counts.json`` or ``.counts.json.gz``. With
+``--trials``, it also reads ``best-trial`` and ``median-trial``. Each name gives one series of a
+device. For each device, the script does these steps:
 
-1. For each date and chain, it fits the error factors as ``nv compare`` does, on the counts file
-   and the calibration that the counts bind to.
-2. For each two consecutive dates, it compares the two calibrations as ``nv diff`` does.
+1. It reads each counts file one time by its SHA-256, so a copy of a file is one run.
+2. It fits the error factors of each run as ``nv compare`` does. The fit uses the execution
+   profile beside the counts file (``<name>.profile.json``): the calibration that the counts bind
+   to. When that file is not there, the fit uses the planning calibration ``calibration.json`` of
+   the week folder, and the report says so.
+3. For each two consecutive runs of a series, it compares the two profiles as ``nv diff`` does.
+   It also gives the chain of each run and the qubits that the two chains share. A change of the
+   chain changes the qubits under test, so it is not drift of one set of qubits.
 
-The script writes ``drift.json`` and ``drift.md`` in the campaign folder. The JSON file gives the
-gate and readout factors with their 95% intervals for each date and chain, and the largest
-calibration changes between consecutive dates. The Markdown file shows the same data as tables.
+The script writes ``drift.json`` and ``drift.md`` in the campaign folder. With ``--json``, it
+writes the JSON report to standard output and no file. The report holds no job ID and no path.
 """
 
 from __future__ import annotations
@@ -21,7 +28,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,15 +37,19 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import noisevault as nv  # noqa: E402
 from noisevault.compare import compare  # noqa: E402
-from noisevault.counts import load_counts  # noqa: E402
+from noisevault.counts import MeasuredCounts, load_counts  # noqa: E402
 from noisevault.diff import diff  # noqa: E402
 from noisevault.errors import NoiseVaultError  # noqa: E402
 from noisevault.profile import ErrorFactor, Profile, iso_z  # noqa: E402
 
 CHAINS = ("best", "median")
+WEEKLY = ("", "-deep")
+TRIAL = "-trial"
 CALIBRATION = "calibration.json"
-REPORT_FORMAT = "1.0"
+CHAINS_FILE = "chains.json"
+REPORT_FORMAT = "2.0"
 TOP = 5
+WEEK = timedelta(days=7)
 FIT_KEYS = (
     "profile_id",
     "fingerprint",
@@ -56,34 +67,153 @@ FIT_KEYS = (
 )
 
 
-def report(root: Path, devices: Sequence[str] | None = None) -> dict[str, Any]:
+def report(
+    root: Path, devices: Sequence[str] | None = None, *, trials: bool = False
+) -> dict[str, Any]:
     """The drift report of every device folder under ``root``, or of ``devices`` only."""
     if devices is None:
-        devices = sorted(p.name for p in root.iterdir() if p.is_dir() and _weeks(p))
+        devices = sorted(p.name for p in _folders(root) if _weeks(p))
     return {
         "nv_drift": REPORT_FORMAT,
+        "noisevault": nv.__version__,
         "generated_at": iso_z(datetime.now(UTC).replace(microsecond=0)),
-        "devices": {device: _device(root / device) for device in devices},
+        "trials": trials,
+        "devices": {device: _device(root / device, trials) for device in devices},
     }
 
 
-def _device(folder: Path) -> dict[str, Any]:
-    weeks = _weeks(folder)
-    dates = [_date(week) for week in weeks]
+def _device(folder: Path, trials: bool) -> dict[str, Any]:
+    runs: dict[str, dict[str, Any]] = {}
+    waiting, unread = [], []
+    for week in _weeks(folder):
+        for kind in _kinds(trials):
+            files = _counts_files(week, kind)
+            if not files:
+                if (week / f"{kind}.job.json").exists():
+                    waiting.append({"date": week.name, "series": kind})
+                continue
+            for path in files:
+                try:
+                    counts = _read_counts(path)
+                except NoiseVaultError as exc:
+                    unread.append({"date": week.name, "series": kind, "error": exc.message})
+                    continue
+                if counts.sha256 in runs:
+                    runs[counts.sha256]["copies"] += 1
+                    continue
+                runs[counts.sha256] = _run(week, kind, path, counts)
+    ordered = sorted(runs.values(), key=lambda r: (r["series"], r["run_at"]))
     changes = []
-    for before, after in zip(weeks, weeks[1:], strict=False):
-        changes.append(_change(before, after))
-    return {"dates": dates, "changes": changes}
+    for before, after in zip(ordered, ordered[1:], strict=False):
+        if before["series"] == after["series"]:
+            changes.append(_change(before, after))
+    for run in ordered:
+        del run["_profile"]
+    return {"runs": ordered, "waiting": waiting, "unread": unread, "changes": changes}
 
 
-def _date(week: Path) -> dict[str, Any]:
-    entry: dict[str, Any] = {"date": week.name, "calibration": None}
+def _kinds(trials: bool) -> tuple[str, ...]:
+    suffixes = (*WEEKLY, TRIAL) if trials else WEEKLY
+    return tuple(c + s for s in suffixes for c in CHAINS)
+
+
+def _counts_files(week: Path, kind: str) -> list[Path]:
+    names = (f"{kind}.counts.json", f"{kind}.counts.json.gz")
+    return [week / n for n in names if (week / n).is_file()]
+
+
+def _run(week: Path, kind: str, path: Path, counts: MeasuredCounts) -> dict[str, Any]:
+    profile, origin, error = _profile_for(week, kind)
+    when = counts.run_at.astimezone(UTC)
+    run: dict[str, Any] = {
+        "series": kind,
+        "date": week.name,
+        "week": (when.date() - timedelta(days=when.weekday())).isoformat(),
+        "run_at": iso_z(counts.run_at),
+        "counts_sha256": counts.sha256,
+        "copies": 1,
+        "chain": _chain(week, kind, counts),
+        "profile": origin,
+        "calibration": None if profile is None else profile.calibration_fingerprint,
+        "_profile": profile,
+    }
+    if profile is None:
+        run["fit"] = {"state": "error", "error": error}
+        return run
     try:
-        entry["calibration"] = _load(week / CALIBRATION).calibration_fingerprint
+        fitted = compare(profile, counts).to_dict()
     except NoiseVaultError as exc:
-        entry["calibration_error"] = exc.message
-    entry["chains"] = {kind: _fit(week, kind) for kind in CHAINS}
-    return entry
+        run["fit"] = {"state": "error", "error": _named(exc.message, path)}
+        return run
+    run["fit"] = {"state": "fitted", **{key: fitted[key] for key in FIT_KEYS}}
+    return run
+
+
+def _profile_for(week: Path, kind: str) -> tuple[Profile | None, str, str | None]:
+    """The execution profile beside the counts, else the planning calibration of the week."""
+    beside = week / f"{kind}.profile.json"
+    try:
+        return _load(beside), "execution", None
+    except NoiseVaultError as exc:
+        if beside.exists():
+            return None, "damaged", exc.message
+    try:
+        return _load(week / CALIBRATION), "planning", None
+    except NoiseVaultError as exc:
+        return (
+            None,
+            "missing",
+            f"no profile file {beside.name} beside the counts file ({exc.message})",
+        )
+
+
+def _chain(week: Path, kind: str, counts: MeasuredCounts) -> list[int] | None:
+    """The chain of a run: the qubits of its readout circuit, else the chain in ``chains.json``."""
+    for circuit in counts.circuits:
+        if circuit.name in ("readout", "readout_1"):
+            return list(circuit.qubits)
+    try:
+        saved = json.loads((week / CHAINS_FILE).read_text(encoding="utf-8"))
+        return list(saved[kind.split("-")[0]]["qubits"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _change(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    old, new = before["chain"], after["chain"]
+    shared = None if old is None or new is None else len(set(old) & set(new))
+    first, last = date.fromisoformat(before["week"]), date.fromisoformat(after["week"])
+    found: dict[str, Any] = {
+        "series": before["series"],
+        "from": before["week"],
+        "to": after["week"],
+        "from_date": before["date"],
+        "to_date": after["date"],
+        "from_counts": before["counts_sha256"],
+        "to_counts": after["counts_sha256"],
+        "missing_weeks": [
+            (first + n * WEEK).isoformat() for n in range(1, (last - first).days // 7)
+        ],
+        "profiles": [before["profile"], after["profile"]],
+        "chain_before": old,
+        "chain_after": new,
+        "qubits_changed": old != new,
+        "shared_qubits": shared,
+    }
+    a, b = before["_profile"], after["_profile"]
+    if a is None or b is None:
+        return {**found, "error": "a run of the two has no profile"}
+    compared = diff(a, b, top=TOP)
+    return {**found, **compared.to_dict(), "summary": compared.summary()}
+
+
+def _read_counts(path: Path) -> MeasuredCounts:
+    try:
+        return load_counts(path)
+    except NoiseVaultError as exc:
+        raise NoiseVaultError(_named(exc.message, path)) from None
+    except (OSError, ValueError) as exc:
+        raise NoiseVaultError(f"could not read {path.name} ({type(exc).__name__})") from None
 
 
 def _load(path: Path) -> Profile:
@@ -93,48 +223,27 @@ def _load(path: Path) -> Profile:
     try:
         return nv.load(path)
     except NoiseVaultError as exc:
-        raise NoiseVaultError(f"{path.name}: {exc.message}") from None
+        raise NoiseVaultError(f"{path.name}: {_named(exc.message, path)}") from None
     except (OSError, ValueError) as exc:
         raise NoiseVaultError(f"could not read {path.name} ({type(exc).__name__})") from None
 
 
-def _fit(week: Path, kind: str) -> dict[str, Any]:
-    counts_file = week / f"{kind}.counts.json"
-    profile_file = week / f"{kind}.profile.json"
-    if not counts_file.exists():
-        state = "submitted" if (week / f"{kind}.job.json").exists() else "missing"
-        return {"state": state}
-    try:
-        if not profile_file.exists():
-            raise NoiseVaultError(f"no profile file {profile_file.name} beside the counts file")
-        profile = _load(profile_file)
-        try:
-            counts = load_counts(counts_file)
-        except (OSError, ValueError) as exc:
-            raise NoiseVaultError(
-                f"could not read {counts_file.name} ({type(exc).__name__})"
-            ) from None
-        fitted = compare(profile, counts).to_dict()
-    except NoiseVaultError as exc:
-        return {"state": "error", "error": exc.message}
-    return {"state": "fitted", **{key: fitted[key] for key in FIT_KEYS}}
+def _named(message: str, path: Path) -> str:
+    """``message`` with the folder of ``path`` taken out, so the report holds no path."""
+    for folder in (str(path.resolve().parent), str(path.parent)):
+        message = message.replace(folder + os.sep, "").replace(folder, "")
+    return message
 
 
-def _change(before: Path, after: Path) -> dict[str, Any]:
-    span = {"from": before.name, "to": after.name}
-    try:
-        a, b = (_load(week / CALIBRATION) for week in (before, after))
-    except NoiseVaultError as exc:
-        return {**span, "error": exc.message}
-    found = diff(a, b, top=TOP)
-    return {**span, **found.to_dict(), "summary": found.summary()}
+def _folders(root: Path) -> list[Path]:
+    return [p for p in root.iterdir() if p.is_dir() and not p.name.startswith("._")]
 
 
 def _weeks(folder: Path) -> list[Path]:
     weeks = []
-    for path in folder.iterdir():
+    for path in _folders(folder):
         try:
-            if path.is_dir() and date.fromisoformat(path.name).isoformat() == path.name:
+            if date.fromisoformat(path.name).isoformat() == path.name:
                 weeks.append(path)
         except ValueError:
             continue
@@ -142,38 +251,81 @@ def _weeks(folder: Path) -> list[Path]:
 
 
 def markdown(data: dict[str, Any]) -> str:
-    lines = ["# Drift report", "", f"Generated {data['generated_at']}."]
+    lines = [
+        "# Drift report",
+        "",
+        f"Generated {data['generated_at']} with noisevault {data.get('noisevault', '-')}.",
+    ]
     for device, found in data["devices"].items():
         lines += ["", f"## {device}", "", "### Error factors", ""]
         lines += [
-            "| Date | Chain | Qubits | Gate factor | Readout factor | Fit p |",
-            "|---|---|---|---|---|---|",
+            "| Week | Series | Chain | Profile | Gate factor | Readout factor | Fit p |",
+            "|---|---|---|---|---|---|---|",
         ]
-        for entry in found["dates"]:
-            for kind, fit in entry["chains"].items():
-                lines.append(_fit_row(entry["date"], kind, fit))
-        lines += ["", "### Calibration changes"]
-        if not found["dates"]:
-            lines += ["", "No dates yet."]
-        elif not found["changes"]:
-            lines += ["", "One date only, so there is nothing to compare."]
-        for change in found["changes"]:
-            title = f"{change['from']} to {change['to']}"
-            if "error" in change:
-                lines += ["", f"#### {title}", "", f"Not compared: {change['error']}."]
-                continue
-            lines += ["", f"#### {title}", "", "```text", change["summary"], "```"]
+        for run in found["runs"]:
+            lines.append(_fit_row(run))
+        for entry in found["waiting"]:
+            lines.append(f"| {entry['date']} | {entry['series']} | | | submitted | | |")
+        for entry in found["unread"]:
+            error = _cell(entry["error"])
+            lines.append(f"| {entry['date']} | {entry['series']} | | | {error} | | |")
+        if not found["runs"]:
+            lines += ["", "No runs yet."]
+        lines += _changes_md(found["changes"], bool(found["runs"]))
     return "\n".join(lines) + "\n"
 
 
-def _fit_row(when: str, kind: str, fit: dict[str, Any]) -> str:
+def _changes_md(changes: Sequence[dict[str, Any]], any_run: bool) -> list[str]:
+    lines = ["", "### Changes between consecutive runs of a series"]
+    if not changes:
+        return [*lines, "", "No series has two runs yet." if any_run else "Nothing to compare."]
+    lines += [
+        "",
+        "| Series | From | To | Missing weeks | Profiles | Chain | Calibration |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for c in changes:
+        missing = ", ".join(c["missing_weeks"]) or "none"
+        calibration = "not compared" if "error" in c else _same(c)
+        lines.append(
+            f"| {c['series']} | {c['from']} | {c['to']} | {missing} | {' / '.join(c['profiles'])} |"
+            f" {_chain_change(c)} | {calibration} |"
+        )
+    for c in changes:
+        title = f"#### {c['series']}: {c['from']} to {c['to']}"
+        if "error" in c:
+            lines += ["", title, "", f"Not compared: {c['error']}."]
+            continue
+        lines += ["", title, "", "```text", c["summary"], "```"]
+    return lines
+
+
+def _same(change: dict[str, Any]) -> str:
+    return "the same" if change.get("identical") else "changed"
+
+
+def _chain_change(change: dict[str, Any]) -> str:
+    old, new = change["chain_before"], change["chain_after"]
+    if old is None or new is None:
+        return "unknown"
+    if not change["qubits_changed"]:
+        return "the same"
+    return f"{_qubits(old)} to {_qubits(new)}, {change['shared_qubits']} of {len(new)} shared"
+
+
+def _fit_row(run: dict[str, Any]) -> str:
+    fit = run["fit"]
+    chain = "" if run["chain"] is None else _qubits(run["chain"])
+    profile = "planning only" if run["profile"] == "planning" else run["profile"]
+    start = f"| {run['week']} | {run['series']} | {chain} | {profile} |"
     if fit["state"] != "fitted":
-        detail = fit.get("error", fit["state"])
-        return f"| {when} | {kind} | | {_cell(detail)} | | |"
-    qubits = "-".join(map(str, fit["qubits"]))
+        return f"{start} {_cell(fit['error'])} | | |"
     p = "" if fit["p_value"] is None else f"{fit['p_value']:.2g}"
-    gate, readout = _factor(fit["gates"]), _factor(fit["readout"])
-    return f"| {when} | {kind} | {qubits} | {gate} | {readout} | {p} |"
+    return f"{start} {_factor(fit['gates'])} | {_factor(fit['readout'])} | {p} |"
+
+
+def _qubits(qubits: Sequence[int]) -> str:
+    return "-".join(map(str, qubits))
 
 
 def _factor(found: dict[str, Any]) -> str:
@@ -208,7 +360,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if missing:
         print(f"error: no folder for {', '.join(missing)} in {args.root}", file=sys.stderr)
         return 1
-    data = report(args.root, args.devices or None)
+    data = report(args.root, args.devices or None, trials=args.trials)
+    if args.json:
+        print(json.dumps(data, indent=1))
+        return 0
     output = args.output or args.root
     output.mkdir(parents=True, exist_ok=True)
     for path in write(data, output):
@@ -237,6 +392,12 @@ def _parser() -> argparse.ArgumentParser:
         metavar="FOLDER",
         type=Path,
         help="the folder for drift.json and drift.md (default: the campaign folder)",
+    )
+    parser.add_argument(
+        "--trials", action="store_true", help="also report the best-trial and median-trial runs"
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="write the JSON report to standard output, no file"
     )
     return parser
 

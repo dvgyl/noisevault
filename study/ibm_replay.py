@@ -1,0 +1,444 @@
+"""Replay the weekly IBM runs with the current full-input fit of ``nv compare``.
+
+    python -m study.ibm_replay campaign --out replay --analysis results/analysis.json
+
+The script reads each ``best-deep``, ``median-deep``, ``best-trial`` and ``median-trial`` counts
+file below the campaign folder, as ``.counts.json`` or ``.counts.json.gz``, with the execution
+profile beside it (``<name>.profile.json``). It reads each run one time by the SHA-256 of its
+counts, so a copy of a file is one run. For each run, it does these steps:
+
+1. It gives the cohort of the run: ``trial`` for a trial file, ``early`` for a run before
+   2026-11-16, ``scheduled`` for a run in a slot of the calendar of ``study.summarize``, else
+   ``unknown``. The planned week is the week of the folder date.
+2. It runs ``nv compare`` on the full counts and the execution profile one time. The fit uses
+   only the ``train`` circuits and scores the held-out circuits. The script checks that no test
+   circuit is in the fit.
+3. It makes the row of ``scripts/build_realism_table.py`` with the cohort. A run with no
+   execution profile has no fit. Its row gives the reasons from the counts alone.
+
+With ``--analysis``, the script joins each run to the row of the frozen study analysis with the
+same counts SHA-256, and gives the difference between the two fits. The frozen analysis does not
+change.
+
+The script writes ``replay.json`` and ``replay.md``. They hold derived values only: no counts, no
+calibration value, no job ID and no path.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import math
+import re
+import sys
+from collections.abc import Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import noisevault as nv
+from noisevault.compare import Comparison, compare
+from noisevault.counts import MeasuredCounts, load_counts
+from noisevault.errors import NoiseVaultError
+from noisevault.profile import iso_z
+from noisevault.qualification import qualify_run
+from noisevault.suite import role
+from study.summarize import FIRST_WEEK, expected_slots, slot_ledger
+
+FORMAT = "1"
+COUNTS_NAME = re.compile(r"^(best|median)-(deep|trial)\.counts\.json(?:\.gz)?$")
+TABLE_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "build_realism_table.py"
+HELD_OUT = ("test_near", "test_far")
+# The fields of a table row that the replay keeps. Each is a derived value.
+ROW_FIELDS = (
+    "device",
+    "vendor",
+    "date",
+    "run_at",
+    "source",
+    "scheduled_role",
+    "calibration",
+    "shots",
+    "fit_on",
+    "split_note",
+    "gates",
+    "readout",
+    "tvd_profile",
+    "tvd_fitted",
+    "held_out",
+    "p_value",
+    "dispersion",
+    "deviance",
+    "dof",
+    "impossible_shots",
+    "unresolved_shots",
+    "run_counts",
+    "count_origin",
+    "evidence_class",
+    "route",
+    "device_type",
+    "calibration_binding",
+    "completion",
+    "split_valid",
+    "interval_eligible",
+    "ineligible_reasons",
+)
+
+
+def counts_files(root: Path) -> list[Path]:
+    """Each deep or trial counts file below ``root``, in a fixed order. AppleDouble files and
+    folders (``._*``) are not counts."""
+    return sorted(
+        path
+        for path in root.rglob("*")
+        if COUNTS_NAME.match(path.name)
+        and not any(part.startswith("._") for part in path.relative_to(root).parts)
+        and path.is_file()
+    )
+
+
+def replay(
+    root: Path,
+    analysis: Mapping[str, Any] | None = None,
+    *,
+    analysis_sha256: str | None = None,
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    """The replay of each run below ``root``, joined to ``analysis`` when given.
+    ``analysis_sha256`` is the SHA-256 of the analysis file."""
+    copies: dict[str, list[tuple[Path, MeasuredCounts]]] = {}
+    unread = []
+    paths = counts_files(root)
+    for path in paths:
+        try:
+            counts = load_counts(path)
+        except (NoiseVaultError, OSError, ValueError) as exc:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            unread.append({"error": type(exc).__name__, "file": f"sha256:{digest}"})
+            continue
+        copies.setdefault(counts.sha256, []).append((path, counts))
+    frozen = _frozen_rows(analysis)
+    runs = [_replay_run(found, frozen) for found in copies.values()]
+    runs.sort(key=lambda r: (r["device"] or "", r["run_at"], r["chain"] or ""))
+    replayed = {r["counts_sha256"] for r in runs}
+    ledger = slot_ledger(
+        [_ledger_row(r) for r in runs if r["cohort"] == "scheduled"],
+        as_of,
+        can_score=lambda row: bool(row["scorable"]),
+    )
+    return {
+        "nv_ibm_replay": FORMAT,
+        "noisevault": nv.__version__,
+        "generated_at": iso_z(datetime.now(UTC).replace(microsecond=0)),
+        "analysis": None if analysis is None else analysis_sha256 or "given",
+        "files": len(paths),
+        "copies_removed": len(paths) - len(unread) - len(runs),
+        "unread": unread,
+        "cohorts": {
+            cohort: sum(1 for r in runs if r["cohort"] == cohort)
+            for cohort in ("scheduled", "early", "trial", "unknown")
+        },
+        "interval_eligible": sum(1 for r in runs if r["row"]["interval_eligible"]),
+        "runs": runs,
+        "slot_ledger": ledger,
+        "frozen_only": sorted(set(frozen) - replayed) if analysis is not None else [],
+    }
+
+
+def _replay_run(
+    found: Sequence[tuple[Path, MeasuredCounts]], frozen: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    counts = found[0][1]
+    names = {_name(path) for path, _ in found}
+    chains = {chain for chain, _ in names}
+    trial = any(kind == "trial" for _, kind in names)
+    planned = {_planned_week(path) for path, _ in found} - {None}
+    profiles = {}
+    for path, _ in found:
+        beside = path.with_name(path.name.split(".")[0] + ".profile.json")
+        if beside.is_file():
+            loaded = nv.load(beside)
+            profiles[loaded.calibration_fingerprint] = loaded
+    contradictory = len(names) > 1 or len(planned) > 1 or len(profiles) > 1
+    chain = chains.pop() if len(chains) == 1 else None
+    when = counts.run_at.astimezone(UTC)
+    week = _monday(when.date())
+    planned_week = planned.pop() if len(planned) == 1 else week
+    profile = next(iter(profiles.values())) if len(profiles) == 1 else None
+    device = counts.profile.id if profile is None else profile.device.name
+    cohort = _cohort(trial, when, planned_week, device, chain)
+    run: dict[str, Any] = {
+        "counts_sha256": counts.sha256,
+        "copies": len(found),
+        "device": device,
+        "chain": chain,
+        "cohort": cohort,
+        "planned_week": planned_week.isoformat(),
+        "week": week.isoformat(),
+        "run_at": iso_z(counts.run_at),
+        "contradictory": contradictory,
+        "execution_profile": "contradictory"
+        if len(profiles) > 1
+        else "beside"
+        if profile
+        else "missing",
+        "profile_binds_counts": None
+        if profile is None
+        else profile.calibration_fingerprint == counts.profile.fingerprint,
+    }
+    result, row, error = _fit(counts, profile, cohort, contradictory)
+    test_in_fit = None if result is None else _test_circuits_in_fit(result)
+    if test_in_fit:
+        row["interval_eligible"] = False
+        row["ineligible_reasons"] = [*row["ineligible_reasons"], "held_out_overlap"]
+    run["fit_error"] = error
+    run["test_circuits_in_fit"] = test_in_fit
+    run["layout"] = {
+        "chain": _readout_chain(counts),
+        "executed_mapping": "unknown"
+        if "missing_executed_mapping" in row["ineligible_reasons"]
+        else "verified",
+    }
+    run["row"] = row
+    run["frozen"] = _sensitivity(frozen.get(counts.sha256), run)
+    return run
+
+
+def _fit(
+    counts: MeasuredCounts,
+    profile: nv.Profile | None,
+    cohort: str,
+    contradictory: bool,
+) -> tuple[Comparison | None, dict[str, Any], str | None]:
+    """The fit and the public table row of one run. With no profile, or a fit that fails, the
+    row has the qualification of the counts alone."""
+    error = "no execution profile beside the counts" if profile is None else None
+    if profile is not None:
+        try:
+            result = compare(profile, counts)
+        except NoiseVaultError as exc:
+            error = type(exc).__name__
+        else:
+            table = _table_script().row(
+                counts, result, scheduled_role=cohort, contradictory=contradictory
+            )
+            return result, {key: table[key] for key in ROW_FIELDS}, None
+    qual = qualify_run(counts)
+    reasons = list(qual.ineligible_reasons)
+    for reason in (
+        "missing_calibration_evidence" if profile is None else None,
+        "unknown_cohort" if cohort == "unknown" else None,
+        "contradictory_attempt" if contradictory else None,
+    ):
+        if reason and reason not in reasons:
+            reasons.append(reason)
+    row = dict.fromkeys(ROW_FIELDS)
+    row.update(
+        {
+            "run_at": iso_z(counts.run_at),
+            "date": f"{counts.run_at:%Y-%m-%d}",
+            "source": counts.source,
+            "scheduled_role": cohort,
+            "shots": sum(c.shots for c in counts.circuits),
+            "run_counts": counts.sha256,
+            **{k: v for k, v in qual.to_dict().items() if k in ROW_FIELDS},
+            "interval_eligible": False,
+            "ineligible_reasons": reasons,
+        }
+    )
+    return None, row, error
+
+
+def _test_circuits_in_fit(result: Comparison) -> int:
+    """The number of held-out circuits among the circuits of the fit. A suite fit has none."""
+    if result.fit_on != "train":
+        return 0
+    return sum(1 for c in result.circuits if role(c.name) in HELD_OUT)
+
+
+def _cohort(
+    trial: bool, when: datetime, planned_week: date, device: str | None, chain: str | None
+) -> str:
+    if trial:
+        return "trial"
+    if when < FIRST_WEEK:
+        return "early"
+    slots = {s.key for s in expected_slots()}
+    return "scheduled" if (planned_week, device, chain) in slots else "unknown"
+
+
+def _sensitivity(frozen: Mapping[str, Any] | None, run: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The frozen fit of the run, and the ln of the current factor over the frozen factor."""
+    if frozen is None:
+        return None
+    two = (frozen.get("fits") or {}).get("two_factor") or {}
+    row = run["row"]
+    found: dict[str, Any] = {
+        "chain": frozen.get("chain"),
+        "trial": bool(frozen.get("trial")),
+        "marked": frozen.get("marked"),
+        "cohort": _frozen_cohort(frozen),
+        "cohort_agrees": _frozen_cohort(frozen) == run["cohort"],
+        "chain_agrees": frozen.get("chain") == run["chain"],
+        "p_value": two.get("p_value"),
+    }
+    for axis in ("gates", "readout"):
+        old = (two.get(axis) or {}).get("factor")
+        new = (row.get(axis) or {}).get("factor")
+        found[axis] = old
+        found[f"ln_{axis}_difference"] = (
+            math.log(new / old) if old and new and old > 0 and new > 0 else None
+        )
+    return found
+
+
+def _frozen_cohort(row: Mapping[str, Any]) -> str:
+    if row.get("trial"):
+        return "trial"
+    when = datetime.fromisoformat(str(row["run_at"]).replace("Z", "+00:00"))
+    return "early" if when < FIRST_WEEK else "scheduled"
+
+
+def _frozen_rows(analysis: Mapping[str, Any] | None) -> dict[str, Mapping[str, Any]]:
+    found: dict[str, Mapping[str, Any]] = {}
+    for row in (analysis or {}).get("rows", ()):
+        found.setdefault(row["counts_sha256"], row)
+    return found
+
+
+def _ledger_row(run: Mapping[str, Any]) -> dict[str, Any]:
+    row = run["row"]
+    return {
+        "device": run["device"],
+        "chain": run["chain"],
+        "run_at": run["run_at"],
+        "counts_sha256": run["counts_sha256"],
+        "vendor": "ibm",
+        "scorable": row["held_out"] is not None,
+    }
+
+
+def _name(path: Path) -> tuple[str, str]:
+    """The chain kind and the kind of run of a counts file name, such as ("best", "deep")."""
+    found = COUNTS_NAME.match(path.name)
+    assert found is not None
+    chain, kind = found.groups()
+    return chain, kind
+
+
+def _readout_chain(counts: MeasuredCounts) -> list[int] | None:
+    for circuit in counts.circuits:
+        if circuit.name in ("readout", "readout_1"):
+            return list(circuit.qubits)
+    return None
+
+
+def _planned_week(path: Path) -> date | None:
+    try:
+        return _monday(date.fromisoformat(path.parent.name))
+    except ValueError:
+        return None
+
+
+def _monday(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
+def _table_script() -> ModuleType:
+    name = "build_realism_table"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, TABLE_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def markdown(data: Mapping[str, Any]) -> str:
+    cohorts = data["cohorts"]
+    lines = [
+        "# IBM replay with the current fit",
+        "",
+        f"Generated {data['generated_at']} with noisevault {data['noisevault']}.",
+        f"{len(data['runs'])} runs from {data['files']} files ({data['copies_removed']} copies"
+        f" removed, {len(data['unread'])} not read): {cohorts['scheduled']} scheduled,"
+        f" {cohorts['early']} early, {cohorts['trial']} trial, {cohorts['unknown']} unknown."
+        f" {data['interval_eligible']} runs are eligible for an interval.",
+        "",
+        "| Device | Chain | Cohort | Week | Profile | Gate factor | Readout factor |"
+        " Held-out circuits | Eligible | Reasons |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for run in data["runs"]:
+        row = run["row"]
+        held = row["held_out"]
+        lines.append(
+            f"| {run['device'] or '-'} | {run['chain'] or '-'} | {run['cohort']} | {run['week']} |"
+            f" {run['execution_profile']} | {_factor(row['gates'])} | {_factor(row['readout'])} |"
+            f" {'-' if held is None else held['circuits']} |"
+            f" {'yes' if row['interval_eligible'] else 'no'} |"
+            f" {', '.join(row['ineligible_reasons']) or '-'} |"
+        )
+    joined = [r for r in data["runs"] if r["frozen"] is not None]
+    if data["analysis"] is not None:
+        lines += [
+            "",
+            "## Difference from the frozen fit",
+            "",
+            f"Frozen analysis {data['analysis']}. The value is the ln of the current factor"
+            " over the frozen factor. The frozen analysis does not change.",
+            "",
+            "| Device | Chain | Week | Cohort agrees | ln gates | ln readout |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for run in joined:
+            f = run["frozen"]
+            lines.append(
+                f"| {run['device']} | {run['chain']} | {run['week']} |"
+                f" {'yes' if f['cohort_agrees'] else 'no'} |"
+                f" {_signed(f['ln_gates_difference'])} | {_signed(f['ln_readout_difference'])} |"
+            )
+        if data["frozen_only"]:
+            lines += ["", f"Frozen rows with no replayed run: {len(data['frozen_only'])}."]
+    return "\n".join(lines) + "\n"
+
+
+def _factor(found: Mapping[str, Any] | None) -> str:
+    if not found or found.get("factor") is None:
+        return "-"
+    return f"{found['factor']:.3g}"
+
+
+def _signed(value: float | None) -> str:
+    return "-" if value is None else f"{value:+.4f}"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("root", type=Path, help="the campaign folder")
+    parser.add_argument("--out", type=Path, default=Path("replay"), help="the output folder")
+    parser.add_argument("--analysis", type=Path, help="analysis.json of the frozen study")
+    args = parser.parse_args(argv)
+    if not args.root.is_dir():
+        print(f"error: {args.root} is not a folder", file=sys.stderr)
+        return 2
+    analysis, digest = None, None
+    if args.analysis is not None:
+        raw = args.analysis.read_bytes()
+        analysis, digest = json.loads(raw), "sha256:" + hashlib.sha256(raw).hexdigest()
+    data = replay(args.root, analysis, analysis_sha256=digest)
+    args.out.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, indent=1, allow_nan=False) + "\n"
+    (args.out / "replay.json").write_text(text, encoding="utf-8")
+    (args.out / "replay.md").write_text(markdown(data), encoding="utf-8")
+    print(f"wrote the replay of {len(data['runs'])} runs to {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

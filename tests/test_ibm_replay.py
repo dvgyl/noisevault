@@ -1,0 +1,331 @@
+"""study.ibm_replay: the weekly IBM runs with the current full-input fit."""
+
+from __future__ import annotations
+
+import functools
+import json
+import math
+import shutil
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import noisevault as nv
+from noisevault.compare import compare
+from noisevault.counts import MeasuredCounts, PlannedCircuit, load_counts, simulate
+from noisevault.suite import role, suite
+from study import ibm_replay
+
+DEVICES = ("ibm_kingston", "ibm_fez", "ibm_marrakesh")
+WEEK_1 = date(2026, 11, 16)
+WEEK_2 = date(2026, 11, 23)
+# A small part of the suite keeps each fit fast: 5 train and 3 held-out circuits.
+KEEP = (
+    "readout",
+    "readout_1",
+    "deep_d3_s0",
+    "deep_d3_s1",
+    "pair0_d4_s0",
+    "deep_d3_s2",
+    "deep_d3_f202647",
+    "ghz_chain",
+)
+EVIDENCE = {"execution_calibration_bound": True, "executed_mapping_verified": True}
+CLIENT = "qiskit-ibm-runtime 0.49.0 SamplerV2, qiskit 2.5.2"
+JOB_ID = "d4secretjob0001"
+
+
+def _profile(device: str, when: datetime) -> nv.Profile:
+    profile = nv.Profile.uniform(
+        device,
+        technology="superconducting",
+        num_qubits=4,
+        one_qubit_error=0.002,
+        two_qubit_error=0.02,
+        readout_error=0.02,
+        one_qubit_ns=30,
+        two_qubit_ns=60,
+        connectivity=[(0, 1), (1, 2), (2, 3)],
+    )
+    update = {"vendor": "ibm", "calibrated_at": when}
+    return profile.model_copy(update={"device": profile.device.model_copy(update=update)})
+
+
+@functools.cache
+def _circuits(chain: tuple[int, ...]) -> tuple[PlannedCircuit, ...]:
+    base = _profile("ibm_fez", datetime(2026, 11, 16, tzinfo=UTC))
+    return tuple(c for c in suite(base, list(chain), fresh=202647) if c.name in KEEP)
+
+
+def _save_run(
+    folder: Path,
+    name: str,
+    device: str,
+    run_at: datetime,
+    *,
+    chain: tuple[int, ...] = (0, 1),
+    shots: int = 200,
+    options: dict[str, Any] | None = None,
+    evidence: bool = True,
+    seed: int = 1,
+) -> MeasuredCounts:
+    """Save ``<name>.counts.json`` and its execution profile in ``folder``."""
+    profile = _profile(device, run_at - timedelta(hours=2))
+    found = simulate(profile, _circuits(chain), shots=shots, seed=seed, run_at=run_at)
+    data = found.to_dict()
+    data["source"] = "hardware"
+    data["execution"]["client"] = CLIENT
+    data["execution"]["job_ids"] = [JOB_ID]
+    known = {"default_shots": shots, **(EVIDENCE if evidence else {})}
+    data["execution"]["options"] = known | (options or {})
+    counts = MeasuredCounts.model_validate(data)
+    folder.mkdir(parents=True, exist_ok=True)
+    counts.save(folder / f"{name}.counts.json")
+    profile.save(folder / f"{name}.profile.json")
+    return counts
+
+
+@dataclass
+class Campaign:
+    root: Path
+    data: dict[str, Any]
+    shas: dict[str, str]
+    analysis: dict[str, Any]
+
+
+def _frozen_row(sha: str, run: dict[str, Any], scale: float, chain: str | None = None) -> dict:
+    row = run["row"]
+    return {
+        "counts_sha256": sha,
+        "device": run["device"],
+        "chain": chain or run["chain"],
+        "trial": False,
+        "marked": False,
+        "run_at": run["run_at"],
+        "fits": {
+            "two_factor": {
+                axis: {"factor": row[axis]["factor"] * scale} for axis in ("gates", "readout")
+            }
+            | {"p_value": 0.01}
+        },
+    }
+
+
+@pytest.fixture(scope="module")
+def campaign(tmp_path_factory: pytest.TempPathFactory) -> Campaign:
+    root = tmp_path_factory.mktemp("replay") / "campaign"
+    shas: dict[str, str] = {}
+    start = datetime(2026, 11, 17, 3, tzinfo=UTC)
+    for i, device in enumerate(DEVICES):
+        folder = root / device / WEEK_1.isoformat()
+        for j, chain in enumerate(("best", "median")):
+            evidence = (device, chain) != ("ibm_marrakesh", "median")
+            when = start + timedelta(minutes=10 * i + j)
+            counts = _save_run(
+                folder, f"{chain}-deep", device, when, seed=10 * i + j, evidence=evidence
+            )
+            shas[f"{device}/{chain}"] = counts.sha256
+    fez_1 = root / "ibm_fez" / WEEK_1.isoformat()
+    shas["trial"] = _save_run(
+        fez_1, "best-trial", "ibm_fez", start + timedelta(days=2), seed=40
+    ).sha256
+    shas["early"] = _save_run(
+        root / "ibm_fez" / "2026-11-12",
+        "best-deep",
+        "ibm_fez",
+        datetime(2026, 11, 12, 4, tzinfo=UTC),
+        seed=41,
+    ).sha256
+    fez_2 = root / "ibm_fez" / WEEK_2.isoformat()
+    week_2 = datetime(2026, 11, 24, 3, tzinfo=UTC)
+    shas["week2/best"] = _save_run(fez_2, "best-deep", "ibm_fez", week_2, seed=42).sha256
+    # The negative control: 400 shots of each circuit where the job asked for 1250.
+    shas["short"] = _save_run(
+        fez_2,
+        "median-deep",
+        "ibm_fez",
+        week_2 + timedelta(minutes=1),
+        shots=400,
+        options={"default_shots": 1250},
+        seed=43,
+    ).sha256
+    kingston_2 = root / "ibm_kingston" / WEEK_2.isoformat()
+    shas["no_profile"] = _save_run(kingston_2, "best-deep", "ibm_kingston", week_2, seed=44).sha256
+    (kingston_2 / "best-deep.profile.json").unlink()
+    (fez_1 / "._best-deep.counts.json").write_bytes(b"\0")
+
+    data = ibm_replay.replay(root, as_of=datetime(2026, 12, 1, tzinfo=UTC))
+    by_sha = {r["counts_sha256"]: r for r in data["runs"]}
+    rows = [
+        _frozen_row(shas["ibm_fez/best"], by_sha[shas["ibm_fez/best"]], math.exp(0.1)),
+        _frozen_row(shas["ibm_kingston/best"], by_sha[shas["ibm_kingston/best"]], 1.0, "median"),
+        {
+            "counts_sha256": "sha256:" + "f" * 64,
+            "device": "ibm_fez",
+            "chain": "best",
+            "trial": False,
+            "run_at": "2026-11-12T04:00:00Z",
+        },
+    ]
+    return Campaign(root, data, shas, {"nv_study_analysis": "2", "rows": rows})
+
+
+def _run(campaign: Campaign, key: str) -> dict[str, Any]:
+    sha = campaign.shas[key]
+    (found,) = [r for r in campaign.data["runs"] if r["counts_sha256"] == sha]
+    return found
+
+
+def test_a_complete_week_gives_six_scheduled_runs_with_held_out_scores(campaign: Campaign) -> None:
+    for device in DEVICES:
+        for chain in ("best", "median"):
+            run = _run(campaign, f"{device}/{chain}")
+            assert (run["device"], run["chain"], run["cohort"]) == (device, chain, "scheduled")
+            assert run["planned_week"] == run["week"] == WEEK_1.isoformat()
+            assert run["execution_profile"] == "beside" and run["profile_binds_counts"] is True
+            assert run["test_circuits_in_fit"] == 0
+            assert run["layout"]["chain"] == [0, 1]
+            row = run["row"]
+            assert row["fit_on"] == "train" and row["held_out"]["circuits"] == 3
+            assert row["scheduled_role"] == "scheduled"
+            assert row["run_counts"] == run["counts_sha256"]
+    eligible = _run(campaign, "ibm_fez/best")["row"]
+    assert eligible["interval_eligible"] is True, eligible["ineligible_reasons"]
+    ledger = campaign.data["slot_ledger"]
+    week_1 = [s for s in ledger["slots"] if s["week"] == WEEK_1.isoformat()]
+    assert {s["state"] for s in week_1} == {"complete"} and len(week_1) == 6
+
+
+def test_the_fit_is_the_current_compare_and_holds_no_test_circuit(campaign: Campaign) -> None:
+    folder = campaign.root / "ibm_fez" / WEEK_1.isoformat()
+    counts = load_counts(folder / "best-deep.counts.json")
+    result = compare(nv.load(folder / "best-deep.profile.json"), counts)
+    assert all(role(c.name) == "train" for c in result.circuits)
+    row = _run(campaign, "ibm_fez/best")["row"]
+    assert row["gates"]["factor"] == pytest.approx(result.gates.factor, rel=1e-5)
+    assert row["readout"]["factor"] == pytest.approx(result.readout.factor, rel=1e-5)
+
+
+def test_missing_execution_evidence_is_recorded_and_not_made_eligible(campaign: Campaign) -> None:
+    run = _run(campaign, "ibm_marrakesh/median")
+    assert run["layout"]["executed_mapping"] == "unknown"
+    row = run["row"]
+    assert row["calibration_binding"] == "missing"
+    assert {"calibration_missing", "missing_executed_mapping"} <= set(row["ineligible_reasons"])
+    assert row["interval_eligible"] is False
+
+    lost = _run(campaign, "no_profile")
+    assert lost["execution_profile"] == "missing" and lost["profile_binds_counts"] is None
+    assert lost["device"] == "ibm_kingston" and lost["cohort"] == "scheduled"
+    assert lost["test_circuits_in_fit"] is None
+    row = lost["row"]
+    assert row["gates"] is None and row["held_out"] is None
+    assert {"missing_calibration_evidence", "fit_not_run"} <= set(row["ineligible_reasons"])
+    assert row["interval_eligible"] is False
+
+
+def test_a_shot_shortfall_of_400_of_1250_is_rejected(campaign: Campaign) -> None:
+    row = _run(campaign, "short")["row"]
+    assert "shot_shortfall" in row["ineligible_reasons"]
+    assert row["interval_eligible"] is False
+
+
+def test_early_and_trial_runs_are_separate_from_the_scheduled_runs(campaign: Campaign) -> None:
+    early, trial = _run(campaign, "early"), _run(campaign, "trial")
+    assert early["cohort"] == "early" and early["row"]["scheduled_role"] == "early"
+    assert trial["cohort"] == "trial" and trial["row"]["scheduled_role"] == "trial"
+    assert campaign.data["cohorts"] == {"scheduled": 9, "early": 1, "trial": 1, "unknown": 0}
+    assert early["row"]["interval_eligible"] is False and trial["row"]["interval_eligible"] is False
+    assert campaign.data["slot_ledger"]["runs_outside_slots"] == 0
+
+
+def test_a_slot_with_no_file_is_missing_in_the_ledger(campaign: Campaign) -> None:
+    ledger = campaign.data["slot_ledger"]
+    week_2 = {
+        (s["device"], s["chain"]): s["state"]
+        for s in ledger["slots"]
+        if s["week"] == WEEK_2.isoformat()
+    }
+    assert week_2 == {
+        ("ibm_kingston", "best"): "unscorable",
+        ("ibm_kingston", "median"): "missing",
+        ("ibm_fez", "best"): "complete",
+        ("ibm_fez", "median"): "complete",
+        ("ibm_marrakesh", "best"): "missing",
+        ("ibm_marrakesh", "median"): "missing",
+    }
+    # The week of 2026-11-30 holds as_of, and 5 weeks follow it.
+    assert ledger["states"]["registered"]["pending"] == 6
+    assert ledger["states"]["registered"]["future"] == 30
+
+
+def test_copies_of_a_file_give_the_same_run(campaign: Campaign, tmp_path: Path) -> None:
+    source = campaign.root / "ibm_fez" / WEEK_1.isoformat()
+    root = tmp_path / "campaign"
+    folder = root / "ibm_fez" / WEEK_1.isoformat()
+    folder.mkdir(parents=True)
+    for name in ("best-deep.counts.json", "best-deep.profile.json"):
+        shutil.copy(source / name, folder / name)
+    counts = load_counts(folder / "best-deep.counts.json")
+    counts.save(folder / "best-deep.counts.json.gz")
+    (root / "copies").mkdir()
+    shutil.copy(source / "best-deep.counts.json", root / "copies" / "best-deep.counts.json")
+
+    data = ibm_replay.replay(root, as_of=datetime(2026, 12, 1, tzinfo=UTC))
+
+    (run,) = data["runs"]
+    assert data["files"] == 3 and data["copies_removed"] == 2 and run["copies"] == 3
+    original = _run(campaign, "ibm_fez/best")
+    assert run["contradictory"] is False
+    assert {k: v for k, v in run.items() if k != "copies"} == {
+        k: v for k, v in original.items() if k != "copies"
+    }
+
+
+def test_the_join_with_the_frozen_analysis_gives_the_difference_of_the_fits(
+    campaign: Campaign,
+) -> None:
+    data = ibm_replay.replay(
+        campaign.root,
+        campaign.analysis,
+        analysis_sha256="sha256:" + "a" * 64,
+        as_of=datetime(2026, 12, 1, tzinfo=UTC),
+    )
+    by_sha = {r["counts_sha256"]: r for r in data["runs"]}
+    fez = by_sha[campaign.shas["ibm_fez/best"]]["frozen"]
+    assert fez["cohort_agrees"] and fez["chain_agrees"]
+    assert fez["ln_gates_difference"] == pytest.approx(-0.1)
+    assert fez["ln_readout_difference"] == pytest.approx(-0.1)
+    kingston = by_sha[campaign.shas["ibm_kingston/best"]]["frozen"]
+    assert kingston["chain_agrees"] is False
+    assert kingston["ln_gates_difference"] == pytest.approx(0.0)
+    assert by_sha[campaign.shas["early"]]["frozen"] is None
+    assert data["frozen_only"] == ["sha256:" + "f" * 64]
+    assert campaign.analysis["rows"][0]["fits"]["two_factor"]["p_value"] == 0.01
+    text = ibm_replay.markdown(data)
+    assert "## Difference from the frozen fit" in text
+    assert "| ibm_fez | best | 2026-11-16 | yes | -0.1000 | -0.1000 |" in text
+    assert "Frozen rows with no replayed run: 1." in text
+
+
+def test_main_writes_public_output_with_no_path_job_id_or_counts(
+    campaign: Campaign, tmp_path: Path
+) -> None:
+    analysis = tmp_path / "analysis.json"
+    analysis.write_text(json.dumps(campaign.analysis))
+    out = tmp_path / "out"
+    assert (
+        ibm_replay.main([str(campaign.root), "--out", str(out), "--analysis", str(analysis)]) == 0
+    )
+    text = (out / "replay.json").read_text() + (out / "replay.md").read_text()
+    data = json.loads((out / "replay.json").read_text())
+    assert data["analysis"].startswith("sha256:")
+    assert JOB_ID not in text and "job_ids" not in text
+    assert str(campaign.root) not in text and str(tmp_path) not in text
+    assert ".counts.json" not in text and ".profile.json" not in text
+    for run in data["runs"]:
+        assert set(run["row"]) == set(ibm_replay.ROW_FIELDS)
+        assert "counts" not in run and "circuits" not in run["row"]
