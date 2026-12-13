@@ -459,11 +459,11 @@ def test_the_site_status_reads_the_counts_of_the_written_table(
     assert saved["summary"] == positive.table["summary"]
     assert "| qualified |" in (tmp_path / "table.md").read_text(encoding="utf-8")
     build_site = _load_script("build_site")
-    status = getattr(build_site, "realism_status", None)
-    if status is None:
-        pytest.skip("scripts/build_site.py has no realism_status(table) reader yet")
-    shown = status(saved)
-    assert (shown["count_1_vendors"], shown["count_2_vendors"]) == (1, 1)
+    shown = build_site.hardware_status(saved)
+    assert (len(shown["count1"]), len(shown["count2"])) == (1, 1)
+    assert shown["weekly"] == 1 and shown["qualified"] == 1
+    rendered = build_site.status_html(shown)
+    assert "Count 1" in rendered and "Count 2" in rendered and "1 of them qualify" in rendered
 
 
 # Negative controls: each removes one fact of the positive control -------------------------

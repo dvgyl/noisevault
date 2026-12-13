@@ -4,6 +4,7 @@ import ast
 import html
 import importlib.util
 import io
+import json
 import os
 import re
 import shlex
@@ -138,8 +139,8 @@ def unversioned(text: str) -> str:
 def find_shown(output: str, shown: str, start: int) -> int:
     """Where the first match of ``shown`` at or after ``start`` ends in ``output``, or -1.
 
-    A shown dict matches an output line holding an equal dict in any order: for the same seed,
-    Aer returns the same counts on Linux and macOS but in a different order.
+    A shown dict matches an output line that holds an equal dict in any order.
+    For the same seed, Aer returns the same counts on Linux and macOS in a different order.
     """
     found = output.find(shown, start)
     if found >= 0:
@@ -164,6 +165,27 @@ def test_relative_link_resolves(target: str) -> None:
         assert file.suffix == ".md", f"{target}: anchors are checked only in Markdown files"
         found = anchors(file.read_text(encoding="utf-8"))
         assert anchor in found, f"{target}: no heading with id {anchor!r} in {file.name}"
+
+
+def test_the_hardware_paragraph_gives_the_numbers_of_the_realism_table() -> None:
+    table = json.loads((ROOT / "docs" / "realism" / "table.json").read_text(encoding="utf-8"))
+    early, summary = table["early_rows"], table["summary"]
+    dates = sorted(r["date"] for r in early)
+    vendors = {r["vendor"] for r in early}
+    assert vendors == {"ibm"}, "README.md names the early runs as IBM runs"
+    devices = len({r["device"] for r in early})
+    prose = " ".join(TEXT.split())
+    assert (
+        f"lists {len(early)} early hardware runs on {devices} IBM devices"
+        f" from {dates[0]} to {dates[-1]}"
+    ) in prose
+    count_1, count_2 = summary["count_1_vendors"], summary["count_2_vendors"]
+
+    def vendors_text(count: int) -> str:
+        return f"{count} vendor" if count == 1 else f"{count} vendors"
+
+    assert f"Count 1 is {vendors_text(count_1)} and Count 2 is {vendors_text(count_2)}" in prose
+    assert not table["rows"], "the realism table has weekly rows; update README.md to show them"
 
 
 # bundled-profiles table ---------------------------------------------------------------------

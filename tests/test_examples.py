@@ -14,21 +14,26 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from conftest import close_text
 from typer.testing import CliRunner
 
 import noisevault as nv
 from noisevault.channels import ChannelSpec, pauli_kraus, superoperator
 from noisevault.cli import app
+from noisevault.counts import load_counts, plan, simulate
 from noisevault.diff import METRICS
+from noisevault.suite import role, suite
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
@@ -49,7 +54,13 @@ LOCAL_EXAMPLES = {
     "qec_surface_code.py": "d=5: logical error",
     "neutral_atom_erasure.py": "logical error, heralds used:",
 }
-OTHER_EXAMPLES = {"compare_devices.py", "drift.py", "mitigation_zne.py", "mitiq_zne_pec.py"}
+OTHER_EXAMPLES = {
+    "compare_devices.py",
+    "drift.py",
+    "mitigation_zne.py",
+    "mitiq_zne_pec.py",
+    "workshop_check.py",
+}
 
 FENCE = re.compile(r"^```(\w*)[^\n]*\n(.*?)^```", re.S | re.M)
 NOT_RUN = re.compile(r"<!--\s*not-run:[^>]*-->\s*$")
@@ -172,6 +183,111 @@ def test_mitiq_zne_pec_says_how_to_install_mitiq(tmp_path: Path) -> None:
     skip_if_optional_missing(result)
     assert result.returncode == 1
     assert "pip install mitiq" in result.stdout
+
+
+# The workshop kit: the check script and the two counts files that it reads from its own folder.
+KIT = (
+    "workshop_check.py",
+    "kingston-simulated.counts.json",
+    "kingston-suite-simulated.counts.json",
+)
+FRAMEWORK_MODULES = ("qiskit", "qiskit_aer", "cirq", "pennylane", "stim")
+KIT_RUN = """
+import runpy, sys
+runpy.run_path(sys.argv[1], run_name="__main__")
+loaded = sorted({m.split(".")[0] for m in sys.modules} & set(sys.argv[2:]))
+print(f"framework modules loaded: {loaded}")
+"""
+
+
+def _kit(folder: Path) -> Path:
+    for name in KIT:
+        shutil.copy(EXAMPLES / name, folder / name)
+    return folder / KIT[0]
+
+
+@pytest.fixture(scope="module")
+def kit_run(tmp_path_factory: pytest.TempPathFactory) -> subprocess.CompletedProcess:
+    """The kit copied to a new folder and run from another folder, away from the repository."""
+    script = _kit(tmp_path_factory.mktemp("kit"))
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    return run(elsewhere, "-c", KIT_RUN, str(script), *FRAMEWORK_MODULES)
+
+
+def test_the_workshop_kit_runs_alone_with_the_core_package(
+    kit_run: subprocess.CompletedProcess,
+) -> None:
+    assert kit_run.returncode == 0, kit_run.stderr[-3000:]
+    assert "workshop check passed" in kit_run.stdout
+    assert "framework modules loaded: []" in kit_run.stdout, kit_run.stdout[-500:]
+
+
+def test_the_workshop_page_shows_what_the_kit_prints(kit_run: subprocess.CompletedProcess) -> None:
+    page = (DOCS / "workshop.md").read_text(encoding="utf-8")
+    shown = page.split("```text\n$ python workshop_check.py\n", 1)[1].split("\n```", 1)[0]
+    printed = kit_run.stdout.split("framework modules loaded", 1)[0]
+
+    def steady(text: str) -> str:
+        # The versions of Python and NumPy differ between computers.
+        return "\n".join(line for line in text.splitlines() if not line.startswith("  python "))
+
+    assert close_text(steady(shown), steady(printed)), printed
+
+
+def test_the_workshop_kit_refuses_a_changed_counts_file(tmp_path: Path) -> None:
+    script = _kit(tmp_path)
+    path = tmp_path / "kingston-suite-simulated.counts.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    counts = data["circuits"][0]["counts"]
+    first, second = list(counts)[:2]
+    counts[first], counts[second] = counts[second], counts[first]
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    result = run(tmp_path, str(script))
+
+    assert result.returncode != 0
+    assert "kingston-suite-simulated.counts.json has the digest" in result.stderr
+    assert "workshop check passed" not in result.stdout
+
+
+def _example_run(circuits: list[Any]) -> Any:
+    """The simulation that made the example counts, as docs/first-score.md and docs/workshop.md
+    rebuild it. It uses 1.8 times the gate errors and 1.3 times the readout errors of
+    ibm_kingston@2026-04-15."""
+    truth = {"gates": {"factor": 1.8}, "readout": {"factor": 1.3}}
+    device = nv.load("ibm_kingston@2026-04-15").model_copy(update={"unmodeled_error": truth})
+    run_at = datetime(2026, 4, 16, 9, 30, tzinfo=UTC)
+    return simulate(device, circuits, shots=4000, seed=1, run_at=run_at)
+
+
+def test_the_docs_rebuild_the_counts_of_both_example_files() -> None:
+    base = nv.load("ibm_kingston@2026-04-15")
+    names = {"readout", "readout_1", "deep_d24_s0", "deep_d24_s2", "ghz_chain", "mirror"}
+    names.add("single_qubit")
+    for file, circuits in (
+        ("kingston-simulated.counts.json", list(plan(base))),
+        ("kingston-suite-simulated.counts.json", [c for c in suite(base) if c.name in names]),
+    ):
+        saved = load_counts(EXAMPLES / file)
+        rebuilt = _example_run(circuits)
+        assert rebuilt.circuits == saved.circuits, file
+        assert (rebuilt.profile, rebuilt.run_at) == (saved.profile, saved.run_at), file
+    roles = {role(c.name) for c in load_counts(EXAMPLES / KIT[2]).circuits}
+    assert roles == {"train", "test_near", "test_far"}
+
+
+def test_the_first_score_page_shows_the_suite_split_of_a_current_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    page = (DOCS / "first-score.md").read_text(encoding="utf-8")
+    marker = "```text\n$ nv compare ibm_kingston@2026-04-15 kingston-suite-simulated.counts.json\n"
+    shown = page.split(marker, 1)[1].split("\n```", 1)[0]
+    shutil.copy(EXAMPLES / KIT[2], tmp_path)
+    monkeypatch.chdir(tmp_path)
+    command = marker.split("$ nv ", 1)[1].split()
+    result = CliRunner().invoke(app, command, env={"COLUMNS": "80"})
+    assert result.exit_code == 0, result.output
+    assert close_text(shown, result.stdout.rstrip("\n")), result.stdout
 
 
 def _functions(example: str, *names: str) -> dict[str, Any]:

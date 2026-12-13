@@ -1532,8 +1532,9 @@ html:not(.js) .tabs {
       <div class="band-head">
         <div class="band-head-inner">
           <h2 id="h-compare">Score a profile against a device</h2>
-          <p>A profile is a model of the hardware, so it helps to know how far it is from the real thing. <code>nv compare</code> takes counts measured on a device and fits two factors, one for the gate errors and one for the readout errors. A factor of 1 means the errors in the profile already fit the counts, and each factor comes with a 95% interval.</p>
-          <p>In this example the counts come from a simulation with known factors, and both intervals contain the true values.</p>
+          <p>A profile is a model of the hardware, so it helps to know how far it is from the real thing. <code>nv compare</code> takes counts measured on a device and fits two factors, one for the gate errors and one for the readout errors. Each factor comes with a 95% interval, and a fit test checks whether the two factors explain every circuit. A factor of 1 leaves the errors of the profile unchanged, but it does not show that the profile is accurate.</p>
+          <p><strong>Simulation.</strong> In this example the counts come from a simulation with known factors, and both intervals contain the true values.</p>
+          <p id="hardware-status">__HARDWARE__</p>
         </div>
       </div>
 
@@ -1668,7 +1669,8 @@ html:not(.js) .tabs {
                 <pre>from qiskit import QuantumCircuit, transpile
 import noisevault as nv
 
-sim = nv.load("ibm_fez").to_qiskit()
+profile = nv.load("ibm_fez@2025-02-26", expect="nv:06404cefa54f")
+sim = profile.to_qiskit()
 
 ghz = QuantumCircuit(3)
 ghz.h(0)
@@ -1677,7 +1679,7 @@ ghz.cx(1, 2)
 ghz.measure_all()
 
 compiled = transpile(ghz, sim, seed_transpiler=1)
-counts = sim.run(compiled, seed_simulator=1).result().get_counts()
+counts = sim.run(compiled, shots=1024, seed_simulator=1).result().get_counts()
 print(counts)</pre>
               </div>
             </div>
@@ -1722,7 +1724,7 @@ print(counts)</pre>
             <dd>The readout errors of different qubits depend on each other.</dd>
           </div>
         </dl>
-        <p class="limits-foot">No profile has been scored against counts from a real device yet. The <a href="https://github.com/dvgyl/noisevault/blob/main/docs/limitations.md">limitations page</a> gives the full list.</p>
+        <p class="limits-foot">The <a href="https://github.com/dvgyl/noisevault/blob/main/docs/limitations.md">limitations page</a> gives the full list, and the <a href="https://github.com/dvgyl/noisevault/blob/main/docs/realism/table.md">realism table</a> shows how far profiles sit from real devices.</p>
       </div>
     </div>
   </section>
@@ -3499,7 +3501,8 @@ const DATA = __DATA__;
       cmd: `from qiskit import QuantumCircuit, transpile
 import noisevault as nv
 
-sim = nv.load("ibm_fez").to_qiskit()
+profile = nv.load("ibm_fez@2025-02-26", expect="nv:06404cefa54f")
+sim = profile.to_qiskit()
 
 ghz = QuantumCircuit(3)
 ghz.h(0)
@@ -3508,7 +3511,7 @@ ghz.cx(1, 2)
 ghz.measure_all()
 
 compiled = transpile(ghz, sim, seed_transpiler=1)
-counts = sim.run(compiled, seed_simulator=1).result().get_counts()
+counts = sim.run(compiled, shots=1024, seed_simulator=1).result().get_counts()
 print(counts)`,
       out: [DATA.quickstartCounts],
     },

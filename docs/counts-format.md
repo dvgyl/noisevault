@@ -74,6 +74,29 @@ NoiseVault classifies every run along independent dimensions in `noisevault.qual
 
 Simulated runs (`source: "simulated"`) always run full intervals and p-values normally.
 
+Amazon Braket hardware runs have no Class B route yet.
+A Braket hardware run that rebuilds any counts from probabilities is Class C, for a single task and for a program set.
+Its `ineligible_reasons` hold `class_b_unsupported_for_route` and `class_c_origin`.
+
+### Qualification fields
+
+`qualify_run(counts)` returns a `Qualification` with these fields.
+
+| Field | Content |
+| --- | --- |
+| `count_origin`, `evidence_class`, `route`, `device_type` | Where the counts come from and how far they permit inference. |
+| `calibration_binding` | `bound`, `transition`, `inconclusive`, or `missing`. |
+| `completion` | `complete`, `partial`, or `failed`. The most restrictive status of the counts and the attempt record wins. |
+| `split_valid`, `interval_eligible` | Whether the held-out split is valid and whether the run can qualify for an interval. |
+| `ineligible_reasons` | Every reason code that blocks a qualification. |
+| `factors_identified` | `None` before a fit runs, `True` when the fit identifies both factors, `False` otherwise. |
+
+Before a fit, `ineligible_reasons` holds `fit_not_run` and `interval_eligible` is false.
+`nv compare` calls `finalize_qualification` after it scores the held-out circuits.
+That function takes `factors_identified` and `held_out_scored`, the number of distinct held-out programs that the comparison scored (`HeldOutSummary.circuits_scored`).
+It removes `fit_not_run` and adds `factor_not_identified`, `held_out_overlap`, `held_out_not_scored`, or `held_out_below_min` when they apply.
+A qualification that a caller supplies can only make the derived qualification more restrictive.
+
 ## Circuits
 
 | Field | Content |
@@ -183,6 +206,35 @@ The Braket SDK writes raw AWS results to your default `amazon-braket-<region>-<a
 `counts.sha256` is `sha256:` followed by the SHA-256 digest of canonical JSON (sorted keys, no whitespace, `clbit0_left` bit order, zero counts dropped).
 Identical runs therefore hash identically regardless of input bit order.
 `counts.save(path)` writes deterministic JSON or zero-timestamp `.json.gz`.
+
+## Lineage of a split or a selection
+
+`MeasuredCounts.split(fraction, seed)` and `MeasuredCounts.select(names)` record their parent in `execution.options["lineage"]`.
+The original acquisition fields stay unchanged.
+
+```json
+{
+  "root_counts_sha256": "sha256:b1b70f9026116b40864b8b74b97b707986c1ce9cc73523828e926e3a6e5923c5",
+  "parent_counts_sha256": "sha256:b1b70f9026116b40864b8b74b97b707986c1ce9cc73523828e926e3a6e5923c5",
+  "op": "split",
+  "program_hashes": {"mirror": "sha256:dcb9d315880c...", "readout": "sha256:531a5d0a0db6..."},
+  "split_id": "sha256:e7c113e58c487d93d5f190fcfb77f6093a2dd6f568cbab4b42653753d56dd8cd",
+  "fraction": 0.5,
+  "seed": 1,
+  "algorithm": "multivariate_hypergeometric_v1",
+  "partition": "second"
+}
+```
+
+- **`root_counts_sha256`.** The first ancestor that is not a split or a selection. A chain of calls keeps the same root.
+- **`program_hashes`.** The physical program hash of each kept circuit. It covers the qubits, the measured qubits, and the operations, and ignores the circuit name and the counts.
+- **`split_id` and `partition`.** A split only. The two halves of one split share `split_id` and have the partitions `first` and `second`.
+- **`selected_circuits`.** A selection only. The kept circuit names in order.
+
+`is_analytical_subset(counts)` is true for a file with a lineage record.
+The realism table never counts such a file as a new acquisition, and a hardware subset gets the reason `analytical_subset`.
+A fitted profile keeps the root, the split, and the fitted programs in its fit record ([Profile format](profile-format.md#unmodeled-error)).
+`nv score` uses that record to detect a score on the training shots.
 
 ## Errors
 

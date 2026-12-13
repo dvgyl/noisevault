@@ -51,7 +51,7 @@ print(report.summary())
 # ...
 # calibration: too few events, ...
 # ...
-#   bit score: device is better by ...
+#   bit score: mean difference ...
 ```
 
 Sample output (exact numbers depend on Stim version and CPU SIMD width).
@@ -61,20 +61,21 @@ wide circuits: clifford_n20_d5, 4000 shots, forecasts from 200000 samples
 measured: 5.042 events per shot, no event in 0.045 of the shots
 
 model        events  ratio  no event  bit score  count score
-device        4.989   0.99     0.046  -11.17801     -2.43872
-calibration   3.109   0.62     0.171  -11.80315     -2.69735
+device        5.010   0.99     0.045  -11.17772     -2.43874
+calibration   3.100   0.61     0.171  -11.81011     -2.69925
 
 device: 0.99 times the measured number of events, no proved difference
-calibration: too few events, 0.62 times the measured number (z = -48.0)
-  largest differences, forecast against measured: q3 0.190 against 0.311, q6
-    0.175 against 0.290, q17 0.165 against 0.274
+calibration: too few events, 0.61 times the measured number (z = -48.3)
+  largest differences, forecast against measured: q3 0.189 against 0.311, q6
+    0.175 against 0.290, q12 0.140 against 0.244
 
 calibration against device:
-  bit score: device is better by 0.62514 per shot than calibration
-    (z = 22.78, p = 7.1e-115)
+  bit score: mean difference 0.63239 per shot, device higher
+    (approximate normal diagnostic z = 22.69, p = 6.1e-114); no winner, the
+    normal approximation alone cannot decide
   count score: no verdict, because a forecast has fewer than 100 samples of a
     number of events that the measured shots show; use more samples
-    (z = 22.94, p = 1.7e-116)
+    (approximate normal diagnostic z = 22.77, p = 8.8e-115)
 ```
 
 `score_wide` accepts one profile, a list, or a name-to-profile dict, optional `circuits=`, and `samples=` (default `1,000,000`).
@@ -120,7 +121,7 @@ print(report.summary())
 # ...
 # calibration: too few events, ...
 # ...
-#   bit score: device is better by ...
+#   bit score: mean difference ...
 ```
 
 `score_detectors` labels each detector `D<index>` (with coordinates in `to_dict()`) and expects detection events without observables.
@@ -133,7 +134,7 @@ Per-model diagnostics follow the table.
 
 - **Event-count verdict.** Reports `too few events`, `too many events`, or `no proved difference` at the 5% level using the distribution-free empirical Bernstein bound (Maurer and Pontil, 2009).
 - **Largest per-bit gaps.** Lists up to three bits whose firing rate differs significantly under Fisher's exact test with Bonferroni correction across all bits.
-- **Paired tests.** Compares the best profile against every other profile, adding both forecasts' sampling variance to the shot variance. `bit score` decides `better`. Either rule gives no verdict if a forecast has under 100 samples for an observed state or count, or if sampling variance exceeds shot variance.
+- **Paired tests.** Compares the best profile against every other profile, adding both forecasts' sampling variance to the shot variance. Each rule gives the mean difference and an approximate normal diagnostic, and no rule names a winner. Either rule gives no verdict if a forecast has under 100 samples for an observed state or count, or if sampling variance exceeds shot variance.
 
 `report.to_dict()` returns keys `kind`, `counts`, `circuits`, `shots`, `level`, `measured`, `models`, `paired`, and `bits`, including `events_sampled`, `events_margin`, and `events_verdict` (`"too few"`, `"too many"`, or `null`).
 

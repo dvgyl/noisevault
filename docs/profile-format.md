@@ -81,6 +81,8 @@ Use canonical registry names in `gates` so every framework export recognizes eac
 - Non-unitaries `measure`, `reset`, and `delay`.
 
 Here `zz` is `exp(-i pi/4 ZZ)`, `ms` is IonQ's two-phase Molmer-Sorensen gate, and `r(theta, phi)` is an XY-plane rotation.
+The profile gate `zz` has this one fixed angle, as in the bundled Quantinuum profiles.
+IonQ and Amazon Braket use the name `zz` for a ZZ rotation with any angle, so their importers store that gate as `rzz`.
 `cxswap`, `swapcx`, and `czswap` match Stim's composite gates.
 Custom gate names such as `sycamore` are allowed if their definition specifies `qubits` for arity.
 Qiskit omits unknown custom gates with a report note, while other exports apply them only when a circuit matches that name.
@@ -122,6 +124,23 @@ Lookup of gate `G` on `(a, b)` checks a record on `(a, b)` first, then a record 
 When no record matches, lookup falls back to `gates` if connectivity permits `(a, b)`.
 Every lookup resolves to `ideal` (`virtual: true`, plus Z-family gates when `rz` is virtual), `calibrated`, `uncalibrated`, or `disabled` (which raises `DisabledGateError`).
 
+### Error limits of a gate
+
+For a gate on `n` qubits, let `d = 2^n`.
+Two limits of the average infidelity matter.
+
+| Limit | Formula | 1 qubit | 2 qubits |
+| --- | --- | --- | --- |
+| Full depolarization | `(d - 1) / d` | `0.5` | `0.75` |
+| Largest physical value | `d / (d + 1)` | `0.667` | `0.80` |
+
+A value between the two limits is physical, but the gate is at or past full depolarization.
+`unmodeled_error` cannot scale such a gate.
+`Profile.unusable_qubits()` names a qubit when each of its non-virtual 1-qubit gates has `disabled: true` or an error in that range.
+The Amazon Braket importer disables a gate at or past full depolarization.
+The IBM importers and the upgrade of a 0.1 file disable a gate only at or above `d / (d + 1)`.
+So a 2-qubit error of `0.76` stays enabled from IBM and becomes disabled from Braket.
+
 ## Qubits, readout, preparation, and idle
 
 Device-wide defaults sit in `readout`, `prep`, and `idle`, and entries in `qubits` override them per qubit index.
@@ -134,6 +153,16 @@ It may also carry `label`, 2D `coords` (used by Cirq `GridQubit` and Stim `layou
 
 Saved files always write canonical units `duration_ns`, `t1_us`, and `t2_us`.
 Hand-written input files also accept `ns`, `us`, `ms`, and `s` unit suffixes (`duration_us`, `t2_s`, and similar), provided no field specifies two units at once.
+
+A Qiskit `Target` uses seconds.
+`to_qiskit()` multiplies `t1_us` and `t2_us` by `1e-6` and `duration_ns` by `1e-9`.
+On qubit 0 of `ibm_fez@2025-02-26`, a T1 of `48.8` microseconds becomes `4.88e-05` in `target.qubit_properties[0].t1`, and the `24` ns `sx` duration becomes `2.4e-08`.
+
+A `Target` also holds one scalar error for `measure`, so it cannot keep both readout directions.
+`to_qiskit()` writes the mean `(p1_given_0 + p0_given_1) / 2` there, and the Aer readout error keeps both directions.
+On the same qubit, `0.00537` and `0.01758` give `0.01147`.
+A tool that reads only the `Target` loses the asymmetry.
+An importer that receives one symmetric readout value stores it as `error`, and no export can recover the two directions from it.
 
 ## Effects
 
@@ -170,6 +199,20 @@ Fitted blocks written by `nv compare -o` also include confidence intervals and a
 | `gates`, `readout` | Each holds `factor >= 0`, plus `low`, `high`, and optional `bound` (`"lower"` or `"upper"`) on fitted profiles. |
 | `fit` | Holds `counts` (`sha256:...`), `source`, `qubits`, `run_at`, `calibration` (64-hex uncorrected fingerprint), `p_value`, and `impossible_shots`. |
 
+A fit record can also hold five optional lineage fields.
+A saved file leaves out each one that has no value.
+`qubits` lists the qubits of the fitted circuits only.
+
+| Field | Content |
+| --- | --- |
+| `root_counts` | The `sha256` of the original run when the fit used a split or a selection, or of the fitted run itself. |
+| `split_id` | The `split_id` of the lineage record when the fit used one half of a split. |
+| `split_partition` | `first` or `second`, the half of the split that the fit used. |
+| `fit_circuits` | The names of the fitted circuits, in order. |
+| `fit_programs` | The physical program hash of each fitted circuit. |
+
+`nv score` uses these fields to detect a score on shots that the fit saw ([Counts format](counts-format.md#lineage-of-a-split-or-a-selection)).
+
 A factor `s` raises each Pauli fidelity `f` to `f^s` and each readout confusion matrix `M` to `M^s`.
 This preserves the `p1_given_0` to `p0_given_1` ratio and keeps every channel physical at every scale.
 For small errors, `factor = 2` roughly doubles the error rate.
@@ -205,8 +248,14 @@ Each vendor's hardware maps cleanly onto Profile 1.x native gates and compiler b
 | Rigetti | Aspen, Ankaa, Cepheus | `superconducting` | Tunable transmon | Octagonal or square grid | `rz` (virtual), `rx`, `cz`, `iswap` | `rz`, `rx`, `cz`, `iswap` |
 | Google | Sycamore, Willow | `superconducting` | Tunable transmon | 2D grid with `coords` | `rz` (virtual), `r`, `sqrt_iswap`, `sycamore` | `rz`, `r` (`PhasedXZ`), `sqrt_iswap` |
 | Quantinuum | H1, H2, Reimei | `trapped_ion` | Yb-171 QCCD ion | `all_to_all` | `rz` (virtual), `r`, `zz` | `rz`, `r` (`U1q`), `zz` (`RZZ(pi/2)`) |
-| IonQ | Forte, Aria | `trapped_ion` | Yb-171 chain | `all_to_all` | `rz` (virtual), `r`, `zz` or `ms` | `rz`, `r` (`gpi`/`gpi2`), `zz` or `ms` |
+| IonQ | Forte, Aria | `trapped_ion` | Yb-171 chain | `all_to_all` | `rz` (virtual), `r`, `rzz` or `ms` | `rz`, `r` (`gpi`/`gpi2`), `rzz` (IonQ `zz`) or `ms` |
 | AQT | IBEX-Q1 | `trapped_ion` | Ca-40 linear trap | `all_to_all` | `rz` (virtual), `r`, `rxx` | `rz`, `r` (`prx`), `rxx` (`ms`) |
+
+A profile native gate is an operation that the calibration describes, with an error and a duration.
+A compiler basis gate is a gate that a compiler can target, such as `profile.to_qiskit().target.operation_names`.
+The two lists can differ.
+An export can rename a native, as when the profile gate `zz` becomes the Qiskit gate `rzz` at the angle `pi/2`.
+A listed native also does not prove that a vendor compiler targets it on every locus.
 
 ## Vendor field cross-reference and UCC mapping
 
@@ -223,7 +272,7 @@ This table maps native calibration fields across vendors and shows how Profile 1
 | 1Q `avg_infidelity` | `sx`, `x` `gate_error` | `1 - singleQubitFidelity` or IonQ `provider.fidelity.1Q.mean` | `1 - metrics.rb.prx...fidelity` | `1 - randomized_benchmark_1q.fRB` | `1 - fidelity.1q.mean` | `1 - singleQubitFidelity` | `target[name][(q,)].error` |
 | 2Q `avg_infidelity` | `cz`, `ecr` `gate_error` | `1 - twoQubitGateFidelity` (skipping `Two_Qubit_Clifford`) | `1 - metrics.irb.cz...fidelity` | `1 - fCZ` or `1 - fISWAP` | `1 - fidelity.2q.mean` | `1 - twoQubitGateFidelity` | `target[name][(a,b)].error` |
 | `duration_ns` | `gate_length`, `readout_length` | v3 gate and `activeResetDuration` | `gates...duration` | Not in ISA | `timing.t1q`, `t2q`, `readout`, `reset` | v3 gate durations | `target[name][qargs].duration` |
-| `disabled` | `operational == 0` or error `>= d/(d+1)` | Error `>= d/(d+1)` or Rigetti `(0.5, stderr 1.0)` | Missing from DQA or fidelity `<= 1/(d+1)` | Missing sites or `(0.5, error 1.0)` | None | Sparse v3 keeps unnamed qubits active | Omitted from `Target` loci |
+| `disabled` | `operational == 0` or error `>= d/(d+1)` | Error `>= (d-1)/d` (full depolarization) or Rigetti `(0.5, stderr 1.0)` | Missing from DQA or fidelity `<= 1/(d+1)` | Missing sites or `(0.5, error 1.0)` | None | Sparse v3 keeps unnamed qubits active | Omitted from `Target` loci |
 
 Profile 1.x also records fields that simple device TOML sketches omit, including explicit units, calibration timestamps, source hashes, licenses, and physics fingerprints.
 For full importer rules, see [Data sources](data-sources.md).
@@ -399,6 +448,28 @@ sim = profile.to_qiskit()
 print(profile.id, profile.short_fingerprint, sorted(sim.target.operation_names))
 # example_demo_ions nv:ea5ca88add32 ['delay', 'measure', 'r', 'reset', 'rz', 'rzz']
 ```
+
+## Compatibility of versions
+
+Backward reading means that this NoiseVault reads a file from an older writer.
+Forward reading means that an older NoiseVault reads a file from this writer.
+Each reader rejects unknown keys, so an additive field can still break forward reading.
+
+| File | This NoiseVault | NoiseVault 0.5.0 | NoiseVault 0.4.0 |
+| --- | --- | --- | --- |
+| Profile 0.1 | Reads it and upgrades it in memory | Reads it and upgrades it in memory | Reads it and upgrades it in memory |
+| Profile 1.0 without a fit record | Reads it | Reads it | Reads it |
+| Profile 1.0 with a fit record of seven fields | Reads it | Reads it | Reads it |
+| Profile 1.0 with lineage fields in the fit record | Reads it | Rejects it | Rejects it |
+| Counts 1.0 | Reads it | Reads it | Reads it |
+| Counts 1.1 (`measured`) | Reads it | Reads it | Rejects it |
+| Counts with `execution.options["lineage"]` | Reads it | Reads it | Reads it |
+
+`nv compare -o` and `fitted_profile()` in this version always write `root_counts`, `fit_circuits`, and `fit_programs`.
+So NoiseVault 0.5.0 cannot load a profile that this version fits.
+To share a fitted profile with an older reader, delete the five lineage fields from `unmodeled_error.fit`.
+The fingerprint then changes.
+`nv score` then detects reuse only on the exact training file, and it warns that the overlap is unknown on other counts of the same calibration.
 
 ## Files in format 0.1
 

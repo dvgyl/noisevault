@@ -1,27 +1,54 @@
 """The website builds from the bundled profiles, and its numbers match their sources."""
 
+import copy
+import importlib.util
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
 
 import noisevault as nv
 
 ROOT = Path(__file__).resolve().parents[1]
+REALISM = json.loads((ROOT / "docs" / "realism" / "table.json").read_text(encoding="utf-8"))
+
+
+def script(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+SITE = script("build_site")
+TABLES = script("build_realism_table")
+
+
+def build(out: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    run = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "build_site.py"), "--out", str(out), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert run.returncode == 0, run.stderr
+    return (out / "index.html").read_text()
 
 
 def test_site_builds_with_every_placeholder_filled(tmp_path):
-    run = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "build_site.py"), "--out", str(tmp_path)],
-        capture_output=True,
-        text=True,
-    )
-    assert run.returncode == 0, run.stderr
-    page = (tmp_path / "index.html").read_text()
+    page = build(tmp_path)
     assert f"Version {nv.__version__}</a>" in page
     assert f"releases/tag/v{nv.__version__}" in page
-    for token in ("__DATA__", "__VERSION__", "__RELEASED__"):
+    for token in ("__DATA__", "__VERSION__", "__RELEASED__", "__HARDWARE__"):
         assert token not in page
+    assert status_of(page) == SITE.status_html(SITE.hardware_status(REALISM))
 
 
 def test_site_shows_the_bundled_profile_when_the_vault_has_a_newer_one(tmp_path):
@@ -38,13 +65,102 @@ def test_site_shows_the_bundled_profile_when_the_vault_has_a_newer_one(tmp_path)
     )
     source = newer.save(tmp_path / "newer.json")
     subprocess.run([sys.executable, "-c", code, str(source)], env=env, check=True)
-    run = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "build_site.py"), "--out", str(tmp_path)],
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    assert run.returncode == 0, run.stderr
-    page = (tmp_path / "index.html").read_text()
+    page = build(tmp_path, env=env)
     assert f'"fingerprint":"{bundled.short_fingerprint}"' in page
     assert newer.short_fingerprint not in page
+
+
+def table(rows: list[dict[str, Any]], early: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "realism_table": "1",
+        "summary": TABLES.summary_counts(rows, early),
+        "rows": rows,
+        "early_rows": early,
+    }
+
+
+def weekly(device: str, vendor: str, date: str, role: str, qualified: bool) -> dict[str, Any]:
+    """An early row turned into a weekly row of the given cohort."""
+    row = copy.deepcopy(REALISM["early_rows"][2])
+    row.update(
+        device=device,
+        vendor=vendor,
+        date=date,
+        run_at=f"{date}T10:00:00Z",
+        scheduled_role=role,
+        counts=f"sha256:{device[:4]}{date}".ljust(71, "0"),
+        run_counts=f"sha256:{device[:4]}{date}".ljust(71, "0"),
+        p_value=0.31,
+        split_valid=qualified,
+        interval_eligible=qualified,
+        ineligible_reasons=[] if qualified else ["held_out_below_min"],
+    )
+    return row
+
+
+STATES = {
+    "zero rows": table([], []),
+    "early rows only": REALISM,
+    "weekly qualified rows": table(
+        [
+            weekly("rigetti_cepheus-1-108q", "rigetti", "2027-01-04", "scheduled", True),
+            weekly("ibm_kingston", "ibm", "2027-01-15", "scheduled", True),
+            weekly("iqm_garnet", "iqm", "2027-01-26", "spare", False),
+        ],
+        REALISM["early_rows"],
+    ),
+}
+
+
+def status_of(page: str) -> str:
+    return page.split('<p id="hardware-status">', 1)[1].split("</p>", 1)[0]
+
+
+def test_the_states_cover_zero_early_and_qualified_weekly_rows() -> None:
+    assert not STATES["zero rows"]["rows"] and not STATES["zero rows"]["early_rows"]
+    assert not REALISM["rows"] and REALISM["early_rows"], "the realism table gained weekly rows"
+    assert STATES["weekly qualified rows"]["summary"]["count_2_vendors"] == 2
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_the_hardware_status_matches_the_realism_table(state: str, tmp_path: Path) -> None:
+    data = STATES[state]
+    path = tmp_path / "table.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    page = build(tmp_path / "site", "--table", str(path))
+
+    status = status_of(page)
+    summary, rows, early = data["summary"], data["rows"], data["early_rows"]
+    count_1, count_2 = summary["count_1_vendors"], summary["count_2_vendors"]
+    assert f"Count 1, the vendors with a hardware score, is {count_1}" in status
+    assert f"Count 2, the vendors with an interval-qualified weekly row, is {count_2}" in status
+    if rows:
+        qualified = sum(r["interval_eligible"] for r in rows)
+        assert f"holds {len(rows)} hardware runs" in status
+        assert f"and {qualified} of them qualify for an interval" in status
+        assert "1 spare" in status and "2 scheduled" in status
+    else:
+        assert "holds no hardware run yet" in status
+    if early:
+        assert f"lists {len(early)} early hardware runs as descriptive rows" in status
+        latest = max(r["date"] for r in [*rows, *early])
+        assert f"the latest ran on {SITE._day(latest)}" in status
+    else:
+        assert "early" not in status and "latest" not in status and "gate factor" not in status
+    assert f'<a href="{SITE.TABLE_PAGE}">realism table</a>' in status
+    # The simulated example keeps its label whatever the hardware table holds.
+    compare = page.split('id="h-compare"', 1)[1].split("</section>", 1)[0]
+    assert (
+        "<strong>Simulation.</strong> In this example the counts come from a simulation" in compare
+    )
+    assert "No profile has been scored" not in page
+    assert "A factor of 1 means the errors in the profile already fit the counts" not in page
+
+
+def test_the_status_names_a_factor_near_1_only_with_a_resampled_poor_fit() -> None:
+    status = SITE.hardware_status(REALISM)
+    chosen = status["mismatch"]
+    assert chosen is not None and 0 < chosen["p"] < SITE.POOR_FIT
+    assert (chosen["device"], chosen["date"], chosen["gate"]) == ("ibm_fez", "2026-11-12", 0.936067)
+    assert "x0.936 with a fit p-value of 0.0025" in SITE.status_html(status)

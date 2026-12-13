@@ -1,8 +1,9 @@
 """Build the project website from site/index.html into _site/index.html.
 
 The page takes its numbers from the bundled profiles, CITATION.cff, the outputs that README.md
-documents and the real output of nv show and nv cite. The build stops if a number in the page
-text does not match those sources.
+documents and the real output of nv show and nv cite. The hardware status comes from the realism
+table in docs/realism/table.json. The build stops if a number in the page text does not match
+those sources.
 """
 
 from __future__ import annotations
@@ -14,8 +15,12 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from datetime import date
+from html import escape
 from pathlib import Path
+from typing import Any
 
 import noisevault as nv
 from noisevault.profile import gate_stats, qubit_medians
@@ -23,6 +28,13 @@ from noisevault.profile import gate_stats, qubit_medians
 ROOT = Path(__file__).resolve().parents[1]
 INDEX = json.loads((Path(nv.__file__).parent / "data" / "profiles" / "index.json").read_text())
 NAMES = {"qiskit": "Qiskit", "cirq": "Cirq", "pennylane": "PennyLane", "stim": "Stim"}
+TABLE = ROOT / "docs" / "realism" / "table.json"
+TABLE_PAGE = "https://github.com/dvgyl/noisevault/blob/main/docs/realism/table.md"
+VENDORS = {"ibm": "IBM", "iqm": "IQM", "aqt": "AQT", "ionq": "IonQ", "rigetti": "Rigetti"}
+# The order in which the status names the cohorts of the weekly rows.
+COHORTS = ("scheduled", "spare", "trial", "early", "unknown")
+# A fit p-value below this level means that two factors do not explain every circuit.
+POOR_FIT = 0.01
 
 
 def two_qubit_error(profile: nv.Profile) -> float | None:
@@ -188,6 +200,109 @@ def readme_results() -> dict:
     }
 
 
+def _day(iso: str) -> str:
+    day = date.fromisoformat(iso)
+    return f"{day.day} {day:%B %Y}"
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word if count == 1 else word + 's'}"
+
+
+def _vendors(names: Sequence[str]) -> str:
+    shown = [VENDORS.get(name, name.capitalize()) for name in names]
+    return f" ({', '.join(shown)})" if shown else ""
+
+
+def _hardware(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [r for r in rows if r.get("source") != "simulated"]
+
+
+def _mismatch(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    """The row with the gate factor nearest 1 among rows with a resampled fit p-value below
+    POOR_FIT. A resampled p-value is never 0, so a row with a p-value of exactly 0 is not
+    chosen."""
+    poor = [
+        r
+        for r in rows
+        if r.get("p_value") is not None
+        and 0 < r["p_value"] < POOR_FIT
+        and (r.get("gates") or {}).get("factor") is not None
+    ]
+    return min(poor, key=lambda r: (abs(r["gates"]["factor"] - 1), r["date"]), default=None)
+
+
+def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
+    """The numbers of the hardware status block, all from the realism table."""
+    rows = _hardware(table.get("rows", ()))
+    early = _hardware(table.get("early_rows", ()))
+    summary = table["summary"]
+    cohorts = Counter(str(r.get("scheduled_role") or "unknown") for r in rows)
+    dates = sorted(r["date"] for r in [*rows, *early] if r.get("date"))
+    mismatch = _mismatch([*rows, *early])
+    return {
+        "weekly": len(rows),
+        "qualified": sum(1 for r in rows if r.get("interval_eligible") is True),
+        "cohorts": {c: cohorts[c] for c in sorted(cohorts, key=_cohort_order)},
+        "early": len(early),
+        "devices": len({r["device"] for r in [*rows, *early]}),
+        "latest": dates[-1] if dates else None,
+        "count1": list(summary["count_1_vendor_names"]),
+        "count2": list(summary["count_2_vendor_names"]),
+        "count2Devices": summary["count_2_devices"],
+        "mismatch": None
+        if mismatch is None
+        else {
+            "device": mismatch["device"],
+            "date": mismatch["date"],
+            "gate": mismatch["gates"]["factor"],
+            "p": mismatch["p_value"],
+        },
+    }
+
+
+def _cohort_order(cohort: str) -> int:
+    return COHORTS.index(cohort) if cohort in COHORTS else len(COHORTS)
+
+
+def status_html(status: Mapping[str, Any]) -> str:
+    """The hardware status as sentences of HTML, with a link to the realism table."""
+    weekly, early = status["weekly"], status["early"]
+    if weekly:
+        cohorts = ", ".join(f"{n} {c}" for c, n in status["cohorts"].items())
+        parts = [
+            f"The weekly series of the realism table holds {_plural(weekly, 'hardware run')}"
+            f" ({cohorts}), and {status['qualified']} of them qualify for an interval."
+        ]
+    else:
+        parts = ["The weekly series of the realism table holds no hardware run yet."]
+    if early:
+        parts.append(
+            f"The table also lists {_plural(early, 'early hardware run')} as descriptive rows"
+            " outside the weekly series."
+        )
+    if status["latest"]:
+        parts.append(
+            f"The runs cover {_plural(status['devices'], 'device')}, and the latest ran on"
+            f" {_day(status['latest'])}."
+        )
+    count1, count2 = status["count1"], status["count2"]
+    parts.append(
+        f"Count 1, the vendors with a hardware score, is {len(count1)}{_vendors(count1)}."
+        f" Count 2, the vendors with an interval-qualified weekly row, is"
+        f" {len(count2)}{_vendors(count2)}."
+    )
+    mismatch = status["mismatch"]
+    if mismatch:
+        parts.append(
+            f"On {_day(mismatch['date'])}, <code>{escape(mismatch['device'])}</code> gave a gate"
+            f" factor of x{mismatch['gate']:.3g} with a fit p-value of {mismatch['p']:.2g},"
+            " so a factor near 1 does not prove that a calibration is accurate."
+        )
+    parts.append(f'The <a href="{TABLE_PAGE}">realism table</a> gives every row.')
+    return " ".join(parts)
+
+
 def verify(page: str, data: dict) -> None:
     """Stop if a number in the page text does not come from the data."""
     readout = data["fez"]["readout"]
@@ -208,6 +323,8 @@ def verify(page: str, data: dict) -> None:
         f" and {vendors['google']} from Google",
     ]
     missing = [e for e in expected if e not in page]
+    if page.count("__HARDWARE__") != 1:
+        missing.append("one __HARDWARE__ placeholder for the hardware status")
     if missing:
         raise SystemExit(f"site/index.html does not match the data: {missing}")
 
@@ -217,7 +334,14 @@ def main() -> None:
     parser.add_argument(
         "--out", type=Path, default=ROOT / "_site", help="output directory (default: _site)"
     )
+    parser.add_argument(
+        "--table",
+        type=Path,
+        default=TABLE,
+        help="realism table JSON (default: docs/realism/table.json)",
+    )
     args = parser.parse_args()
+    status = hardware_status(json.loads(args.table.read_text(encoding="utf-8")))
     cite = citation()
     with tempfile.TemporaryDirectory() as empty:
         # The page shows the bundled profiles. A profile in the vault of the builder must not
@@ -230,12 +354,14 @@ def main() -> None:
             "mismatch": fingerprint_change(),
             "fleet": fleet(),
             "cli": {"show": cli("show", "ibm_fez"), "cite": cli("cite", "ibm_fez", "--bibtex")},
+            "hardware": status,
             **readme_results(),
         }
     template = (ROOT / "site" / "index.html").read_text()
     verify(template, data)
     page = (
         template.replace("__DATA__", json.dumps(data, separators=(",", ":")))
+        .replace("__HARDWARE__", status_html(status))
         .replace("__VERSION__", cite["version"])
         .replace("__RELEASED__", cite["released"])
     )

@@ -9,6 +9,7 @@ on:
       - "src/noisevault/**"
       - "README.md"
       - "CITATION.cff"
+      - "docs/realism/table.json"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 

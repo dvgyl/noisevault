@@ -410,7 +410,26 @@ python scripts/drift_report.py
 
 Set `IBM_QUANTUM_TOKEN`, plus `IBM_QUANTUM_INSTANCE` when needed.
 Pass `--no-wait` to submit without blocking, or `--trial` for an extra run in the same week.
-Delete a failed chain's `.job.json` file before resubmitting it, and keep `campaign/` out of Git under IBM's terms.
+Keep `campaign/` out of Git under IBM's terms.
+
+Do not delete a `.job.json` or `.usage.json` file to submit a chain again.
+The script deletes a job file itself after it saves the counts of that job.
+A submission with no recorded job id has no known outcome, because IBM may have accepted the job.
+A usage file with no counts and no job file marks such a submission too.
+The script then submits nothing more for that chain.
+Find the job in your IBM Quantum account, and record the outcome with `--resolve`.
+
+```bash
+python scripts/ibm_campaign.py ibm_fez --collect-only --resolve ibm_fez/2026-12-07/best-deep=JOB_ID
+python scripts/ibm_campaign.py ibm_fez --collect-only --resolve ibm_fez/2026-12-07/best-deep=none
+```
+
+The first command collects the job that the account shows.
+The second command records that the account shows no job, so a later run can submit the chain.
+Two more options control submission.
+
+- **`--collect-only`.** Submit nothing and collect the jobs of every device folder.
+- **`--last-week DATE`.** Submit nothing after the ISO week of `DATE`. Collection continues.
 
 ### Run the deep circuit set
 
@@ -439,12 +458,27 @@ Score circuits wider than 10 qubits with `nv score --wide` or `noisevault.events
 2. Optionally set repository variable `IBM_CAMPAIGN_DEVICES` to override the default `ibm_kingston ibm_fez ibm_marrakesh`.
 3. Trigger the first run from **Actions**, **IBM campaign**, **Run workflow**.
 
+Repository variables control which code runs and which archive the run restores.
+
+| Variable | Effect |
+| --- | --- |
+| `IBM_CAMPAIGN_REF` | The revision of the campaign code. The default is the tag `realism-study-v1`. Any other value must be the full 40-character SHA of a reviewed commit. |
+| `IBM_CAMPAIGN_RESTORE_RUN` | The id of the run whose archive to restore. Set it only when newer runs saved no archive and you checked that they submitted no job. |
+| `IBM_CAMPAIGN_START_EMPTY` | `true` to start an empty campaign folder when no archive exists. |
+
+Each run restores the archive of the newest earlier run of this workflow on the default branch of this repository.
+That run can be a failed run.
+A run stops when an earlier attempt may have submitted jobs but saved no archive, because an older archive does not record those jobs.
+A run also submits nothing while a submission has no known outcome, and it only collects known jobs.
+After the week that starts on 2027-02-01, the workflow submits no new job and only collects.
+Choose `collect` in **Run workflow** to collect without a submission.
+
 To keep account data private on a public repository, the workflow logs only the status table.
 It uploads an AES-256-CBC encrypted `ibm-campaign` artifact kept for 90 days.
 Download and decrypt the newest artifact with the same token before rotating credentials.
 
 ```bash
-run=$(gh api --paginate 'repos/dvgyl/noisevault/actions/artifacts?name=ibm-campaign' --jq '.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main") | [.created_at, .workflow_run.id] | @tsv' | sort | tail -n 1 | cut -f 2)
+run=$(gh api --paginate 'repos/dvgyl/noisevault/actions/artifacts?name=ibm-campaign' --jq '.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main" and .workflow_run.head_repository_id == .workflow_run.repository_id) | [.created_at, .workflow_run.id] | @tsv' | sort | tail -n 1 | cut -f 2)
 gh run download "$run" --repo dvgyl/noisevault --name ibm-campaign
 openssl enc -d -aes-256-cbc -pbkdf2 -pass env:IBM_QUANTUM_TOKEN -in campaign.tar.gz.enc | tar -xz
 ```

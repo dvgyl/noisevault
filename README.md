@@ -7,7 +7,7 @@
 
 <div align="center">
 
-**Capture a device calibration in one environment, and replay its noise in Qiskit, Cirq, PennyLane, or Stim.**
+**Use one saved calibration in several simulators. See what each simulator changes. Test its predictions against counts.**
 
 [![CI](https://github.com/dvgyl/noisevault/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dvgyl/noisevault/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/dvgyl/noisevault?color=1f1f1f)](https://github.com/dvgyl/noisevault/releases/latest)
@@ -20,11 +20,11 @@
 
 <br/>
 
-NoiseVault pins the calibrated noise of a quantum device on one date as a portable JSON profile.
-Capture a calibration once in one environment, then replay the same noise model in any supported framework.
-Pin the profile fingerprint so anyone can rerun your simulation with the same noise.
-Every export reports what it reproduces exactly, what it approximates, and what it leaves out.
-`nv compare` scores a profile against measured device counts and fits factors that scale the profile's errors.
+NoiseVault saves the calibration of a quantum device on one date as a portable JSON profile.
+One profile builds a noise model in Qiskit, Cirq, PennyLane, or Stim.
+Every export reports what it reproduces exactly, what it approximates, and what it leaves out, so you can see what each simulator changes.
+Pin the profile fingerprint so anyone can rerun your simulation from the same calibration.
+`nv score` and `nv compare` then test the forecasts of a profile against measured device counts.
 
 Try NoiseVault with [uv](https://docs.astral.sh/uv/) and no install.
 
@@ -61,14 +61,16 @@ In a uv project, pass the same quoted argument to `uv add`, and run `nv doctor` 
 
 ## Quickstart
 
-Run a 3-qubit GHZ circuit under the bundled `ibm_fez` calibration offline.
+Run a 3-qubit GHZ circuit offline under the bundled `ibm_fez` calibration of 2025-02-26.
+The `expect` argument pins the fingerprint of that calibration.
 
 ```python
 from qiskit import QuantumCircuit, transpile
 
 import noisevault as nv
 
-sim = nv.load("ibm_fez").to_qiskit()
+profile = nv.load("ibm_fez@2025-02-26", expect="nv:06404cefa54f")
+sim = profile.to_qiskit()
 
 ghz = QuantumCircuit(3)
 ghz.h(0)
@@ -77,11 +79,11 @@ ghz.cx(1, 2)
 ghz.measure_all()
 
 compiled = transpile(ghz, sim, seed_transpiler=1)
-counts = sim.run(compiled, seed_simulator=1).result().get_counts()
+counts = sim.run(compiled, shots=1024, seed_simulator=1).result().get_counts()
 print(counts)
 # {'111': 510, '011': 8, '101': 6, '100': 4, '001': 1, '110': 6, '010': 2, '000': 487}
 print(sim.report.summary())
-# NoiseVault 0.5.0 -> qiskit 2.5.2 (qiskit-aer 0.17.2): ibm_fez (nv:06404cefa54f)
+# NoiseVault 0.5.0 -> qiskit 2.6.3 (qiskit-aer 0.18.4): ibm_fez (nv:06404cefa54f)
 # options: unknown_gates='typical', readout=True
 # exact: gate noise: channels per exported native and physical locus (Aer QuantumError), ...
 # approximated: cz error: the stated error already includes single-qubit gate error ...
@@ -93,12 +95,27 @@ print(sim.report.summary())
 # Calibration-derived models approximate the hardware. They are not a digital twin.
 ```
 
+These counts come from Qiskit 2.6.3 and Qiskit Aer 0.18.4, and Qiskit 2.5.2 with Aer 0.17.2 gives the same counts.
+Exact sampled counts can change with the simulator stack, even with the same seed.
 Save `sim.report.to_dict()` next to your results to record every approximation and omission.
 Because `sim` carries the device's native gates, coupling map, and errors, `transpile` compiles to native gates and places the circuit by noise.
 Pass `scheduling_method="alap"` to `transpile` to add the idle delays that the report lists as omitted.
 
-Call `to_cirq()`, `to_pennylane()`, or `to_stim(circuit)` for the same noise in those frameworks.
+Call `to_cirq()`, `to_pennylane()`, or `to_stim(circuit)` to build the same calibration in those frameworks.
 Each export returns the framework's native object type with `.report` attached, as shown in [Frameworks](docs/frameworks.md).
+Compare the reports to see what each simulator changes.
+
+## Already have counts
+
+Score a profile as a forecast of your own counts file, with no fit and no framework extra.
+
+```bash
+nv score ibm_fez@2025-02-26 run.counts.json
+```
+
+[Counts format](docs/counts-format.md) describes the file.
+[Is my noise model any good?](docs/first-score.md) tests a fitted profile on held-out shots and circuits in five steps.
+The [offline workshop](docs/workshop.md) teaches the same test in two 15-minute exercises.
 
 ## Coming from fake backends
 
@@ -203,8 +220,12 @@ On deep-suite runs, it fits only on training circuits and scores held-out circui
 Prior work such as the Make Some Noise study (`arXiv:2506.03636`) compared calibration models against hardware on one stack.
 NoiseVault pairs pinned multi-framework profiles with omission reports, evidence classes, and held-out hardware checks.
 
-A weekly study tracks IBM runs in [the realism table](docs/realism/table.md) under [study/PLAN.md](study/PLAN.md).
-On 2026-11-12 deep-suite runs on `ibm_fez`, the fitted gate factors were x0.94 and x1.04, within 7% of the stated errors on those qubits.
+The [realism table](docs/realism/table.md) lists 8 early hardware runs on 3 IBM devices from 2026-11-09 to 2026-11-12.
+These rows are descriptive, because the runs have no recorded held-out score.
+The table tracks Count 1, the vendors with a hardware score, and Count 2, the vendors with an interval-qualified weekly row.
+Count 1 is 1 vendor and Count 2 is 0 vendors, and both grow as weekly rows qualify under [study/PLAN.md](study/PLAN.md).
+On 2026-11-12 on `ibm_fez`, the fitted gate factors were x0.94 and x1.04, yet both fits gave p below 0.01.
+A factor near 1 therefore does not prove that a calibration is accurate.
 Read [Limitations](docs/limitations.md#comparison-with-hardware) for cases a calibration model cannot forecast.
 
 Try `nv compare` offline on the bundled Kingston profile and example counts.
@@ -239,6 +260,7 @@ error beyond T1 and T2. The profile from -o applies the factors to every qubit.
 
 Both intervals cover the true simulation factors.
 `nv compare` needs no framework extra, and `-o fitted.json` saves a profile that every export applies.
+Score a fitted profile only on shots or circuits that the fit did not see, as [Is my noise model any good?](docs/first-score.md) shows.
 
 To measure an IBM device yourself, put your IBM Quantum API key in `IBM_QUANTUM_TOKEN` and run the script with uv.
 
@@ -255,7 +277,8 @@ See [Measure a profile against hardware](docs/recipes.md#measure-a-profile-again
 | Page | What it covers |
 | --- | --- |
 | [Find your question](docs/questions.md) | Common tasks and Qiskit 2.x migration examples |
-| [Is my noise model any good?](docs/first-score.md) | Three commands that test how far you can trust a profile |
+| [Is my noise model any good?](docs/first-score.md) | Held-out tests of a profile and of a fitted profile |
+| [Offline workshop](docs/workshop.md) | Two 15-minute exercises with a shot split and a circuit split |
 | [Frameworks](docs/frameworks.md) | Qiskit, Cirq, PennyLane, and Stim exports and reports |
 | [Recipes](docs/recipes.md) | Pinning, drift, Mitiq, Stim QEC, custom devices, PennyLane, and hardware runs |
 | [History](docs/history.md) | Device calibration values over a date range as one table |

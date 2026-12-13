@@ -637,9 +637,6 @@ def test_rank_puts_ruled_out_models_last_by_quadratic_score() -> None:
     assert len(ranking.tests) == 3
 
 
-@pytest.mark.xfail(
-    strict=True, reason="docs/scoring.md still shows the paired output before descriptive verdicts"
-)
 def test_the_scoring_page_shows_the_output_of_a_current_run(tmp_path: Path, monkeypatch) -> None:
     root = Path(__file__).resolve().parents[1]
     page = (root / "docs" / "scoring.md").read_text(encoding="utf-8")
