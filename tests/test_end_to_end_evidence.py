@@ -1,0 +1,682 @@
+"""One paid series run, from a synthetic Braket provider response to the realism table.
+
+The run goes through the collection and the counts file of ``scripts/run_on_braket.py``, then
+``nv compare`` and ``nv score`` (Python, text and JSON), ``scripts/build_realism_table.py`` and
+the site status. The positive control qualifies on every layer. Each negative control removes
+one fact from it, and no negative control may add a vendor to Count 2.
+
+The test needs no Braket SDK and no network: a stub ``braket.aws`` module gives the task class,
+and the provider response is a local object.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import importlib.util
+import json
+import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner, Result
+
+import noisevault as nv
+from noisevault.cli import app
+from noisevault.compare import Comparison
+from noisevault.counts import MeasuredCounts, PlannedCircuit, load_counts, simulate
+from noisevault.design import Price, design, select_paid_tests
+from noisevault.profile import ErrorFactor
+from noisevault.qualification import qualify_run
+from noisevault.reference import MAX_QUBITS
+from noisevault.score import rank
+from noisevault.suite import role, suite
+
+ROOT = Path(__file__).resolve().parents[1]
+GARNET = ROOT / "tests" / "fixtures" / "braket" / "iqm_garnet_run.json"
+SLOT = "garnet-d1"
+SHOTS = 1800
+RUN_AT = datetime(2026, 12, 6, 13, 0, tzinfo=UTC)
+TASK = "arn:aws:braket:eu-north-1:000000000000:quantum-task/e2e-0001"
+TRUTH = {"gates": {"factor": 1.4}, "readout": {"factor": 1.2}}
+ONE = {"attempted": 1, "acquired": 1, "qualified": 1}
+CLASS_C_TEXT = "class C, descriptive only (intervals and p-value suppressed)"
+DESCRIPTIVE_REASONS = {
+    "identical_forecasts",
+    "insufficient_evidence",
+    "support_conflict",
+    "pooling_sensitive",
+    "numerical_failure",
+    "diagnostic_only",
+}
+
+runner = CliRunner()
+
+
+def _load_script(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+braket_runner = _load_script("run_on_braket")
+table_script = _load_script("build_realism_table")
+
+
+class _ProviderTask:
+    """A completed Braket task with a synthetic result and a saved provider response."""
+
+    def __init__(self, task_id: str, result: Any, response: dict[str, Any]) -> None:
+        self.id = task_id
+        self._result = result
+        body = json.dumps(response, sort_keys=True).encode("utf-8")
+        self._aws_session = SimpleNamespace(retrieve_s3_object_body=lambda bucket, key: body)
+
+    def result(self) -> Any:
+        return self._result
+
+    def state(self) -> str:
+        return "COMPLETED"
+
+    def metadata(self) -> dict[str, str]:
+        return {"outputS3Bucket": "nv-e2e", "outputS3Directory": "tasks/e2e-0001"}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _stub_braket_aws() -> Iterator[None]:
+    """``collect`` imports ``braket.aws.AwsQuantumTask``. The stub makes each local task one."""
+    aws = ModuleType("braket.aws")
+    aws.AwsQuantumTask = _ProviderTask  # type: ignore[attr-defined]
+    with pytest.MonkeyPatch.context() as patch:
+        if importlib.util.find_spec("braket") is None:
+            patch.setitem(sys.modules, "braket", ModuleType("braket"))
+        patch.setitem(sys.modules, "braket.aws", aws)
+        yield
+
+
+# The plan of one series slot ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Plan:
+    profile: nv.Profile
+    planned: tuple[PlannedCircuit, ...]
+    series: dict[str, Any]
+    histograms: dict[str, dict[str, int]]
+
+
+@pytest.fixture(scope="module")
+def plan() -> Plan:
+    """The paid series plan of ``SLOT`` on IQM Garnet, as ``prepare`` makes it, and the counts
+    that a device with the factors of ``TRUTH`` gives for it."""
+    arn = braket_runner.GARNET
+    properties = json.loads(GARNET.read_text(encoding="utf-8"))
+    profile = braket_runner.calibration(properties, braket_runner.device_name(arn))
+    seeds = braket_runner.series_seeds(arn, SLOT)
+    made = [c for c in suite(profile, fresh=seeds[0]) if len(c.qubits) <= MAX_QUBITS]
+    paid = select_paid_tests(made, made)
+    keep = {c.name for c in paid}
+    pool = [c for c in made if role(c.name) not in ("test_near", "test_far") or c.name in keep]
+    price = braket_runner.PRICES[arn]
+    chosen = design(
+        profile,
+        pool,
+        budget=35.0,
+        price=Price(float(price.task), float(price.shot), one_task=True),
+        tests=2,
+    )
+    planned, series = braket_runner._series(chosen.circuits, paid, seeds)
+    truth = profile.model_copy(update={"unmodeled_error": TRUTH})
+    sampled = simulate(truth, planned, shots=SHOTS, seed=11, run_at=RUN_AT)
+    histograms = {c.name: dict(c.counts) for c in sampled.circuits}
+    return Plan(profile, planned, series, histograms)
+
+
+# The acquisition, from the provider response to the files beside the counts -----------------
+
+
+@dataclass(frozen=True)
+class Acquired:
+    counts: MeasuredCounts
+    attempt: dict[str, Any]
+    raw_response: bytes
+    folder: Path
+
+    @property
+    def counts_path(self) -> Path:
+        return self.folder / "run.counts.json"
+
+    @property
+    def profile_path(self) -> Path:
+        return self.folder / "run.profile.json"
+
+
+def _entry(
+    circuit: PlannedCircuit, counts: dict[str, int], *, origin: str, mapping: bool
+) -> SimpleNamespace:
+    """One ProgramSet entry as the Braket SDK gives it. Braket keys list ``measured_qubits``
+    from the left, and the plan measures its qubits in order, so the keys need no change."""
+    if origin == "per_shot":
+        sub = SimpleNamespace(
+            counts=counts,
+            measured_qubits=list(circuit.qubits),
+            measurements_from_device=True,
+            probabilities_from_device=False,
+        )
+    else:
+        total = sum(counts.values())
+        sub = SimpleNamespace(
+            counts=counts,
+            probabilities={key: n / total for key, n in counts.items()},
+            measured_qubits=list(circuit.qubits),
+            measurements_from_device=False,
+            probabilities_from_device=True,
+        )
+    compiled = "\n".join(f"b[{i}] = measure ${q};" for i, q in enumerate(circuit.qubits))
+    metadata = {"iqmMetadata": {"compiledProgram": compiled}} if mapping else {}
+    return SimpleNamespace(entries=[sub], additional_metadata=metadata)
+
+
+def acquire(
+    plan: Plan,
+    folder: Path,
+    *,
+    scheduled_role: str = "scheduled",
+    drop: str | None = None,
+    mapping: bool = True,
+    origin: str = "per_shot",
+    short: dict[str, int] | None = None,
+) -> Acquired:
+    """Collect a synthetic provider response with the runner, and save what the runner saves.
+
+    ``drop`` leaves one planned circuit out of the submitted task. ``mapping=False`` leaves the
+    compiled program out of the response. ``origin="probabilities"`` makes Braket compute the
+    counts from device probabilities. ``short`` gives some circuits fewer shots.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    submitted_circuits = [c for c in plan.planned if c.name != drop]
+    histograms = dict(plan.histograms)
+    truth = plan.profile.model_copy(update={"unmodeled_error": TRUTH})
+    for name, shots in (short or {}).items():
+        circuit = next(c for c in plan.planned if c.name == name)
+        sample = simulate(truth, [circuit], shots=shots, seed=12, run_at=RUN_AT)
+        histograms[name] = dict(sample.circuits[0].counts)
+    result = SimpleNamespace(
+        task_metadata=SimpleNamespace(
+            createdAt=RUN_AT,
+            endedAt=RUN_AT + timedelta(minutes=3),
+            deviceParameters={"errorMitigation": None},
+        ),
+        entries=[
+            _entry(c, histograms[c.name], origin=origin, mapping=mapping)
+            for c in submitted_circuits
+        ],
+    )
+    response = {
+        "braketSchemaHeader": {"name": "braket.task_result.program_set_task_result"},
+        "entries": [
+            {"counts": histograms[c.name], "measuredQubits": list(c.qubits)}
+            for c in submitted_circuits
+        ],
+    }
+    task = _ProviderTask(TASK, result, response)
+
+    arn = braket_runner.GARNET
+    pre_meta = {
+        "sha256": "a1" * 32,
+        "device_sha256": "b2" * 32,
+        "retrieved_at": (RUN_AT - timedelta(minutes=5)).isoformat(),
+    }
+    batch = SimpleNamespace(
+        profile=plan.profile,
+        planned=plan.planned,
+        series=plan.series,
+        program_set=True,
+        shots=SHOTS,
+        cost="29.30",
+    )
+    manifest_sha256 = "c3" * 32
+    identity = braket_runner._identity(
+        batch,
+        manifest_sha256,
+        pre_meta,
+        slot_id=SLOT,
+        scheduled_role=scheduled_role,
+        replaces_date=None,
+    )
+    submitted = braket_runner.Submitted(
+        arn,
+        False,
+        plan.profile,
+        plan.planned,
+        SHOTS,
+        True,
+        ((TASK, tuple(c.name for c in submitted_circuits)),),
+        True,
+        manifest_sha256=manifest_sha256,
+        pre_capture={"file": "run.device-pre.json", **pre_meta},
+        identity=identity,
+    )
+    attempt_path = folder / "run.attempt.json"
+    target = SimpleNamespace(name=braket_runner.device_name(arn), arn=arn)
+    record = braket_runner._attempt_record(
+        batch=batch,
+        target=target,
+        manifest_sha256=manifest_sha256,
+        manifest_path=folder / "run.manifest.json",
+        pre_meta=pre_meta,
+        pre_path=folder / "run.device-pre.json",
+        planned_at=RUN_AT - timedelta(minutes=4),
+        identity=identity,
+    )
+    attempt_path.write_bytes(braket_runner._canonical_json(record))
+
+    saved: list[bytes] = []
+    ran = braket_runner.collect([task], submitted, saved.append)
+    (raw,) = saved
+    measured = braket_runner.counts_file(
+        plan.profile,
+        submitted,
+        ran,
+        "amazon-braket-sdk 1.0",
+        None,
+        calibration_binding="bound",
+        raw_response={"file": "run.raw-response.json", "sha256": hashlib.sha256(raw).hexdigest()},
+        device_capture={
+            "pre": {"file": "run.device-pre.json", **pre_meta},
+            "post": {"file": "run.device-post.json", **pre_meta},
+            "post_history": [],
+        },
+    )
+    measured.save(folder / "run.counts.json")
+    plan.profile.save(folder / "run.profile.json")
+    complete = len(ran.counts) == len(submitted.planned)
+    assert braket_runner._update_attempt(
+        attempt_path,
+        {
+            "status": "collected" if complete else "partial",
+            "completion": "complete" if complete else "partial",
+            "counts_file": "run.counts.json",
+            "counts_sha256": measured.sha256,
+            "calibration_binding": "bound",
+            "failed_circuits": [f["circuit"] for f in ran.failed],
+            "execution_order": "unknown",
+        },
+    )
+    attempt = json.loads(attempt_path.read_text(encoding="utf-8"))
+    return Acquired(measured, attempt, raw, folder)
+
+
+def _summary(table: dict[str, Any]) -> tuple[int, int]:
+    return table["summary"]["count_1_vendors"], table["summary"]["count_2_vendors"]
+
+
+def _device(table: dict[str, Any]) -> dict[str, int]:
+    stats = table["summary"]["per_device"]["iqm_garnet"]
+    return {key: stats[key] for key in ("attempted", "acquired", "qualified")}
+
+
+def _invoke(*args: str) -> Result:
+    result = runner.invoke(app, list(args), env={"COLUMNS": "80"})
+    assert result.exit_code == 0, result.output
+    return result
+
+
+def _json(*args: str) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(_invoke(*args, "--json").stdout)
+    return data
+
+
+# The positive control ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Positive:
+    run: Acquired
+    result: Comparison
+    table: dict[str, Any]
+
+
+@pytest.fixture(scope="module")
+def positive(plan: Plan, tmp_path_factory: pytest.TempPathFactory) -> Positive:
+    run = acquire(plan, tmp_path_factory.mktemp("positive"))
+    result = plan.profile.compare(load_counts(run.counts_path))
+    return Positive(run, result, table_script.build(run.folder))
+
+
+def test_the_runner_saves_the_provider_response_and_the_series_before_any_score(
+    plan: Plan, positive: Positive
+) -> None:
+    raw = json.loads(positive.run.raw_response)
+    assert raw["kind"] == "raw_provider_response"
+    (task,) = raw["tasks"]
+    assert task["provider_response"]["available"] is True
+    assert task["provider_response"]["body"]["entries"][0]["counts"]
+    options = positive.run.counts.execution.options
+    recorded = json.loads(json.dumps(options["series"]))
+    assert recorded == {**plan.series, "execution_order": "unknown"}
+    assert positive.run.attempt["series"] == plan.series
+    assert [c.name for c in positive.run.counts.circuits] == plan.series["logical_circuits"]
+    assert [e["circuit"] for e in options["entries"]] == [c.name for c in plan.planned]
+    assert (options["slot_id"], options["scheduled_role"]) == (SLOT, "scheduled")
+
+
+def test_every_layer_agrees_that_the_positive_control_qualifies(positive: Positive) -> None:
+    result = positive.result
+    qual = result.qualification
+    assert qual is not None
+    assert (qual.evidence_class, qual.count_origin, qual.route) == (
+        "A",
+        "per_shot",
+        "braket_program_set",
+    )
+    assert (qual.calibration_binding, qual.completion, qual.device_type) == (
+        "bound",
+        "complete",
+        "qpu",
+    )
+    assert qual.interval_eligible is True and qual.ineligible_reasons == ()
+    assert isinstance(result.gates, ErrorFactor) and isinstance(result.readout, ErrorFactor)
+    assert result.gates.low is not None and result.gates.high is not None
+    assert result.p_value is not None
+    assert result.held_out is not None and result.held_out.circuits_scored >= 2
+    assert result.held_out.log_gain is not None
+
+    (row,) = positive.table["rows"]
+    assert row["interval_eligible"] is True and row["ineligible_reasons"] == []
+    assert row["run_counts"] == positive.run.counts.sha256
+    assert row["attempt_id"] == positive.run.attempt["attempt_id"]
+    assert row["scheduled_role"] == "scheduled"
+    for key in ("evidence_class", "count_origin", "calibration_binding", "completion", "route"):
+        assert row[key] == getattr(qual, key), key
+    assert row["gates"]["factor"] == pytest.approx(result.gates.factor, rel=1e-5)
+    assert row["held_out"]["circuits"] == len(result.held_out.circuits)
+    assert _summary(positive.table) == (1, 1)
+    assert positive.table["summary"]["count_2_vendor_names"] == ["iqm"]
+    assert _device(positive.table) == ONE
+
+
+def test_nv_compare_text_and_json_agree_with_the_python_result(positive: Positive) -> None:
+    profile, counts = str(positive.run.profile_path), str(positive.run.counts_path)
+    text = _invoke("compare", profile, counts).stdout
+    assert "evidence        class A (per-shot)" in text
+    assert "95% interval" in text
+    assert "held-out        log gain +" in text
+    data = _json("compare", profile, counts)
+    expected = positive.result.to_dict()
+    assert data["qualification"] == expected["qualification"]
+    assert data["qualification"]["interval_eligible"] is True
+    assert data["gates"] == expected["gates"]
+    assert data["held_out"]["circuits_scored"] == expected["held_out"]["circuits_scored"]
+    assert data["p_value"] == expected["p_value"]
+
+
+def test_nv_score_keeps_its_diagnostics_and_names_no_winner_on_class_a(
+    plan: Plan, positive: Positive, tmp_path: Path
+) -> None:
+    counts = load_counts(positive.run.counts_path)
+    factors = plan.profile.model_copy(update={"unmodeled_error": TRUTH})
+    ranking = rank(
+        [("calibration", plan.profile.score(counts)), ("factors", factors.score(counts))]
+    )
+    for _, forecast in ranking.models:
+        assert forecast.evidence_class == "A"
+        assert forecast.training_overlap is None
+    (test,) = ranking.tests
+    assert test.better == "neither"
+    assert test.log.reason in DESCRIPTIVE_REASONS
+    assert test.log.p_value is not None and test.quadratic.p_value is not None
+
+    factors_path = tmp_path / "factors.profile.json"
+    factors.save(factors_path)
+    refs = (str(positive.run.profile_path), str(factors_path), str(positive.run.counts_path))
+    text = _invoke("score", *refs).stdout
+    assert "evidence class A (per-shot)" in text
+    assert "note on" not in text
+    data = _json("score", *refs)
+    (pair,) = data["paired"]
+    assert pair["better"] == "neither"
+    assert pair["log"]["p_value"] is not None
+    assert pair["log"]["diagnostic"] == "approximate_normal"
+    assert {m["evidence_class"] for m in data["models"]} == {"A"}
+
+
+def test_the_site_status_reads_the_counts_of_the_written_table(
+    positive: Positive, tmp_path: Path
+) -> None:
+    written = table_script.write(positive.table, tmp_path / "table", "Realism table")
+    for path, data in written.items():
+        path.write_bytes(data)
+    saved = json.loads((tmp_path / "table.json").read_text(encoding="utf-8"))
+    assert saved["summary"] == positive.table["summary"]
+    assert "| qualified |" in (tmp_path / "table.md").read_text(encoding="utf-8")
+    build_site = _load_script("build_site")
+    status = getattr(build_site, "realism_status", None)
+    if status is None:
+        pytest.skip("scripts/build_site.py has no realism_status(table) reader yet")
+    shown = status(saved)
+    assert (shown["count_1_vendors"], shown["count_2_vendors"]) == (1, 1)
+
+
+# Negative controls: each removes one fact of the positive control -------------------------
+
+
+def _assert_blocked(table: dict[str, Any], *reasons: str) -> dict[str, Any]:
+    (row,) = table["rows"]
+    assert row["interval_eligible"] is False
+    for reason in reasons:
+        assert reason in row["ineligible_reasons"], row["ineligible_reasons"]
+    assert table["summary"]["count_2_vendors"] == 0
+    assert table["summary"]["per_device"]["iqm_garnet"]["qualified"] == 0
+    return row
+
+
+def test_a_planned_circuit_missing_from_the_submission_blocks_qualification(
+    plan: Plan, tmp_path: Path
+) -> None:
+    train = next(c.name for c in plan.planned if role(c.name) == "train")
+    run = acquire(plan, tmp_path, drop=train)
+    assert train not in {c.name for c in run.counts.circuits}
+    assert run.attempt["completion"] == "partial"
+    qual = qualify_run(run.counts, factors_identified=True, attempt=run.attempt)
+    assert {"missing_planned_circuit", "incomplete_run"} <= set(qual.ineligible_reasons)
+    assert qual.completion == "partial" and qual.interval_eligible is False
+    row = _assert_blocked(table_script.build(tmp_path), "missing_planned_circuit", "incomplete_run")
+    assert row["completion"] == "partial"
+
+
+def test_counts_without_the_executed_mapping_block_qualification(
+    plan: Plan, tmp_path: Path
+) -> None:
+    run = acquire(plan, tmp_path, mapping=False)
+    entries = run.counts.execution.options["entries"]
+    assert all(entry["executed_qubits"] is None for entry in entries)
+    qual = qualify_run(run.counts, factors_identified=True)
+    assert "missing_executed_mapping" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+    _assert_blocked(table_script.build(tmp_path), "missing_executed_mapping")
+
+
+def test_an_entry_with_fewer_than_95_percent_of_its_shots_blocks_qualification(
+    plan: Plan, tmp_path: Path
+) -> None:
+    train = next(c.name for c in plan.planned if role(c.name) == "train")
+    run = acquire(plan, tmp_path, short={train: 400})
+    entry = next(e for e in run.counts.execution.options["entries"] if e["circuit"] == train)
+    assert (entry["requested_shots"], entry["acquired_shots"]) == (SHOTS, 400)
+    assert "shot_shortfall" in qualify_run(run.counts, factors_identified=True).ineligible_reasons
+    _assert_blocked(table_script.build(tmp_path), "shot_shortfall")
+
+
+def _with_options(counts: MeasuredCounts, **options: Any) -> MeasuredCounts:
+    data = counts.to_dict()
+    data["execution"]["options"] |= options
+    return MeasuredCounts.model_validate(data)
+
+
+@pytest.mark.parametrize(("default_shots", "short"), [(1894, False), (1895, True), (1250, False)])
+def test_a_default_shots_request_counts_at_exactly_95_percent(
+    positive: Positive, default_shots: int, short: bool
+) -> None:
+    counts = _with_options(positive.run.counts, default_shots=default_shots)
+    reasons = qualify_run(counts, factors_identified=True).ineligible_reasons
+    assert ("shot_shortfall" in reasons) is short
+    assert (100 * SHOTS < 95 * default_shots) is short
+
+
+def test_a_shortfall_of_400_of_1250_default_shots_blocks_qualification(
+    positive: Positive,
+) -> None:
+    data = positive.run.counts.to_dict()
+    options = data["execution"]["options"]
+    del options["shots"], options["entries"]
+    options |= {"default_shots": 1250, "executed_qubits": {}}
+    for circuit in data["circuits"]:
+        options["executed_qubits"][circuit["name"]] = circuit["qubits"]
+    data["circuits"][0]["counts"] = {"0000": 400}
+    data["circuits"][0]["shots"] = 400
+    counts = MeasuredCounts.model_validate(data)
+    assert "shot_shortfall" in qualify_run(counts, factors_identified=True).ineligible_reasons
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("m-run", "a-half", "z-half", "b-copy.counts.json.gz", "y-copy"),
+        ("z-run", "m-half", "a-half", "y-copy.counts.json.gz", "b-copy"),
+        ("a-run", "y-half", "z-half", "m-copy.counts.json.gz", "n-copy"),
+    ],
+    ids=["original_in_the_middle", "original_last", "original_first"],
+)
+def test_copies_and_halves_of_the_run_count_one_qualified_acquisition(
+    positive: Positive, tmp_path: Path, names: tuple[str, ...]
+) -> None:
+    counts = positive.run.counts
+    first, second = counts.split(0.5, seed=1)
+    for item, name in zip((counts, first, second, counts, counts), names, strict=True):
+        path = tmp_path / (name if name.endswith(".gz") else f"{name}.counts.json")
+        item.save(path)
+        stem = path.name.removesuffix(".gz").removesuffix(".json").removesuffix(".counts")
+        (tmp_path / f"{stem}.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    gz = next(tmp_path.glob("*.counts.json.gz"))
+    assert gzip.decompress(gz.read_bytes())
+    (tmp_path / "run.attempt.json").write_text(json.dumps(positive.run.attempt), encoding="utf-8")
+    table = table_script.build(tmp_path)
+    (row,) = table["rows"]
+    assert row["run_counts"] == counts.sha256
+    assert row["interval_eligible"] is True, row["ineligible_reasons"]
+    assert _device(table) == ONE
+    assert _summary(table) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("scheduled_role", "count_1"),
+    [("trial", 0), ("early", 1), ("main", 0)],
+)
+def test_a_role_outside_the_scheduled_series_never_enters_count_2(
+    plan: Plan, tmp_path: Path, scheduled_role: str, count_1: int
+) -> None:
+    run = acquire(plan, tmp_path, scheduled_role=scheduled_role)
+    assert run.attempt["scheduled_role"] == scheduled_role
+    table = table_script.build(tmp_path)
+    (row,) = table["rows"]
+    assert row["interval_eligible"] is False
+    assert row["scheduled_role"] == ("unknown" if scheduled_role == "main" else scheduled_role)
+    if scheduled_role == "main":
+        assert "unknown_cohort" in row["ineligible_reasons"]
+    assert _summary(table) == (count_1, 0)
+
+
+def test_counts_that_braket_computed_from_probabilities_stay_descriptive_everywhere(
+    plan: Plan, tmp_path: Path
+) -> None:
+    run = acquire(plan, tmp_path, origin="probabilities")
+    assert {e["count_origin"] for e in run.counts.execution.options["entries"]} == {"probabilities"}
+    result = plan.profile.compare(load_counts(run.counts_path))
+    qual = result.qualification
+    assert qual is not None and qual.evidence_class == "C"
+    assert {"class_b_unsupported_for_route", "class_c_origin"} <= set(qual.ineligible_reasons)
+    assert qual.suppress_inference and not qual.interval_eligible
+    assert result.p_value is None
+    assert all(c.shot_noise_95 is None for c in result.circuits)
+    for factor in (result.gates, result.readout):
+        assert getattr(factor, "low", None) is None and getattr(factor, "high", None) is None
+
+    profile, counts = str(run.profile_path), str(run.counts_path)
+    text = _invoke("compare", profile, counts).stdout
+    assert f"evidence        {CLASS_C_TEXT}" in text
+    assert "95% interval" not in text and "noise TVD 95%" not in text
+    data = _json("compare", profile, counts)
+    assert data["p_value"] is None
+    assert data["qualification"]["evidence_class"] == "C"
+    assert all(c["shot_noise_95"] is None for c in data["circuits"])
+    for axis in ("gates", "readout"):
+        assert data[axis].get("low") is None and data[axis].get("high") is None
+
+    factors = plan.profile.model_copy(update={"unmodeled_error": TRUTH})
+    factors_path = tmp_path / "factors.profile.json"
+    factors.save(factors_path)
+    scored = rank(
+        [("calibration", plan.profile.score(run.counts)), ("factors", factors.score(run.counts))]
+    )
+    assert all(f.p_value is None for _, f in scored.models)
+    (test,) = scored.tests
+    for rule in (test.log, test.quadratic):
+        assert (rule.p_value, rule.standard_error, rule.z) == (None, None, None)
+        assert rule.better == "neither"
+    assert test.log.reason == "class_c_hardware"
+    pair = _json("score", profile, str(factors_path), counts)["paired"][0]
+    assert pair["log"]["p_value"] is None and pair["quadratic"]["p_value"] is None
+    assert pair["better"] == "neither"
+
+    row = _assert_blocked(
+        table_script.build(tmp_path), "class_b_unsupported_for_route", "class_c_origin"
+    )
+    assert row["evidence_class"] == "C" and row["p_value"] is None
+    for axis in ("gates", "readout"):
+        assert row[axis].get("low") is None and row[axis].get("high") is None
+
+
+def test_a_fit_scored_on_its_own_counts_shows_the_training_improvement_only(
+    positive: Positive, tmp_path: Path
+) -> None:
+    counts = positive.run.counts
+    fitted = positive.result.fitted_profile()
+    reused = fitted.score(counts)
+    assert reused.training_overlap == "reused"
+    scored = rank([("calibration", positive.result.profile.score(counts)), ("fitted", reused)])
+    (test,) = scored.tests
+    assert test.log.reason == "training_reuse"
+    assert test.better == "neither"
+    for rule in (test.log, test.quadratic):
+        assert (rule.p_value, rule.standard_error, rule.z) == (None, None, None)
+
+    fitted_path = tmp_path / "fitted.profile.json"
+    fitted.save(fitted_path)
+    refs = (str(positive.run.profile_path), str(fitted_path), str(positive.run.counts_path))
+    assert "fitted on shots of these counts" in " ".join(_invoke("score", *refs).stdout.split())
+    pair = _json("score", *refs)["paired"][0]
+    assert (pair["reason"], pair["better"]) == ("training_reuse", "neither")
+    assert pair["log"]["p_value"] is None
+
+
+def test_a_fit_on_one_half_scores_the_other_half_as_an_independent_test(
+    plan: Plan, positive: Positive
+) -> None:
+    first, second = positive.run.counts.split(0.5, seed=1)
+    fitted = plan.profile.compare(first).fitted_profile()
+    assert fitted.score(first).training_overlap == "reused"
+    held_out = fitted.score(second)
+    assert held_out.training_overlap is None
+    (test,) = rank([("calibration", plan.profile.score(second)), ("fitted", held_out)]).tests
+    assert test.log.reason != "training_reuse"
+    assert test.log.p_value is not None
+    assert test.better == "neither"

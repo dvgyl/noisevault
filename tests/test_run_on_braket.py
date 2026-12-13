@@ -27,10 +27,11 @@ from conftest import require
 import noisevault as nv
 from noisevault import gates
 from noisevault.counts import PlannedCircuit, load_counts, plan, program_hash
+from noisevault.design import permute_circuits, select_paid_tests
 from noisevault.errors import NoiseVaultError, install_hint
 from noisevault.profile import Profile
 from noisevault.reference import MAX_QUBITS, Op
-from noisevault.suite import role, suite
+from noisevault.suite import TEST_SEED, role, suite
 
 require("braket.emulation.local_emulator")
 from botocore.exceptions import ClientError  # noqa: E402
@@ -174,6 +175,7 @@ class Run:
                 tests=options.get("tests", script.DEFAULT_TESTS),
                 max_circuits=options.get("max_circuits"),
                 single_task=options.get("single_task", False),
+                slot_id=options.get("slot_id"),
             )
         except NoiseVaultError:
             return None
@@ -453,6 +455,7 @@ def _reuse(monkeypatch: pytest.MonkeyPatch, arn: str, budget: str) -> Any:
             "tests": 2,
             "max_circuits": None,
             "single_task": False,
+            "slot_id": None,
         }
         return batch
 
@@ -2267,3 +2270,159 @@ def test_after_the_recapture_window_the_counts_save_as_inconclusive(
     assert measured.execution.options["calibration_binding"] == "inconclusive"
     assert not garnet.pending.exists()
     capsys.readouterr()
+
+
+# A paid series run ------------------------------------------------------------------------------
+
+
+@functools.cache
+def _series_batch(arn: str, budget: str, slot_id: str, tests: int = 2) -> Any:
+    target, _ = _target(arn)
+    return script.prepare(
+        target, 0, script.PRICES[arn], budget=Decimal(budget), tests=tests, slot_id=slot_id
+    )
+
+
+def test_a_series_slot_picks_the_middle_fixed_test_and_the_closest_fresh_test() -> None:
+    batch = _series_batch(GARNET, "2", "garnet-d1")
+    series = batch.series
+    fresh_seed, order_seed = script.series_seeds(GARNET, "garnet-d1")
+    assert (series["fixed_seed"], series["fresh_seed"], series["order_seed"]) == (
+        TEST_SEED,
+        fresh_seed,
+        order_seed,
+    )
+    assert fresh_seed != order_seed
+    made = suite(batch.profile, fresh=fresh_seed)
+    narrow = [c for c in made if len(c.qubits) <= MAX_QUBITS]
+    fixed, fresh = select_paid_tests(narrow, narrow)
+    assert (series["fixed_test"], series["fresh_test"]) == (fixed.name, fresh.name)
+    assert fixed.name.endswith(f"_s{TEST_SEED}") and fresh.name.endswith(f"_f{fresh_seed}")
+    assert program_hash(fixed) != program_hash(fresh)
+    tests = [c.name for c in batch.planned if role(c.name) in ("test_near", "test_far")]
+    assert sorted(tests) == sorted([fixed.name, fresh.name])
+    assert batch.design is not None and batch.design.identified
+
+
+def test_the_submission_order_is_the_recorded_permutation_and_its_inverse_undoes_it() -> None:
+    batch = _series_batch(GARNET, "2", "garnet-d1")
+    series = batch.series
+    logical = series["logical_circuits"]
+    assert logical == [c.name for c in batch.design.circuits]
+    assert [c.name for c in batch.planned] == [logical[i] for i in series["permutation"]]
+    assert [batch.planned[i].name for i in series["inverse_permutation"]] == logical
+    assert [c.name for c in batch.planned] != logical
+    again, permutation, inverse = permute_circuits(batch.design.circuits, series["order_seed"])
+    assert again == batch.planned
+    assert (list(permutation), list(inverse)) == (
+        series["permutation"],
+        series["inverse_permutation"],
+    )
+    assert [c.name for c in script._logical_order(batch.planned, series)] == logical
+
+
+def test_the_same_slot_gives_the_same_manifest_and_another_slot_gives_new_seeds() -> None:
+    target, _ = _target(GARNET)
+    first = script.build_manifest(_series_batch(GARNET, "2", "garnet-d1"), target)
+    again = script.prepare(
+        target, 0, script.PRICES[GARNET], budget=Decimal("2"), slot_id="garnet-d1"
+    )
+    assert script.build_manifest(again, target)[2] == first[2]
+    other = _series_batch(GARNET, "2", "garnet-d2").series
+    assert other["fixed_test"] == first[0]["series"]["fixed_test"]
+    assert other["fresh_seed"] != first[0]["series"]["fresh_seed"]
+    assert other["order_seed"] != first[0]["series"]["order_seed"]
+    assert script.series_seeds(CEPHEUS, "garnet-d1") != script.series_seeds(GARNET, "garnet-d1")
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [
+        ({"slot_id": None}, "no slot"),
+        ({"slot_id": "aqt-d1", "tests": 1}, "one test"),
+    ],
+)
+def test_a_run_outside_the_series_keeps_the_general_design(
+    options: dict[str, Any], reason: str
+) -> None:
+    del reason
+    target, _ = _target(GARNET)
+    batch = script.prepare(target, 0, script.PRICES[GARNET], budget=Decimal("2"), **options)
+    assert batch.series is None
+    assert "series" not in script.build_manifest(batch, target)[0]
+    assert not any("_f" in c.name for c in batch.planned)
+    assert batch.planned == batch.design.circuits
+
+
+def test_a_series_run_records_its_seeds_before_the_preview_and_maps_back_to_the_design(
+    garnet: Run, capsys: pytest.CaptureFixture[str]
+) -> None:
+    batch = _series_batch(GARNET, "2", "garnet-d1")
+    options = {"budget": Decimal("2"), "slot_id": "garnet-d1"}
+    assert garnet(confirm_cost=None, **options) is None
+    out = capsys.readouterr().out
+    series = batch.series
+    assert f"series          tests {series['fixed_test']} and {series['fresh_test']}" in out
+    manifest_path = garnet.output.with_name("dev.manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["series"] == series
+    assert [c["name"] for c in manifest["circuits"]] == [c.name for c in batch.planned]
+    hash12 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()[:12]
+    assert not garnet.hardware.tasks
+    manifest_path.unlink()
+    garnet.output.with_name("dev.device-pre.json").unlink()
+
+    shown = script._cents(batch.cost)
+    measured = garnet(confirm_cost=shown, confirm_hash=hash12, **options)
+    capsys.readouterr()
+    recorded = json.loads(json.dumps(measured.execution.options))
+    assert recorded["series"] == {**series, "execution_order": "unknown"}
+    assert [c.name for c in measured.circuits] == series["logical_circuits"]
+    assert [e["circuit"] for e in recorded["entries"]] == [c.name for c in batch.planned]
+    assert [c["name"] for c in recorded["planned_circuits"]] == [c.name for c in batch.planned]
+    attempt = _attempt(garnet)
+    assert attempt["series"] == series
+    assert attempt["execution_order"] == "unknown"
+    assert attempt["planned_circuits"] == [
+        {"name": c.name, "program_hash": program_hash(c)} for c in batch.planned
+    ]
+    assert len(garnet.hardware.tasks) == 1
+    assert load_counts(garnet.output) == measured
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda s: s.update(permutation=s["permutation"][::-1]),
+        lambda s: s.update(inverse_permutation=s["inverse_permutation"][1:]),
+        lambda s: s.update(logical_circuits=s["logical_circuits"][::-1]),
+        lambda s: s.update(permutation="0,1"),
+    ],
+    ids=["reversed_permutation", "short_inverse", "other_design_order", "not_a_list"],
+)
+def test_a_job_file_whose_permutation_does_not_map_back_is_damaged(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch, damage: Any
+) -> None:
+    monkeypatch.setattr(script, "collect", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt))
+    options = {"budget": Decimal("2"), "slot_id": "garnet-d1"}
+    with pytest.raises(NoiseVaultError):
+        garnet(**options)
+    lines = garnet.pending.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0])
+    damage(first["identity"]["series"])
+    garnet.pending.write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n")
+    with pytest.raises(NoiseVaultError) as caught:
+        garnet(confirm_cost=None, collect_only=True)
+    assert caught.value.message.startswith(f"{garnet.pending} is damaged")
+    assert not garnet.output.exists()
+
+
+def test_the_slot_id_reaches_the_design_from_the_command_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(script, "run", lambda **options: seen.update(options))
+    out = str(tmp_path / "x.counts.json")
+    argv = ["iqm_garnet", "--budget", "35", "--slot-id", "garnet-d1", "-o", out]
+    assert script.main(argv) == 0
+    assert (seen["budget"], seen["tests"], seen["slot_id"]) == (Decimal("35"), 2, "garnet-d1")

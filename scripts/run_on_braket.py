@@ -30,6 +30,13 @@ factor that ``nv compare`` fits.
 circuits. ``--budget USD`` runs the circuits and shots that ``noisevault.design.design`` picks
 for at most USD. It uses the task price of the selected submission layout.
 
+A run of a paid series gives ``--budget``, ``--tests 2`` and ``--slot-id``. Its two test
+circuits are the middle fixed-stream test and the closest fresh-stream test of
+``noisevault.design.select_paid_tests``, and the circuits go in the order of
+``noisevault.design.permute_circuits``. The device and the slot give the fresh-stream seed and
+the order seed, so the confirmation builds the same circuits in the same order. The manifest,
+the attempt record and the counts file record the seeds, the permutation and its inverse.
+
 ``--local PROPERTIES`` runs the circuits on the free Braket ``LocalEmulator`` of a saved
 properties file, with no AWS account. The emulator refuses a non-native gate and an unconnected
 pair, as the device would.
@@ -73,7 +80,13 @@ from noisevault.counts import (  # noqa: E402
     plan,
     program_hash,
 )
-from noisevault.design import MIN_SHOTS, Design, design  # noqa: E402
+from noisevault.design import (  # noqa: E402
+    MIN_SHOTS,
+    Design,
+    design,
+    permute_circuits,
+    select_paid_tests,
+)
 from noisevault.design import Price as DesignPrice  # noqa: E402
 from noisevault.errors import (  # noqa: E402
     NoiseVaultError,
@@ -84,7 +97,7 @@ from noisevault.errors import (  # noqa: E402
 )
 from noisevault.profile import Profile, file_bytes, ref_on_day, write_atomically  # noqa: E402
 from noisevault.reference import MAX_QUBITS  # noqa: E402
-from noisevault.suite import role, suite  # noqa: E402
+from noisevault.suite import TEST_SEED, role, suite  # noqa: E402
 
 DEFAULT_SHOTS = 4000
 DEFAULT_TESTS = 2
@@ -96,6 +109,8 @@ CONSOLE = "the Amazon Braket console"
 MANIFEST_SCHEMA = "nv_braket_manifest_1"
 ATTEMPT_SCHEMA = "nv_braket_attempt_1"
 ROLES = ("scheduled", "spare", "trial", "early")
+SERIES_RULE = "nv_paid_series_1"
+SERIES_TESTS = 2
 # Seconds to wait before each read of the device after the run.
 CAPTURE_DELAYS: tuple[float, ...] = (0.0, 30.0, 120.0)
 # How long after the end of the run a later collection may still read the device again.
@@ -248,6 +263,7 @@ class Batch:
     max_circuits: int | None = None
     gate_filtered: tuple[tuple[str, int], ...] = ()
     program_sources: tuple[str, ...] = ()
+    series: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -507,12 +523,14 @@ def prepare(
     tests: int = DEFAULT_TESTS,
     max_circuits: int | None = None,
     single_task: bool = False,
+    slot_id: str | None = None,
 ) -> Batch:
     """Plan circuits, shots, and cost for one run.
 
     ``deep`` runs ``suite`` in place of ``plan``. ``budget`` runs ``noisevault.design.design``
     on ``suite`` for that budget. The run drops circuits on more than ``MAX_QUBITS`` qubits,
-    because ``nv compare`` cannot score them.
+    because ``nv compare`` cannot score them. A ``budget`` with ``SERIES_TESTS`` tests and a
+    ``slot_id`` plans one run of a paid series (see ``series_seeds``).
     """
     _require_online(target)
     properties = target.properties
@@ -534,7 +552,13 @@ def prepare(
             live_total = limits.get("maximumTotalShots")
             limits["maximumTotalShots"] = cap if live_total is None else min(live_total, cap)
     chosen = None
-    made = suite(profile) if deep or budget is not None else plan(profile)
+    seeds = None
+    if budget is not None and tests == SERIES_TESTS and slot_id is not None:
+        seeds = series_seeds(target.arn, slot_id)
+    if seeds is not None:
+        made = suite(profile, fresh=seeds[0])
+    else:
+        made = suite(profile) if deep or budget is not None else plan(profile)
     narrow = tuple(c for c in made if len(c.qubits) <= MAX_QUBITS)
     gate_limit = MAX_NATIVE_GATES.get(target.arn)
     built_cache: dict[str, tuple[Any, str]] = {}
@@ -553,6 +577,17 @@ def prepare(
         pool = tuple(eligible)
     else:
         pool = narrow
+    paid_tests: tuple[PlannedCircuit, PlannedCircuit] | None = None
+    if seeds is not None:
+        try:
+            paid_tests = select_paid_tests(pool, pool)
+        except NoiseVaultError as exc:
+            raise NoiseVaultError(
+                f"{exc.message}. The script submitted nothing", hint=exc.hint
+            ) from None
+        keep = {c.name for c in paid_tests}
+        pool = tuple(c for c in pool if role(c.name) not in _TEST_ROLES or c.name in keep)
+    series = None
     if budget is None:
         planned = pool
     else:
@@ -568,6 +603,8 @@ def prepare(
         )
         _check_identified(chosen)
         planned, shots = chosen.circuits, chosen.shots
+        if seeds is not None and paid_tests is not None:
+            planned, series = _series(planned, paid_tests, seeds)
     _check_pairs(planned, properties, target.name)
     circuits_list: list[Any] = []
     sources_list: list[str] = []
@@ -605,7 +642,89 @@ def prepare(
         max_circuits=max_circuits,
         gate_filtered=tuple(gate_filtered),
         program_sources=sources,
+        series=series,
     )
+
+
+_TEST_ROLES = ("test_near", "test_far")
+
+
+def series_seeds(arn: str, slot_id: str) -> tuple[int, int]:
+    """The fresh-stream seed and the order seed of one slot of a paid series on ``arn``.
+
+    Each seed comes from its own SHA-256 domain of the device and the slot, so the two seeds are
+    independent of each other and of the fixed stream. The same device and slot give the same
+    seeds, so a preview and its confirmation plan the same circuits in the same order.
+    """
+
+    def derive(domain: str) -> int:
+        key = {"rule": SERIES_RULE, "domain": domain, "device_arn": arn, "slot_id": slot_id}
+        return int.from_bytes(hashlib.sha256(_canonical_json(key)).digest()[:4], "big")
+
+    return derive("fresh"), derive("order")
+
+
+def _series(
+    logical: Sequence[PlannedCircuit],
+    paid_tests: tuple[PlannedCircuit, PlannedCircuit],
+    seeds: tuple[int, int],
+) -> tuple[tuple[PlannedCircuit, ...], dict[str, Any]]:
+    """The circuits of a paid series run in their order of submission, and the series record.
+
+    ``permutation[i]`` is the design position of the circuit at submission position ``i``, and
+    ``inverse_permutation[j]`` is the submission position of the circuit at design position
+    ``j``.
+    """
+    names = [c.name for c in logical]
+    missing = [c.name for c in paid_tests if c.name not in names]
+    if missing:
+        raise NoiseVaultError(
+            f"the design leaves out the test circuits {', '.join(missing)}. The script submitted"
+            " nothing",
+            hint="give a larger --budget",
+        )
+    fresh_seed, order_seed = seeds
+    submitted, permutation, inverse = permute_circuits(logical, order_seed)
+    return submitted, {
+        "rule": SERIES_RULE,
+        "fixed_seed": TEST_SEED,
+        "fresh_seed": fresh_seed,
+        "order_seed": order_seed,
+        "fixed_test": paid_tests[0].name,
+        "fresh_test": paid_tests[1].name,
+        "logical_circuits": names,
+        "permutation": list(permutation),
+        "inverse_permutation": list(inverse),
+    }
+
+
+def _logical_order(planned: Sequence[PlannedCircuit], series: Any) -> tuple[PlannedCircuit, ...]:
+    """``planned`` in design order. Without a series record, ``planned`` stays as it is.
+
+    Raises ValueError when the recorded permutation does not map the submitted circuits back to
+    the recorded design order.
+    """
+    if series is None:
+        return tuple(planned)
+    count = len(planned)
+    permutation = series.get("permutation") if isinstance(series, Mapping) else None
+    inverse = series.get("inverse_permutation") if isinstance(series, Mapping) else None
+    logical = series.get("logical_circuits") if isinstance(series, Mapping) else None
+    valid = (
+        isinstance(permutation, list | tuple)
+        and isinstance(inverse, list | tuple)
+        and isinstance(logical, list | tuple)
+        and sorted(permutation) == list(range(count))
+        and len(inverse) == count
+        and all(isinstance(j, int) and 0 <= j < count for j in inverse)
+        and all(permutation[inverse[j]] == j for j in range(count))
+    )
+    if not valid:
+        raise ValueError("the series permutation does not match the planned circuits")
+    ordered = tuple(planned[inverse[j]] for j in range(count))
+    if [c.name for c in ordered] != list(logical):
+        raise ValueError("the series permutation does not give the recorded circuit order")
+    return ordered
 
 
 def _check_pairs(
@@ -1307,6 +1426,8 @@ def build_manifest(batch: Batch, target: Target) -> tuple[dict[str, Any], bytes,
             {"name": name, "native_gate_count": count} for name, count in batch.gate_filtered
         ],
     }
+    if batch.series is not None:
+        manifest["series"] = dict(batch.series)
     manifest_bytes = _canonical_json(manifest)
     return manifest, manifest_bytes, hashlib.sha256(manifest_bytes).hexdigest()
 
@@ -1360,8 +1481,13 @@ def _identity(
     scheduled_role: str,
     replaces_date: str | None,
 ) -> dict[str, Any]:
-    """The fields that name one submission. Each submission gets its own ``attempt_id``."""
-    return {
+    """The fields that name one submission. Each submission gets its own ``attempt_id``.
+
+    ``planned_circuits`` lists the circuits in their order of submission. A paid series run
+    also records its ``series``: the seeds, the two test circuits, the permutation and its
+    inverse.
+    """
+    identity: dict[str, Any] = {
         "attempt_id": "att_" + uuid.uuid4().hex[:16],
         "slot_id": slot_id,
         "scheduled_role": scheduled_role,
@@ -1373,6 +1499,9 @@ def _identity(
             {"name": c.name, "program_hash": program_hash(c)} for c in batch.planned
         ],
     }
+    if batch.series is not None:
+        identity["series"] = dict(batch.series)
+    return identity
 
 
 def _update_attempt(path: Path | None, updates: Mapping[str, Any]) -> bool:
@@ -1451,8 +1580,14 @@ def counts_file(
     device_capture: Mapping[str, Any] | None = None,
     raw_response: Mapping[str, Any] | None = None,
 ) -> MeasuredCounts:
-    """``check`` says why the binding to the planned calibration is inconclusive, or is None."""
-    circuits = [c for c in submitted.planned if c.name in ran.counts]
+    """``check`` says why the binding to the planned calibration is inconclusive, or is None.
+
+    The circuits of a paid series run go in their design order. Braket reports no order of
+    execution, so the series record gives ``execution_order`` "unknown".
+    """
+    series = submitted.identity.get("series")
+    logical = _logical_order(submitted.planned, series)
+    circuits = [c for c in logical if c.name in ran.counts]
     recorded: dict[str, Any] = {}
     if ran.times:
         recorded["tasks"] = list(ran.times)
@@ -1476,6 +1611,8 @@ def counts_file(
     if submitted.manifest_sha256 is not None:
         recorded["manifest_sha256"] = submitted.manifest_sha256
     recorded.update(submitted.identity)
+    if series is not None:
+        recorded["series"] = {**series, "execution_order": "unknown"}
     if raw_response is not None:
         recorded["raw_response"] = dict(raw_response)
     if raw_results is not None:
@@ -1683,6 +1820,7 @@ def run(
             tests=tests,
             max_circuits=max_circuits,
             single_task=single_task,
+            slot_id=slot_id,
         )
         _, manifest_bytes, manifest_sha256 = build_manifest(batch, target)
         hash12 = manifest_sha256[:12]
@@ -2033,6 +2171,11 @@ def run(
             "failed_circuits": [f["circuit"] for f in ran.failed],
             "mapping_mismatches": list(ran.mapping_mismatches),
             "task_count": len(submitted.tasks),
+            **(
+                {"execution_order": "unknown"}
+                if submitted.identity.get("series") is not None
+                else {}
+            ),
         },
     )
     try:
@@ -2138,6 +2281,14 @@ def summary(batch: Batch, target: Target, output: Path, *, manifest_hash: str | 
                 "gate limit",
                 f"dropped {plural(len(batch.gate_filtered), 'circuit')} above {limit} native gates"
                 f" ({names})",
+            )
+        )
+    if batch.series is not None:
+        labels.append(
+            (
+                "series",
+                f"tests {batch.series['fixed_test']} and {batch.series['fresh_test']}, order seed"
+                f" {batch.series['order_seed']}",
             )
         )
     if manifest_hash is not None:
@@ -2750,7 +2901,12 @@ def _parser() -> argparse.ArgumentParser:
         help="save the counts with an inconclusive binding when the device read after the run"
         " fails, without waiting for a later collection",
     )
-    parser.add_argument("--slot-id", metavar="ID", help="the schedule slot of this submission")
+    parser.add_argument(
+        "--slot-id",
+        metavar="ID",
+        help="the schedule slot of this submission. With --budget and --tests 2, the slot also"
+        " chooses the fresh test circuit and the order of the circuits",
+    )
     parser.add_argument(
         "--role",
         choices=ROLES,
