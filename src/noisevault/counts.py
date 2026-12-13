@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import operator
+import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -84,6 +85,7 @@ _MAX_SHOTS = 10_000_000_000
 _MAX_SPLIT_SHOTS = 10**9 - 1
 SPLIT_ALGORITHM = "multivariate_hypergeometric_v1"
 _LINEAGE_OPS = frozenset({"select", "split"})
+_SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
 BitOrder = Literal["clbit0_left", "qiskit"]
 
 
@@ -583,6 +585,15 @@ class MeasuredCounts(_Model):
         ):
             lineage["split_id"] = parent["split_id"]
             lineage["partition"] = parent["partition"]
+            # A selection keeps the digest of its split half at every depth, so a score can
+            # check that a complementary label belongs to the other half of the fitted split.
+            if parent.get("op") == "split":
+                lineage["split_counts_sha256"] = self.sha256
+                lineage["split_other_partition_sha256"] = _flipped_partition_sha256(self)
+            elif parent.get("op") == "select":
+                for key in ("split_counts_sha256", "split_other_partition_sha256"):
+                    if isinstance(parent.get(key), str):
+                        lineage[key] = parent[key]
         return self._derived([c.model_dump(mode="json") for c in chosen], lineage)
 
     def split(self, fraction: float, seed: int) -> tuple[MeasuredCounts, MeasuredCounts]:
@@ -695,6 +706,17 @@ def program_hash(circuit: PlannedCircuit) -> str:
     )
 
 
+def _flipped_partition_sha256(counts: MeasuredCounts) -> str:
+    """The ``sha256`` of ``counts`` with only the ``partition`` of its lineage changed from
+    ``"first"`` to ``"second"`` or from ``"second"`` to ``"first"``."""
+    lineage = dict(counts.execution.options["lineage"])
+    lineage["partition"] = "second" if lineage["partition"] == "first" else "first"
+    execution = counts.execution.model_copy(
+        update={"options": {**counts.execution.options, "lineage": lineage}}
+    )
+    return counts.model_copy(update={"execution": execution}).sha256
+
+
 def counts_lineage(counts: MeasuredCounts) -> dict[str, Any] | None:
     """The lineage that :meth:`MeasuredCounts.select` or :meth:`MeasuredCounts.split` recorded,
     or None for counts that a device or a simulation gave directly."""
@@ -705,6 +727,11 @@ def counts_lineage(counts: MeasuredCounts) -> dict[str, Any] | None:
     if not (isinstance(root, str) and isinstance(parent, str)):
         return None
     return json.loads(json.dumps(lineage))
+
+
+def is_sha256(value: Any) -> bool:
+    """True for ``sha256:`` and 64 lowercase hex digits."""
+    return isinstance(value, str) and _SHA256.fullmatch(value) is not None
 
 
 def is_analytical_subset(counts: MeasuredCounts) -> bool:

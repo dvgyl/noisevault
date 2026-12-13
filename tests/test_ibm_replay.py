@@ -36,7 +36,9 @@ KEEP = (
 )
 EVIDENCE = {"execution_calibration_bound": True, "executed_mapping_verified": True}
 CLIENT = "qiskit-ibm-runtime 0.49.0 SamplerV2, qiskit 2.5.2"
-JOB_ID = "d4secretjob0001"
+# The start of each fixture job ID. Each independent run has its own job: the seed of the run
+# ends the ID.
+JOB_ID = "d4secretjob"
 
 
 def _profile(device: str, when: datetime) -> nv.Profile:
@@ -73,13 +75,14 @@ def _save_run(
     evidence: bool = True,
     seed: int = 1,
 ) -> MeasuredCounts:
-    """Save ``<name>.counts.json`` and its execution profile in ``folder``."""
+    """Save ``<name>.counts.json`` and its execution profile in ``folder``. The job ID of the run
+    is ``JOB_ID`` and the seed."""
     profile = _profile(device, run_at - timedelta(hours=2))
     found = simulate(profile, _circuits(chain), shots=shots, seed=seed, run_at=run_at)
     data = found.to_dict()
     data["source"] = "hardware"
     data["execution"]["client"] = CLIENT
-    data["execution"]["job_ids"] = [JOB_ID]
+    data["execution"]["job_ids"] = [f"{JOB_ID}{seed:04d}"]
     known = {"default_shots": shots, **(EVIDENCE if evidence else {})}
     data["execution"]["options"] = known | (options or {})
     counts = MeasuredCounts.model_validate(data)
@@ -760,3 +763,57 @@ def test_an_execution_before_the_first_week_in_its_folder_is_an_early_run_of_its
     assert (run["cohort"], run["planned_week"], run["conflicts"]) == ("early", "2026-11-09", [])
     assert _fez_best(data)["state"] == "missing"
     assert _states(data)["early"] == 0 and data["coverage"]["historical"]["early"] == 1
+
+
+# The case of the review of 13 December, round 4 (R4-3): a copy of the Fez best run as the median
+# run of the week, with one more option. The two files have one job ID, the same circuits and the
+# same histograms, but their counts SHA-256 values differ.
+
+
+@pytest.mark.parametrize("job", [str, str.upper], ids=["same job ID", "job ID in capitals"])
+def test_one_ibm_job_in_two_runs_fills_no_slot(tmp_path: Path, job: Any) -> None:
+    best = _one_run(tmp_path)
+    folder = tmp_path / "ibm_fez" / WEEK_1.isoformat()
+    shutil.copy(folder / "best-deep.profile.json", folder / "median-deep.profile.json")
+    data = best.to_dict()
+    data["execution"]["options"]["comment"] = "copy"
+    data["execution"]["job_ids"] = [job(best.execution.job_ids[0])]
+    median = MeasuredCounts.model_validate(data)
+    median.save(folder / "median-deep.counts.json")
+    assert median.sha256 != best.sha256
+    frozen = {"rows": [_clean_frozen(best), _clean_frozen(median, chain="median")]}
+    for analysis in (None, frozen):
+        found = ibm_replay.replay(tmp_path, analysis, as_of=AS_OF)
+        assert found["coverage"]["main"] == {"runs": 2, "contradictory": 2, "interval_eligible": 0}
+        assert found["interval_eligible"] == 0
+        for run in found["runs"]:
+            assert run["conflicts"] == ["duplicate_job_id"] and run["contradictory"] is True
+            assert run["row"]["interval_eligible"] is False
+            assert "contradictory_attempt" in run["row"]["ineligible_reasons"]
+        for chain in ("best", "median"):
+            assert _slot(found, WEEK_1.isoformat(), "ibm_fez", chain)["state"] == "unmatched"
+        assert (_states(found)["unmatched"], _states(found)["complete"]) == (2, 0)
+        # The output names no job.
+        assert JOB_ID not in json.dumps(found).casefold()
+
+
+def test_one_ibm_job_in_two_weeks_fills_no_slot(tmp_path: Path) -> None:
+    best = _one_run(tmp_path)
+    later = _save_run(
+        tmp_path / "ibm_fez" / WEEK_2.isoformat(),
+        "best-deep",
+        "ibm_fez",
+        datetime(2026, 11, 24, 3, tzinfo=UTC),
+        seed=51,
+    )
+    data = ibm_replay.replay(tmp_path, as_of=AS_OF)
+    assert [r["conflicts"] for r in data["runs"]] == [[], []]
+    assert _states(data)["complete"] == 2
+    _rewrite(tmp_path, job_ids=list(later.execution.job_ids))
+    data = ibm_replay.replay(tmp_path, as_of=AS_OF)
+    assert best.sha256 not in {r["counts_sha256"] for r in data["runs"]}
+    assert [r["conflicts"] for r in data["runs"]] == [["duplicate_job_id"]] * 2
+    assert data["interval_eligible"] == 0
+    for week in (WEEK_1, WEEK_2):
+        assert _slot(data, week.isoformat(), "ibm_fez", "best")["state"] == "unmatched"
+    assert _states(data)["complete"] == 0

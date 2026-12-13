@@ -4,7 +4,7 @@ import json
 import math
 import os
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
@@ -1223,7 +1223,14 @@ def test_a_fit_with_no_lineage_warns_that_an_overlap_is_unknown() -> None:
     profile, data = _fit_data()
     fit = profile.compare(data).fitted_profile()
     block = fit.to_dict()["unmodeled_error"]
-    for key in ("root_counts", "split_id", "split_partition", "fit_circuits", "fit_programs"):
+    for key in (
+        "root_counts",
+        "split_id",
+        "split_partition",
+        "split_counts",
+        "fit_circuits",
+        "fit_programs",
+    ):
         block["fit"].pop(key, None)
     legacy = fit.model_copy(update={"unmodeled_error": block})
     _, fresh = _fit_data(seed=5)
@@ -1555,3 +1562,119 @@ def test_a_forged_split_partition_label_never_hides_training_reuse() -> None:
     for fit in (fit_full, fit_sub):
         assert score(fit, second).training_overlap is None
         assert score(fit, second).p_value is not None
+
+
+def _relabeled(counts: MeasuredCounts, *, drop: str | None = None) -> MeasuredCounts:
+    """``counts`` with the other partition label, and without the lineage key ``drop``."""
+    data = counts.to_dict()
+    lineage = data["execution"]["options"]["lineage"]
+    lineage["partition"] = "second" if lineage["partition"] == "first" else "first"
+    if drop is not None:
+        del lineage[drop]
+    return MeasuredCounts.model_validate(data)
+
+
+@cache
+def _split_fits() -> tuple[MeasuredCounts, MeasuredCounts, Profile, Profile]:
+    kingston = nv.load(KINGSTON)
+    first, second = load_counts(SUITE_EXAMPLE).split(0.5, seed=3)
+    fit_sub = kingston.compare(first.select(TRAIN)).fitted_profile()
+    fit_full = kingston.compare(first).fitted_profile()
+    return first, second, fit_sub, fit_full
+
+
+@pytest.mark.parametrize(
+    ("fit_on", "forged"),
+    [
+        # A relabeled selection of the fitted half, after a fit on a selection of that half.
+        ("sub", lambda first: _relabeled(first.select(["readout"]))),
+        ("sub", lambda first: _relabeled(first.select(["readout", "mirror"]))),
+        ("sub", lambda first: _relabeled(first.select(["readout", "readout_1"]))),
+        # A relabeled selection of a selection, after a fit on the whole half.
+        (
+            "full",
+            lambda first: _relabeled(first.select(["readout", "readout_1"]).select(["readout"])),
+        ),
+        # A relabeled half, then a selection of it.
+        ("sub", lambda first: _relabeled(first).select(["readout"])),
+        ("full", lambda first: _relabeled(first).select(["readout"])),
+        ("full", lambda first: _relabeled(first).select(["readout", "mirror"]).select(["readout"])),
+        # A relabeled selection without one of its split digests.
+        (
+            "sub",
+            lambda first: _relabeled(first.select(["readout"]), drop="split_counts_sha256"),
+        ),
+        (
+            "sub",
+            lambda first: _relabeled(
+                first.select(["readout"]), drop="split_other_partition_sha256"
+            ),
+        ),
+    ],
+)
+def test_a_relabeled_selection_of_the_fitted_half_withholds_the_test(
+    fit_on: str, forged: Callable[[MeasuredCounts], MeasuredCounts]
+) -> None:
+    first, _, fit_sub, fit_full = _split_fits()
+    fit = fit_sub if fit_on == "sub" else fit_full
+
+    found = score(fit, forged(first))
+
+    assert found.training_overlap == "reused"
+    assert found.p_value is None and found.excess_noise_95 is None
+
+
+def test_a_selection_without_split_digests_withholds_the_test_on_shared_programs() -> None:
+    first, second, fit_sub, _ = _split_fits()
+    for key in ("split_counts_sha256", "split_other_partition_sha256"):
+        data = second.select(["readout"]).to_dict()
+        del data["execution"]["options"]["lineage"][key]
+        found = score(fit_sub, MeasuredCounts.model_validate(data))
+        assert found.training_overlap == "reused" and found.p_value is None
+    # A selection with disjoint programs shares no shot without any split record.
+    data = second.select(HELD_FAR).to_dict()
+    del data["execution"]["options"]["lineage"]["split_counts_sha256"]
+    assert score(fit_sub, MeasuredCounts.model_validate(data)).training_overlap is None
+
+
+def test_a_fit_without_a_split_digest_withholds_the_test_on_the_other_half() -> None:
+    first, second, fit_sub, _ = _split_fits()
+    data = fit_sub.to_dict()
+    del data["unmodeled_error"]["fit"]["split_counts"]
+    legacy = Profile.model_validate(data)
+
+    for target in (second, second.select(["readout"])):
+        found = score(legacy, target)
+        assert found.training_overlap == "reused" and found.p_value is None
+    assert score(legacy, second.select(HELD_FAR)).training_overlap is None
+
+
+@pytest.mark.parametrize("fit_on", ["sub", "full"])
+def test_the_other_half_and_its_selections_keep_the_test(fit_on: str) -> None:
+    first, second, fit_sub, fit_full = _split_fits()
+    fit = fit_sub if fit_on == "sub" else fit_full
+    held = [
+        second,
+        second.select(HELD_FAR),
+        second.select(["readout"]),
+        second.select(["readout", "readout_1"]).select(["readout"]),
+    ]
+    if fit_on == "sub":
+        held.append(first.select(HELD_FAR))
+
+    for target in held:
+        found = score(fit, target)
+        assert found.training_overlap is None and found.p_value is not None
+
+
+def test_a_fit_on_a_nested_split_half_keeps_the_test_on_the_other_nested_half() -> None:
+    first, _, _, _ = _split_fits()
+    low, high = first.split(0.5, seed=2)
+    fit = nv.load(KINGSTON).compare(low.select(TRAIN)).fitted_profile()
+    assert fit.unmodeled_error.fit.split_counts == low.sha256
+
+    for target in (high, high.select(["readout"])):
+        found = score(fit, target)
+        assert found.training_overlap is None and found.p_value is not None
+    for target in (_relabeled(low), _relabeled(low.select(["readout"])), first):
+        assert score(fit, target).training_overlap == "reused"

@@ -221,19 +221,24 @@ def _vendors(names: Sequence[str]) -> str:
 
 
 def _hardware(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """The permitted hardware acquisitions: rows with counts that did not fail.
+    """The permitted hardware acquisitions: rows with counts that did not fail, one per run.
 
     A failed attempt without counts adds no hardware run and no run date. A row without
     publication permission adds nothing, so the page never shows its device, date or values.
+    Copies of one row with the same counts digest count once, as in the table summary.
     """
-    return [
-        r
-        for r in rows
-        if r.get("source") != "simulated"
-        and publication_permitted(r)
-        and (r.get("run_counts") is not None or r.get("counts") is not None)
-        and r.get("completion") != "failed"
-    ]
+    found: dict[str, Mapping[str, Any]] = {}
+    for r in rows:
+        digest = r.get("run_counts") or r.get("counts")
+        if (
+            r.get("source") != "simulated"
+            and publication_permitted(r)
+            and digest is not None
+            and r.get("completion") != "failed"
+        ):
+            key = str(digest).strip().lower().removeprefix("sha256:")
+            found.setdefault(key, r)
+    return list(found.values())
 
 
 def _mismatch(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:

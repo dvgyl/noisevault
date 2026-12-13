@@ -719,7 +719,7 @@ def _usage(week: Path, kind: str, **record: Any) -> None:
 
 
 # The plan line of a job file: the frozen runner saves the planned circuits before it submits.
-PLAN_LINE = {"planned": [{"name": "readout"}]}
+PLAN_LINE = {"planned": [{"name": "readout", "qubits": [0, 1, 2, 3], "ops": []}]}
 
 
 def _job_file(week: Path, name: str, *lines: Any) -> None:
@@ -790,7 +790,9 @@ def test_a_damaged_usage_file_blocks_submission(tmp_path: Path) -> None:
     assert _check(tmp_path, date(2026, 12, 10))[2] == "unresolved"
 
 
-CIRCUIT = {"name": "readout_1", "shots": 1250, "counts": {"0000": 1250}}
+CIRCUIT = {"name": "readout_1", "qubits": [0, 1, 2, 3], "shots": 1250, "counts": {"0000": 1250}}
+# A circuit on one qubit, for the cases of one damaged field.
+ONE = {"name": "r", "qubits": [0]}
 
 
 def _circuits(*circuits: Any) -> str:
@@ -814,15 +816,30 @@ DAMAGED_COUNTS = {
     "date only": json.dumps({"run_at": "2026-12-15", "circuits": [CIRCUIT]}),
     "start not text": json.dumps({"run_at": 1765789200, "circuits": [CIRCUIT]}),
     "no name": _circuits(CIRCUIT | {"name": ""}),
-    "no shots": _circuits({"name": "r", "counts": {"0": 5}}),
-    "shots true": _circuits({"name": "r", "shots": True, "counts": {"0": 1}}),
-    "zero shots": _circuits({"name": "r", "shots": 0, "counts": {"0": 0}}),
-    "no counts": _circuits({"name": "r", "shots": 5, "counts": {}}),
-    "negative count": _circuits({"name": "r", "shots": 1, "counts": {"0": 2, "1": -1}}),
-    "count true": _circuits({"name": "r", "shots": 1, "counts": {"0": True}}),
-    "empty bit string": _circuits({"name": "r", "shots": 1, "counts": {"": 1}}),
-    "counts that do not sum to the shots": _circuits({"name": "r", "shots": 9, "counts": {"0": 5}}),
+    "no shots": _circuits(ONE | {"counts": {"0": 5}}),
+    "shots true": _circuits(ONE | {"shots": True, "counts": {"0": 1}}),
+    "zero shots": _circuits(ONE | {"shots": 0, "counts": {"0": 0}}),
+    "no counts": _circuits(ONE | {"shots": 5, "counts": {}}),
+    "negative count": _circuits(ONE | {"shots": 1, "counts": {"0": 2, "1": -1}}),
+    "count true": _circuits(ONE | {"shots": 1, "counts": {"0": True}}),
+    "empty bit string": _circuits(ONE | {"shots": 1, "counts": {"": 1}}),
+    "counts that do not sum to the shots": _circuits(ONE | {"shots": 9, "counts": {"0": 5}}),
     "one whole circuit and one damaged circuit": _circuits(CIRCUIT, {"name": "r"}),
+    # The cases of the review of 13 December, round 4: a key that is no bit string, and keys of
+    # two widths. The counts reader requires bit strings with one bit for each measured qubit.
+    "key that is no bit string": _circuits(CIRCUIT | {"counts": {"not-bits": 1250}}),
+    "keys of two widths": _circuits(CIRCUIT | {"counts": {"0": 400, "11": 850}}),
+    "key of 0, 1 and 2": _circuits(CIRCUIT | {"counts": {"0102": 1250}}),
+    "keys wider than the qubits": _circuits(CIRCUIT | {"counts": {"00000": 1250}}),
+    "keys wider than the measured qubits": _circuits(CIRCUIT | {"measured": [0, 2]}),
+    "no qubits": _circuits({k: v for k, v in CIRCUIT.items() if k != "qubits"}),
+    "empty qubits": _circuits(CIRCUIT | {"qubits": []}),
+    "qubits not a list": _circuits(CIRCUIT | {"qubits": 4}),
+    "qubit true": _circuits(CIRCUIT | {"qubits": [True, 1, 2, 3]}),
+    "measured qubit outside the circuit": _circuits(
+        CIRCUIT | {"measured": [0, 4], "counts": {"00": 1250}}
+    ),
+    "empty measured": _circuits(CIRCUIT | {"measured": [], "counts": {"": 1250}}),
 }
 
 
@@ -925,6 +942,25 @@ NOT_A_KNOWN_JOB = {
     "empty plan": ("best-deep.job.json", [{"planned": []}, {"job_id": "a"}]),
     "plan not a list": ("best-deep.job.json", [{"planned": {"name": "r"}}, {"job_id": "a"}]),
     "null plan": ("best-deep.job.json", [{"planned": None}, {"job_id": "a"}]),
+    # The case of the review of 13 December, round 4: a plan of one null item.
+    "null plan item": ("best-deep.job.json", [{"planned": [None]}, {"job_id": "x"}]),
+    "a whole plan item and a null item": (
+        "best-deep.job.json",
+        [{"planned": [*PLAN_LINE["planned"], None]}, {"job_id": "x"}],
+    ),
+    "plan item that is text": ("best-deep.job.json", [{"planned": ["readout"]}, {"job_id": "x"}]),
+    "plan item with no qubits": (
+        "best-deep.job.json",
+        [{"planned": [{"name": "readout"}]}, {"job_id": "x"}],
+    ),
+    "plan item with no name": (
+        "best-deep.job.json",
+        [{"planned": [{"name": "", "qubits": [0]}]}, {"job_id": "x"}],
+    ),
+    "plan item with empty qubits": (
+        "best-deep.job.json",
+        [{"planned": [{"name": "readout", "qubits": []}]}, {"job_id": "x"}],
+    ),
     "suffix under another name": ("best-deep.other.job.json", [PLAN_LINE, {"job_id": "job-1"}]),
     "junk under the chain name": ("best-deep.x.job.json", ["plan\n"]),
     "unknown chain": ("best-deeper.job.json", [PLAN_LINE, {"job_id": "job-1"}]),
@@ -1017,7 +1053,14 @@ def test_a_campaign_folder_without_a_proven_origin_blocks_submission(tmp_path: P
     assert _check(missing, DECEMBER_14, origin="")[2] == "restore_unverified"
 
 
-CALIBRATION = {"noisevault": "1", "device": {"name": "ibm_fez"}}
+CALIBRATION = {"noisevault": "1.0", "device": {"name": "ibm_fez"}}
+# The usage records of the review of 13 December, round 4, in the order of its table: the value
+# of the disposition that the JSON reader keeps is the last one.
+DUPLICATE_DISPOSITION = (
+    '{"usage_s":14,"disposition":null}',
+    '{"usage_s":14,"disposition":null,"disposition":"not submitted"}',
+    '{"usage_s":14,"disposition":"not submitted","disposition":null}',
+)
 CHAINS = {"best": {"qubits": [0, 1], "error": 0.1}, "median": {"qubits": [2, 3], "error": 0.2}}
 
 
@@ -1082,8 +1125,12 @@ USABLE_RECORDS: dict[str, tuple[str, Any]] = {
     "whole-number usage estimate": ("best-deep.usage.json", {"usage_s": 14}),
     "usage disposition": ("best-deep.usage.json", {"disposition": "not submitted"}),
     "chains": ("chains.json", CHAINS),
+    "chains as the campaign saves them": ("chains.json", {"calibration": "abc", **CHAINS}),
     "one chain": ("chains.json", {"median": CHAINS["median"]}),
     "calibration": ("calibration.json", CALIBRATION),
+    # A usage file with a disposition two times keeps its estimate, so it is a record. It is a
+    # submission with no known outcome all the same.
+    "usage with a disposition two times": ("best-deep.usage.json", DUPLICATE_DISPOSITION[1]),
 }
 NO_RECORD: dict[str, tuple[str, Any]] = {
     "empty profile": ("best-deep.profile.json", {}),
@@ -1097,6 +1144,25 @@ NO_RECORD: dict[str, tuple[str, Any]] = {
     "usage not an object": ("best-deep.usage.json", [14.0]),
     "empty chains": ("chains.json", {}),
     "chains of other names": ("chains.json", {"third": {}}),
+    # The cases of the review of 13 December, round 4.
+    "null chain": ("chains.json", {"best": None}),
+    "null calibration": ("calibration.json", {"noisevault": None, "device": None}),
+    "a null chain beside a whole chain": ("chains.json", {**CHAINS, "best": None}),
+    "chain with no qubits": ("chains.json", {"best": {"error": 0.1}}),
+    "chain with empty qubits": ("chains.json", {"best": {"qubits": [], "error": 0.1}}),
+    "chain with no error": ("chains.json", {"best": {"qubits": [0, 1]}}),
+    "chain error true": ("chains.json", {"best": {"qubits": [0, 1], "error": True}}),
+    "calibration with an empty format": ("calibration.json", CALIBRATION | {"noisevault": ""}),
+    "calibration with a device of no name": ("calibration.json", CALIBRATION | {"device": {}}),
+    "calibration with a device name of null": (
+        "calibration.json",
+        CALIBRATION | {"device": {"name": None}},
+    ),
+    "calibration with a device as text": ("calibration.json", CALIBRATION | {"device": "ibm_fez"}),
+    "usage with a disposition two times and no estimate": (
+        "best-deep.usage.json",
+        '{"disposition":null,"disposition":"not submitted"}',
+    ),
     "calibration with no device": ("calibration.json", {"noisevault": "1"}),
     "calibration with no format": ("calibration.json", {"device": {"name": "ibm_fez"}}),
     "damaged calibration": ("calibration.json", "{"),
@@ -1157,6 +1223,16 @@ REVIEW_INPUTS = {
         json.dumps(PLAN_LINE) + '\n{"job_id":"a","job_id":"b"}\n',
     ),
     "a job id with no plan": ("best-deep.job.json", '{"job_id":"a"}\n'),
+    # The cases of the review of 13 December, round 4.
+    "a null plan item": ("best-deep.job.json", '{"planned":[null]}\n{"job_id":"x"}\n'),
+    "a key that is no bit string": (
+        "best-deep.counts.json",
+        _circuits(CIRCUIT | {"counts": {"not-bits": 1250}}),
+    ),
+    "keys of two widths": (
+        "best-deep.counts.json",
+        _circuits(CIRCUIT | {"counts": {"0": 400, "11": 850}}),
+    ),
 }
 
 
@@ -1178,6 +1254,156 @@ def test_each_input_of_the_review_blocks_submission_in_both_checks(
     assert script.Campaign(root=tmp_path, account=None, budget=None)._unknown() == [
         ("ibm_fez", DECEMBER_14.isoformat(), "best-deep")
     ]
+
+
+# Each usage record leaves the 14 s reservation of best-deep with no known outcome: the record
+# has no single terminal disposition. A key two times in one object is no single value.
+UNKNOWN_USAGE = {
+    "null": DUPLICATE_DISPOSITION[0],
+    "null, then not submitted": DUPLICATE_DISPOSITION[1],
+    "not submitted, then null": DUPLICATE_DISPOSITION[2],
+    "not submitted two times": '{"usage_s":14,"disposition":"not submitted",'
+    '"disposition":"not submitted"}',
+    "terminal values of both kinds": '{"usage_s":14,"disposition":"not submitted",'
+    '"disposition":"no job in the IBM account"}',
+    "estimate two times": '{"usage_s":14,"usage_s":0,"disposition":"not submitted"}',
+    "a smaller estimate last": '{"usage_s":14,"usage_s":2,"disposition":null}',
+    "a key two times in an inner object": '{"usage_s":14,"disposition":"not submitted",'
+    '"detail":{"a":1,"a":2}}',
+}
+
+
+def _local(root: Path) -> Any:
+    """The campaign script of the checkout on ``root``, with 600 s of QPU time left."""
+    from fake_ibm import load_script
+
+    script = load_script("ibm_campaign")
+    account = script.Account(
+        pull=lambda device, at: pytest.fail("pulled"),
+        open_backend=lambda device, fractional: pytest.fail("opened"),
+        open_job=lambda job_id: pytest.fail("opened a job"),
+        remaining_s=lambda: 600.0,
+    )
+    budget = script.Budget(lambda: 600.0, script.DEFAULT_RESERVE_S)
+    return script.Campaign(root=root, account=account, budget=budget)
+
+
+@pytest.mark.parametrize("case", UNKNOWN_USAGE, ids=list(UNKNOWN_USAGE))
+def test_a_usage_record_with_no_single_terminal_disposition_keeps_its_reservation(
+    tmp_path: Path, case: str
+) -> None:
+    from noisevault.errors import NoiseVaultError
+
+    # The table of R4-1: a fresh campaign root with only this usage file, on 14 December.
+    week = tmp_path / "ibm_fez" / DECEMBER_14.isoformat()
+    week.mkdir(parents=True)
+    usage = week / "best-deep.usage.json"
+    usage.write_text(UNKNOWN_USAGE[case] + "\n")
+    assert _check(tmp_path, DECEMBER_14, "ibm_fez") == ("collect", [], "unresolved")
+    assert preflight.unresolved(week, "best-deep") is True
+    assert preflight.exposure(tmp_path) == "unresolved"
+    local = _local(tmp_path)
+    assert local._unknown() == [("ibm_fez", DECEMBER_14.isoformat(), "best-deep")]
+    assert local._reserved_s() == 14.0
+    before = usage.read_bytes()
+    with pytest.raises(NoiseVaultError, match="no known outcome"):
+        local._approve(week, "best-deep", SimpleNamespace(usage_s=14.0))
+    assert usage.read_bytes() == before
+    # The study receipt gives the chain no verified terminal disposition.
+    assert receipt.open_usage(usage) is True
+    assert receipt.observe(tmp_path)[("ibm_fez", DECEMBER_14, "best")]["waiting"] is True
+
+
+@pytest.mark.parametrize("disposition", ["not submitted", "no job in the IBM account"])
+def test_a_usage_record_with_one_terminal_disposition_releases_its_reservation(
+    tmp_path: Path, disposition: str
+) -> None:
+    # The control of the table: the same record with one terminal disposition.
+    week = tmp_path / "ibm_fez" / DECEMBER_14.isoformat()
+    week.mkdir(parents=True)
+    usage = week / "best-deep.usage.json"
+    usage.write_text(json.dumps({"usage_s": 14, "disposition": disposition}) + "\n")
+    assert _check(tmp_path, DECEMBER_14, "ibm_fez") == ("submit", [], None)
+    local = _local(tmp_path)
+    assert local._unknown() == [] and local._reserved_s() == 0.0
+    local._approve(week, "best-deep", SimpleNamespace(usage_s=14.0))
+    assert json.loads(usage.read_text()) == {"usage_s": 14.0}
+    assert receipt.open_usage(usage) is True
+    usage.write_text(json.dumps({"usage_s": 14, "disposition": disposition}) + "\n")
+    assert receipt.open_usage(usage) is False
+    assert receipt.observe(tmp_path) == {}
+
+
+@pytest.mark.parametrize(
+    "circuit",
+    [
+        CIRCUIT,
+        CIRCUIT | {"measured": None},
+        CIRCUIT | {"measured": [0, 2], "counts": {"01": 1000, "10": 250}},
+        CIRCUIT | {"qubits": [7], "counts": {"0": 600, "1": 650}},
+    ],
+    ids=["all qubits", "measured null", "two measured qubits", "one qubit"],
+)
+def test_counts_of_bit_strings_of_the_measured_width_are_whole_in_both_checks(
+    tmp_path: Path, circuit: dict[str, Any]
+) -> None:
+    from fake_ibm import load_script
+
+    script = load_script("ibm_campaign")
+    path = tmp_path / "best-deep.counts.json"
+    path.write_text(_circuits(circuit))
+    assert preflight.valid_counts(path) is script._valid_counts(path) is True
+
+
+def test_counts_and_job_files_of_the_counts_library_are_whole_in_both_checks(
+    tmp_path: Path,
+) -> None:
+    from fake_ibm import load_script
+
+    import noisevault as nv
+    from noisevault.counts import plan, simulate
+
+    script = load_script("ibm_campaign")
+    profile = nv.Profile.uniform(
+        "ibm_fez",
+        technology="superconducting",
+        num_qubits=4,
+        one_qubit_error=0.002,
+        two_qubit_error=0.02,
+        readout_error=0.02,
+        one_qubit_ns=30,
+        two_qubit_ns=60,
+        connectivity=[(0, 1), (1, 2), (2, 3)],
+    )
+    planned = plan(profile)
+    simulate(profile, planned, shots=100, seed=1).save(tmp_path / "best.counts.json")
+    path = tmp_path / "best.counts.json"
+    assert preflight.valid_counts(path) is script._valid_counts(path) is True
+    # The plan line as run_on_ibm.py saves it, then the job id.
+    plan_line = {"planned": [c.model_dump(mode="json") for c in planned]}
+    _job_file(tmp_path, "best.job.json", plan_line, {"job_id": "job-1"})
+    job = tmp_path / "best.job.json"
+    assert preflight.known_job(job) is script._known_job(job) is True
+
+
+@pytest.mark.parametrize(
+    ("name", "data"),
+    [
+        ("chains.json", {"best": None}),
+        ("calibration.json", {"noisevault": None, "device": None}),
+    ],
+    ids=["null chain", "null calibration"],
+)
+def test_a_restored_folder_with_only_a_null_plan_of_the_week_is_no_restored_state(
+    tmp_path: Path, name: str, data: Any
+) -> None:
+    # The cases of the review of 13 December, round 4: a Fez folder of 7 December with one file.
+    _record(tmp_path / "ibm_fez" / "2026-12-07", name, data)
+    assert preflight.has_state(tmp_path) is False
+    assert _check(tmp_path, DECEMBER_14) == ("collect", [], "restore_unverified")
+    _week_plan(tmp_path / "ibm_fez" / "2026-12-07")
+    assert preflight.has_state(tmp_path) is True
+    assert _check(tmp_path, DECEMBER_14) == ("submit", [], None)
 
 
 def test_weeks_1_to_8_submit_only_the_registered_revision_on_the_registered_devices(
@@ -1497,7 +1723,9 @@ class _AcceptedJob:
         return self._id
 
 
-def scenario(root, control):
+# An account whose sampler loses the reply of the first job that IBM accepts, and the list of
+# the accepted jobs.
+def lost_first_reply():
     accepted, jobs = [], {}
 
     class LostReply(base):
@@ -1517,6 +1745,11 @@ def scenario(root, control):
         open_job=lambda job_id: jobs[job_id],
         remaining_s=lambda: 600.0,
     )
+    return account, accepted
+
+
+def scenario(root, control):
+    account, accepted = lost_first_reply()
     today = date(2026, 12, 14)
     with contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -1548,16 +1781,59 @@ def scenario(root, control):
         "blocked": blocked,
         "statuses": [[s.chain, s.state] for s in statuses],
         "files": sorted(p.name for p in week.iterdir() if ".job." in p.name or ".usage." in p.name),
+        "known": sorted(p.name for p in week.glob("*.job.json") if check.known_job(p)),
         "after": check.exposure(root),
     }
 
 
+# The step for the best chain of Fez on 14 December: IBM accepts one job and the reply is lost.
+# Then record replaces the usage file of the chain, with its estimate in place of USAGE, and the
+# step runs again.
+def again(root, record):
+    account, accepted = lost_first_reply()
+    today = date(2026, 12, 14)
+    week = root / "ibm_fez" / today.isoformat()
+
+    def run():
+        with contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return step.submit_week(
+                campaign, account, root, ["ibm_fez"], ("best",), 100, today, check.exposure
+            )[1]
+
+    first = run()
+    files = sorted(p.name for p in week.iterdir() if ".job." in p.name or ".usage." in p.name)
+    usage = week / "best.usage.json"
+    seconds = json.loads(usage.read_text())["usage_s"]
+    usage.write_text(record.replace("USAGE", json.dumps(seconds)))
+    before = check.exposure(root)
+    second = run()
+    return {
+        "first": first,
+        "files": files,
+        "before": before,
+        "blocked": second,
+        "accepted": len(accepted),
+    }
+
+
+RECORDS = {
+    "null, then not submitted": '{"usage_s":USAGE,"disposition":null,'
+    '"disposition":"not submitted"}',
+    "not submitted, then null": '{"usage_s":USAGE,"disposition":"not submitted",'
+    '"disposition":null}',
+    "not submitted": '{"usage_s":USAGE,"disposition":"not submitted"}',
+}
 print(
     json.dumps(
         {
             "deep_kinds": list(step.kinds_of(campaign, "deep")),
             "alone": scenario(work / "alone", False),
             "step": scenario(work / "step", True),
+            "again": {
+                name: again(work / f"again-{i}", text)
+                for i, (name, text) in enumerate(RECORDS.items())
+            },
         }
     )
 )
@@ -1614,6 +1890,25 @@ def test_the_frozen_campaign_code_gets_one_job_after_a_lost_reply(tmp_path: Path
     assert step["files"] == ["best.usage.json"]
     assert ["median", "submitted"] not in step["statuses"]
     assert step["statuses"][0] == ["best", "error"]
+    # The job file of the frozen runner is a known job in both checks.
+    from fake_ibm import load_script
+
+    script = load_script("ibm_campaign")
+    assert alone["known"] == ["median.job.json"]
+    job = tmp_path / "alone" / "ibm_fez" / "2026-12-14" / "median.job.json"
+    assert preflight.known_job(job) is script._known_job(job) is True
+    # The acceptance check of R4-1: the step stops at the lost reply with only the usage file of
+    # best. A usage record with the disposition two times, in either order, keeps the step from
+    # a second job. One terminal disposition is the control: the step then submits again.
+    again = found["again"]
+    for name, case in again.items():
+        assert case["first"] == "unresolved" and case["files"] == ["best.usage.json"], name
+    for name in ("null, then not submitted", "not submitted, then null"):
+        assert again[name]["before"] == again[name]["blocked"] == "unresolved", name
+        assert again[name]["accepted"] == 1, name
+    control = again["not submitted"]
+    assert control["before"] is None and control["blocked"] is None
+    assert control["accepted"] == 2
 
 
 # The parent of a study run.
@@ -1907,7 +2202,9 @@ def _counts(week: Path, kind: str, run_at: datetime, *, gz: bool = False) -> str
     parsed = {
         "run_at": run_at.isoformat().replace("+00:00", "Z"),
         "execution": {"job_ids": [JOB_ID]},
-        "circuits": [{"name": "readout_1", "shots": 1250, "counts": {"0000": 1250}}],
+        "circuits": [
+            {"name": "readout_1", "qubits": [0, 1, 2, 3], "shots": 1250, "counts": {"0000": 1250}}
+        ],
     }
     data = json.dumps(parsed, indent=1).encode()
     path = week / f"{kind}.counts.json"

@@ -436,10 +436,22 @@ jobs:
                   return None, sha256(data), None
 
 
+          def unique_keys(pairs):
+              """The JSON object of ``pairs``. A key two times in one object raises ValueError:
+              the JSON reader would keep only its last value."""
+              found = {}
+              for key, value in pairs:
+                  if key in found:
+                      raise ValueError(f"the key {key!r} is two times in one object")
+                  found[key] = value
+              return found
+
+
           def open_usage(path):
-              """True for a usage file with no terminal disposition."""
+              """True for a usage file with no terminal disposition. A file that is not JSON, is
+              not an object or has a key two times in one object has no verified disposition."""
               try:
-                  record = json.loads(path.read_text(encoding="utf-8"))
+                  record = json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
               except (OSError, ValueError):
                   return True
               return not isinstance(record, dict) or record.get("disposition") not in TERMINAL

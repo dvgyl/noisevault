@@ -20,7 +20,14 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 import numpy as np
 
 from .compare import _duration, _wrap
-from .counts import counts_lineage, outcome_probabilities, program_hash, refuse_wide
+from .counts import (
+    _flipped_partition_sha256,
+    counts_lineage,
+    is_sha256,
+    outcome_probabilities,
+    program_hash,
+    refuse_wide,
+)
 from .errors import CountsError, NoiseVaultError, did_you_mean, joined, plural, qubit_loci
 from .profile import _sha256, iso_z, ref_on_day
 from .qualification import (
@@ -446,9 +453,10 @@ def training_overlap(
     "reused" when the scored circuits can share shots with the fitted counts: the same
     ``sha256``, or the same root run without the other part of the same split, and in both
     cases a fitted program or a fitted circuit name among the scored circuits. Complementary
-    parts of one split share no shot. "reused" also when the fit records a circuit or a program
-    that counts with every fitted circuit do not hold, because such a record cannot show which
-    shots the fit used. Counts with every fitted circuit are the fitted counts, the unsplit root,
+    parts of one split share no shot, when the lineage verifies that the counts come from the
+    other split half. "reused" also when the fit records a circuit or a program that counts
+    with every fitted circuit do not hold, because such a record cannot show which shots the
+    fit used. Counts with every fitted circuit are the fitted counts, the unsplit root,
     and each part of a split of the root, of the fitted counts or of the fitted split. "unknown"
     when the fit records no lineage and the counts ran on the same calibration or device.
     "unknown" also when the counts have another root but the same run time, calibration and
@@ -487,14 +495,7 @@ def training_overlap(
         )
     if _fit_contradicts(fit, counts, lineage):
         return "reused"
-    if (
-        not same_counts
-        and lineage is not None
-        and fit.split_id is not None
-        and lineage.get("split_id") == fit.split_id
-        and {fit.split_partition, lineage.get("partition")} == {"first", "second"}
-        and not _partition_forged(fit, counts, lineage)
-    ):
+    if not same_counts and lineage is not None and _split_separation_verified(fit, counts, lineage):
         return None
     return "reused" if shares_program or reuses_name else None
 
@@ -569,14 +570,32 @@ def _fit_contradicts(
     )
 
 
-def _partition_forged(fit: CountsFit, counts: MeasuredCounts, lineage: dict[str, Any]) -> bool:
-    """True when a complementary partition label is forged from the fitted split half."""
-    if lineage.get("parent_counts_sha256") == fit.counts:
-        return True
+def _split_separation_verified(
+    fit: CountsFit, counts: MeasuredCounts, lineage: dict[str, Any]
+) -> bool:
+    """True only when the lineage shows that ``counts`` come from the other half of the fitted
+    split. A missing or contradicting record gives False, so overlapping programs stay "reused".
+
+    The fit and the counts must record the same ``split_id``, complementary partitions, and
+    different split halves. A split half must give the ``split_id`` of its own split
+    parameters. A selection carries the digest of its split half and the digest of that half
+    with the other partition label. A changed label on the fitted half, or on any selection of
+    it at any depth, leaves one of these digests equal to the fitted split half.
+    """
+    if (
+        fit.split_id is None
+        or fit.split_counts is None
+        or lineage.get("split_id") != fit.split_id
+        or {fit.split_partition, lineage.get("partition")} != {"first", "second"}
+    ):
+        return False
+    fitted = (fit.counts, fit.split_counts)
+    if lineage.get("parent_counts_sha256") in fitted:
+        return False
     if lineage.get("op") == "split":
         keys = ("parent_counts_sha256", "fraction", "seed", "algorithm")
         if not all(k in lineage for k in keys):
-            return True
+            return False
         try:
             expected = "sha256:" + _sha256(
                 [
@@ -587,22 +606,24 @@ def _partition_forged(fit: CountsFit, counts: MeasuredCounts, lineage: dict[str,
                 ]
             )
         except (TypeError, ValueError):
-            return True
-        if lineage.get("split_id") != expected:
-            return True
-    if fit.split_partition not in ("first", "second"):
-        return True
-    raw_lineage = dict(counts.execution.options["lineage"])
-    raw_lineage["partition"] = fit.split_partition
-    execution = counts.execution.model_copy(
-        update={"options": {**counts.execution.options, "lineage": raw_lineage}}
-    )
-    flipped = counts.model_copy(update={"execution": execution})
-    if flipped.sha256 == fit.counts:
-        return True
-    if fit.fit_circuits is not None and set(fit.fit_circuits) <= {c.name for c in flipped.circuits}:
-        if flipped.select(fit.fit_circuits).sha256 == fit.counts:
-            return True
+            return False
+        return (
+            lineage["split_id"] == expected
+            and counts.sha256 != fit.split_counts
+            and _flipped_partition_sha256(counts) not in fitted
+        )
+    if lineage.get("op") == "select":
+        half, other = (
+            lineage.get("split_counts_sha256"),
+            lineage.get("split_other_partition_sha256"),
+        )
+        return (
+            is_sha256(half)
+            and is_sha256(other)
+            and half != other
+            and fit.split_counts not in (half, other)
+            and _flipped_partition_sha256(counts) != fit.counts
+        )
     return False
 
 

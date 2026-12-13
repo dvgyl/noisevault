@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import math
 import os
 import re
 import signal
@@ -719,8 +720,13 @@ def _usage(folder: Path, kind: str) -> Path:
 
 
 def _usage_record(folder: Path, kind: str) -> dict[str, Any] | None:
+    """The usage record of a chain, or None when the file is missing. A file that is not JSON, is
+    not an object or has a key two times in one object gives an empty record, with no
+    disposition: the JSON reader keeps only the last of two values, so the outcome of the job is
+    unknown. The check before submission in the IBM campaign workflow reads usage files in the
+    same way."""
     try:
-        data = json.loads(_usage(folder, kind).read_text(encoding="utf-8"))
+        data = json.loads(_usage(folder, kind).read_bytes(), object_pairs_hook=_unique_keys)
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
@@ -728,20 +734,46 @@ def _usage_record(folder: Path, kind: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else {}
 
 
+class _Pairs(list[tuple[str, Any]]):
+    """The key and value pairs of one JSON object, in file order, with each repeated key."""
+
+
 def _usage_s(folder: Path, kind: str) -> float:
+    """The estimate of QPU time in the usage file of a chain. When ``usage_s`` is two times in
+    the file, the larger value, so a damaged record never makes a reservation smaller. A file
+    with no finite estimate of zero or more gives ``UNKNOWN_USAGE_S``."""
     try:
-        return float((_usage_record(folder, kind) or {})["usage_s"])
-    except (KeyError, TypeError, ValueError):
+        pairs = json.loads(_usage(folder, kind).read_bytes(), object_pairs_hook=_Pairs)
+    except (OSError, ValueError):
         return UNKNOWN_USAGE_S
+    found = [
+        _seconds_of(value)
+        for key, value in (pairs if isinstance(pairs, _Pairs) else ())
+        if key == "usage_s"
+    ]
+    return max((s for s in found if s is not None), default=UNKNOWN_USAGE_S)
+
+
+def _seconds_of(value: Any) -> float | None:
+    """The seconds of a recorded estimate: a number, or the text of a number, that is finite and
+    zero or more. Any other value gives None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def _valid_counts(path: Path) -> bool:
     """True for a whole counts file: a JSON object with the start of the job, with its time zone,
-    and a list of circuits. Each circuit has a name, a positive number of shots and counts whose
-    sum is that number. A file that is missing, cut short or not JSON gives False. The check
-    before submission in the IBM campaign workflow reads counts files in the same way."""
+    and a list of circuits. Each circuit has a name, its qubits, a positive number of shots and
+    counts whose sum is that number, with a bit string of the measured width as each key. A file
+    that is missing, cut short or not JSON gives False. The check before submission in the IBM
+    campaign workflow reads counts files in the same way."""
     try:
-        data = json.loads(path.read_bytes())
+        data = json.loads(path.read_bytes(), object_pairs_hook=_unique_keys)
     except (OSError, ValueError):
         return False
     if not isinstance(data, dict) or not isinstance(data.get("run_at"), str):
@@ -760,18 +792,51 @@ def _valid_counts(path: Path) -> bool:
 
 
 def _whole_circuit(circuit: Any) -> bool:
-    """True for a circuit of a counts file with a name, a positive whole number of shots and
-    counts of bit strings that sum to the shots."""
+    """True for a circuit of a counts file with a name, its qubits, a positive whole number of
+    shots and counts that sum to the shots. Each key of the counts is a bit string of 0 and 1
+    with one bit for each measured qubit, as ``noisevault.counts`` requires: the length of
+    ``measured`` when the circuit gives it, else the length of ``qubits``."""
     if not isinstance(circuit, dict):
         return False
     name, shots, counts = circuit.get("name"), circuit.get("shots"), circuit.get("counts")
     if not isinstance(name, str) or not name or type(shots) is not int or shots <= 0:
         return False
-    if not isinstance(counts, dict) or not counts:
+    width = _measured_width(circuit)
+    if width is None or not isinstance(counts, dict) or not counts:
         return False
-    if not all(isinstance(k, str) and k and type(v) is int and v >= 0 for k, v in counts.items()):
-        return False
+    for key, value in counts.items():
+        if len(key) != width or set(key) - {"0", "1"} or type(value) is not int or value < 0:
+            return False
     return sum(counts.values()) == shots
+
+
+def _indices(value: Any) -> bool:
+    """True for a list of one or more whole numbers of zero or more."""
+    return isinstance(value, list) and bool(value) and all(type(q) is int and q >= 0 for q in value)
+
+
+def _measured_width(circuit: dict[str, Any]) -> int | None:
+    """The number of bits in a counts key of ``circuit``, or None when its qubits or its
+    measured qubits are not a list of qubit indices."""
+    qubits, measured = circuit.get("qubits"), circuit.get("measured")
+    if not _indices(qubits):
+        return None
+    if measured is None:
+        return len(qubits)
+    if not _indices(measured) or max(measured) >= len(qubits):
+        return None
+    return len(measured)
+
+
+def _planned_circuit(item: Any) -> bool:
+    """True for a circuit of the plan of a job file, as ``run_on_ibm.py`` saves it: an object
+    with a name and the qubits of the circuit."""
+    return (
+        isinstance(item, dict)
+        and isinstance(item.get("name"), str)
+        and bool(item["name"])
+        and _indices(item.get("qubits"))
+    )
 
 
 def _unresolved(folder: Path, kind: str) -> bool:
@@ -806,10 +871,10 @@ def _confirmed_id(job: Path) -> str | None:
     """The job id of a whole job file that IBM confirmed, or None.
 
     A job file is JSON lines: the plan, then the job id, or a mark that IBM did not confirm the
-    job. A line that is not a JSON object, a key two times in one line, no plan or an empty plan,
-    an empty or padded job id, a mark of no confirmation and two lines with a job id all give
-    None. The check before submission in the IBM campaign workflow reads job files in the same
-    way."""
+    job. A line that is not a JSON object, a key two times in one line, no plan, an empty plan, a
+    plan item that is not a circuit with a name and qubits, an empty or padded job id, a mark of
+    no confirmation and two lines with a job id all give None. The check before submission in
+    the IBM campaign workflow reads job files in the same way."""
     try:
         lines = job.read_bytes().splitlines()
     except OSError:
@@ -828,7 +893,7 @@ def _confirmed_id(job: Path) -> str | None:
     if ids != 1:
         return None
     planned = record.get("planned")
-    if not isinstance(planned, list) or not planned:
+    if not isinstance(planned, list) or not planned or not all(map(_planned_circuit, planned)):
         return None
     job_id = record.get("job_id")
     if "unconfirmed" in record or not isinstance(job_id, str) or not job_id.strip():

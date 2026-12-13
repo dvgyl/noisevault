@@ -1107,3 +1107,111 @@ def test_the_positive_control_records_the_full_series_in_the_counts_and_the_atte
     }
     assert positive.run.attempt["series"] == json.loads(json.dumps(series))
     assert table_script._series_locked(positive.run.counts, positive.run.attempt)
+
+
+# Round 4: the series plan, copies of the series, and the identity of the returned task -------
+
+
+def test_a_series_that_names_a_circuit_the_run_never_submitted_earns_no_count_2(
+    positive: Positive, tmp_path: Path
+) -> None:
+    from noisevault.design import permute_circuits
+
+    series = _locked_series(positive)
+    assert "deep_d8_s0" not in series["logical_circuits"]
+    logical = [*series["logical_circuits"], "deep_d8_s0"]
+    _, permutation, inverse = permute_circuits(logical, series["order_seed"])
+    series |= {
+        "logical_circuits": logical,
+        "permutation": list(permutation),
+        "inverse_permutation": list(inverse),
+    }
+    counts = _changed(positive.run.counts, series=series | {"execution_order": "unknown"})
+    assert not table_script._series_locked(counts, series)
+    table = _rebuilt(positive, tmp_path, counts, series=series)
+    _assert_blocked(table, "unreconciled_attempt")
+    assert _summary(table) == (1, 0)
+
+
+def test_a_plan_in_another_order_of_submission_earns_no_count_2(
+    positive: Positive, tmp_path: Path
+) -> None:
+    planned = positive.run.counts.execution.options["planned_circuits"]
+    counts = _changed(positive.run.counts, planned_circuits=list(reversed(planned)))
+    assert not table_script._series_locked(counts, positive.run.attempt)
+    table = _rebuilt(positive, tmp_path, counts)
+    _assert_blocked(table, "unreconciled_attempt")
+    assert _summary(table) == (1, 0)
+
+
+def test_a_partial_series_run_stays_a_recorded_partial_run(plan: Plan, tmp_path: Path) -> None:
+    tests = (plan.series["fixed_test"], plan.series["fresh_test"])
+    run = acquire(
+        plan, tmp_path, drop=next(n for n in plan.series["logical_circuits"] if n not in tests)
+    )
+    assert table_script._series_locked(run.counts, run.attempt)
+    (row,) = table_script.build(run.folder)["rows"]
+    assert row["completion"] == "partial" and row["interval_eligible"] is False
+
+
+@pytest.mark.parametrize("edited_first", [False, True], ids=["original_first", "edited_first"])
+def test_copies_of_an_attempt_with_different_series_earn_no_count_2(
+    positive: Positive, tmp_path: Path, edited_first: bool
+) -> None:
+    folder = tmp_path / "run"
+    folder.mkdir()
+    positive.run.counts.save(folder / "run.counts.json")
+    (folder / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    original = dict(positive.run.attempt)
+    edited = json.loads(json.dumps(original))
+    edited["series"]["fresh_seed"] += 1
+    pair = [edited, original] if edited_first else [original, edited]
+    table = table_script.build(folder, attempts=pair)
+    row = _assert_blocked(table, "contradictory_attempt")
+    assert row["interval_eligible"] is False
+    assert _summary(table) == (1, 0)
+
+
+def test_a_task_that_returns_another_task_id_gives_no_credit(
+    plan: Plan, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = _ProviderTask.__init__
+
+    def wrong(self: _ProviderTask, task_id: str, result: Any, response: dict[str, Any]) -> None:
+        other = task_id[:-1] + "2"
+        result.task_metadata.id = other
+        original(self, other, result, {**response, "taskMetadata": {"id": other}})
+
+    monkeypatch.setattr(_ProviderTask, "__init__", wrong)
+    saved: list[bytes] = []
+    monkeypatch.setattr(
+        braket_runner, "collect", _recording(braket_runner.collect, saved), raising=True
+    )
+    with pytest.raises(braket_runner.NoiseVaultError, match="returned task .*e2e-0002"):
+        acquire(plan, tmp_path)
+    raw = json.loads(saved[-1])
+    (task,) = raw["tasks"]
+    assert task["task"] == TASK
+    assert task["returned_task_ids"] == [TASK[:-1] + "2"]
+    response = task["provider_response"]
+    assert response["parsed"]["taskMetadata"]["id"] == TASK[:-1] + "2"
+    assert hashlib.sha256(response["raw_text"].encode("utf-8")).hexdigest() == response["sha256"]
+    assert not (tmp_path / "run.counts.json").exists()
+    assert _summary(table_script.build(tmp_path)) == (0, 0)
+    private = table_script.build(tmp_path, include_unpermitted=True)
+    assert _summary(private) == (0, 0)
+    assert private["summary"]["per_device"]["iqm_garnet"]["acquired"] == 0
+
+
+def _recording(collect: Any, saved: list[bytes]) -> Any:
+    """``collect`` that also keeps every raw response file that it writes in ``saved``."""
+
+    def wrapped(tasks: Any, submitted: Any, persist: Any = None, previous: Any = None) -> Any:
+        def keep(data: bytes) -> None:
+            saved.append(data)
+            if persist is not None:
+                persist(data)
+
+        return collect(tasks, submitted, keep, previous)
+
+    return wrapped

@@ -199,7 +199,7 @@ Fitted blocks written by `nv compare -o` also include confidence intervals and a
 | `gates`, `readout` | Each holds `factor >= 0`, plus `low`, `high`, and optional `bound` (`"lower"` or `"upper"`) on fitted profiles. |
 | `fit` | Holds `counts` (`sha256:...`), `source`, `qubits`, `run_at`, `calibration` (64-hex uncorrected fingerprint), `p_value`, and `impossible_shots`. |
 
-A fit record can also hold five optional lineage fields.
+A fit record can also hold six optional lineage fields.
 A saved file leaves out each one that has no value.
 `qubits` lists the qubits of the fitted circuits only.
 
@@ -208,6 +208,7 @@ A saved file leaves out each one that has no value.
 | `root_counts` | The `sha256` of the original run when the fit used a split or a selection, or of the fitted run itself. |
 | `split_id` | The `split_id` of the lineage record when the fit used one half of a split. |
 | `split_partition` | `first` or `second`, the half of the split that the fit used. |
+| `split_counts` | The `sha256` of the split half that the fit came from, also when the fit used a selection of that half. |
 | `fit_circuits` | The names of the fitted circuits, in order. |
 | `fit_programs` | The physical program hash of each fitted circuit. |
 

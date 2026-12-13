@@ -482,7 +482,12 @@ def build(
         if present
         else []
     )
-    all_attempts = _distinct_attempts([*disk_attempts, *(attempts or ())])
+    # Every original copy of every attempt record stays a source of permissions and links. A
+    # merge keeps only one counts digest of copies that disagree, so it is for display only.
+    raw_attempts = [
+        dict(item) for item in [*disk_attempts, *(attempts or ())] if isinstance(item, Mapping)
+    ]
+    all_attempts = _distinct_attempts(raw_attempts)
     if not paths and not all_attempts and not early_rows:
         raise NoiseVaultError(
             f"no counts files in {folder}", hint="give a folder with .counts.json files"
@@ -503,6 +508,9 @@ def build(
 
     linked, contradictory, unlinked, design_only = _link_attempts(all_attempts, loaded, roots)
     rows: list[dict[str, Any]] = []
+    # The attempt record of each row: the attempt of an attempt row, the first claim of a counts
+    # row, or None.
+    origins: list[Mapping[str, Any] | None] = []
     for sha in sorted(originals):
         counts = originals[sha]
         found = linked.get(sha, [])
@@ -511,6 +519,7 @@ def build(
         for extra in found[1:]:
             _flag(extra, "contradictory_attempt")
             rows.append(attempt_row(extra))
+            origins.append(extra)
         options = counts.execution.options
         role, role_conflict = _resolve_role(
             options.get("scheduled_role"),
@@ -554,30 +563,31 @@ def build(
             if permission is not None:
                 built["publication_permitted"] = permission
         rows.append(built)
-    for root, found in sorted(linked.items()):
-        if root not in originals:
-            rows.extend(attempt_row(item) for item in found)
-    rows.extend(attempt_row(item) for item in unlinked)
+        origins.append(found[0] if found else None)
+    attempt_only = [
+        *(
+            item
+            for root, claims in sorted(linked.items())
+            if root not in originals
+            for item in claims
+        ),
+        *unlinked,
+    ]
+    rows.extend(attempt_row(item) for item in attempt_only)
+    origins.extend(attempt_only)
 
     # Every record of one run keeps the most restrictive permission of every copy and attempt,
     # so a saved early row never outlives a later restriction of the same run. Lineage records
     # link the counts that ``select`` or ``split`` made to their root.
     lineage = [{"counts": sha, "run_counts": roots[sha]} for sha in sorted(loaded)]
-    sources = [*all_attempts, *lineage]
-    reconciled = reconcile_publication([*rows, *(dict(r) for r in early_rows)], sources)
-    rows, early_list = reconciled[: len(rows)], reconciled[len(rows) :]
-    # A run that a saved early row holds gives no other row, so it counts as one attempt.
-    groups = run_groups([*rows, *early_list, *sources])
-    early_groups = set(groups[len(rows) : len(rows) + len(early_list)])
-    early_keys = {_row_key(r) for r in early_list}
-    rows = sorted(
-        (
-            r
-            for r, group in zip(rows, groups[: len(rows)], strict=True)
-            if group not in early_groups and _row_key(r) not in early_keys
-        ),
-        key=_sort_key,
-    )
+    sources = [*raw_attempts, *lineage]
+    links = [_run_record(r, origin) for r, origin in zip(rows, origins, strict=True)]
+    reconciled = reconcile_publication([*links, *(dict(r) for r in early_rows)], sources)
+    for r, found_row in zip(rows, reconciled, strict=False):
+        if found_row.get("publication_permitted") is not None:
+            r["publication_permitted"] = found_row["publication_permitted"]
+    early_list = _unique_rows(reconciled[len(rows) :])
+    rows = sorted(_without_saved(rows, origins, links, early_list, sources), key=_sort_key)
     early_list.sort(key=_sort_key)
     if not include_unpermitted:
         rows = [r for r in rows if _is_permitted(r)]
@@ -592,6 +602,72 @@ def build(
     if early_list:
         table["early_rows"] = early_list
     return table
+
+
+def _run_record(row: Mapping[str, Any], origin: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """``row`` with the run keys of its attempt record, to find the records of its run.
+
+    An attempt row stores no counts digest, and a hashed id in place of an id that is not unique.
+    The keys of its attempt record join it to the other records of the same run.
+    """
+    if origin is None or row.get("run_counts") is not None:
+        return row
+    return {
+        **row,
+        "counts_sha256": _attempt_counts(origin),
+        "attempt_id": origin.get("attempt_id"),
+    }
+
+
+def _without_saved(
+    rows: Sequence[dict[str, Any]],
+    origins: Sequence[Mapping[str, Any] | None],
+    links: Sequence[Mapping[str, Any]],
+    saved: Sequence[Mapping[str, Any]],
+    sources: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """The rows that no saved early row already holds, so each attempt counts once.
+
+    A saved early row holds a row of its run unless both name different unique attempt ids. So
+    a second attempt that claims the same counts stays in the inventory. A counts row whose
+    counts a saved row of another attempt holds gives way to an attempt row of its own attempt.
+    """
+    groups = run_groups([*links, *saved, *sources])
+    by_group: dict[int, list[Mapping[str, Any]]] = {}
+    for group, early in zip(groups[len(rows) :], saved, strict=False):
+        by_group.setdefault(group, []).append(early)
+    saved_keys = {_row_key(r) for r in saved}
+    kept: list[dict[str, Any]] = []
+    for r, origin, group in zip(rows, origins, groups, strict=False):
+        own = _unique_attempt_id(r)
+        holders = by_group.get(group, [])
+        if any(own is None or _unique_attempt_id(e) in (None, own) for e in holders):
+            continue
+        digest = _digest(r.get("run_counts"))
+        if digest is not None and any(_digest(e.get("run_counts")) == digest for e in holders):
+            if origin is not None:
+                replaced = attempt_row(origin)
+                if r.get("publication_permitted") is not None:
+                    replaced["publication_permitted"] = r["publication_permitted"]
+                kept.append(replaced)
+            continue
+        if _row_key(r) not in saved_keys:
+            kept.append(r)
+    return kept
+
+
+def _unique_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """One row for each row key, at the place of its first copy.
+
+    Every kept row holds the most restrictive permission of all its copies. Of copies that
+    differ, the first in canonical order stays, so the input order never changes the content.
+    """
+    chosen: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for r in _reconciled(rows)[0]:
+        key = _row_key(r)
+        if key not in chosen or _canonical(r) < _canonical(chosen[key]):
+            chosen[key] = r
+    return list(chosen.values())
 
 
 def _profile_for_copies(paths: Sequence[Path], counts: MeasuredCounts) -> Profile:
@@ -664,8 +740,9 @@ def _has_physical_link(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bo
     """True when ``attempt`` names the physical run of ``counts``, not only its design.
 
     The attempt names the run by a ``counts_sha256`` of the counts or of their root counts, or
-    by the ``attempt_id`` that the counts record. A status, a permission or a manifest hash
-    names no physical run.
+    by the unique submission id (``att_`` and 16 hex digits) that the counts record. This is
+    the rule of ``_link_attempts``. A status, a permission, a blank id or a manifest hash names
+    no physical run.
     """
     claimed = _digest(attempt.get("counts_sha256"))
     if claimed is not None:
@@ -673,9 +750,8 @@ def _has_physical_link(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bo
         known = {counts.sha256} | ({lineage["root_counts_sha256"]} if lineage else set())
         if claimed in {_digest(sha) for sha in known}:
             return True
-    recorded = counts.execution.options.get("attempt_id")
-    given = attempt.get("attempt_id")
-    return isinstance(recorded, str) and bool(recorded) and recorded == given
+    given = _unique_attempt_id(attempt)
+    return given is not None and counts.execution.options.get("attempt_id") == given
 
 
 def series_seeds(arn: str, slot_id: str) -> tuple[int, int]:
@@ -708,7 +784,9 @@ def _series_locked(counts: MeasuredCounts, attempt: Mapping[str, Any] | None = N
     the fixed seed ``TEST_SEED``. The fresh seed and the order seed are the seeds of the device
     and the slot. The two tests are a fixed-stream and a fresh-stream test of the counts, and
     the run holds no other held-out circuit. The counts hold the logical circuits in order,
-    and the permutation and its inverse are the ones that the order seed gives. An ``attempt``
+    and the permutation and its inverse are the ones that the order seed gives. The recorded
+    ``planned_circuits`` hold exactly the logical circuits, in the order of submission that the
+    permutation gives. Counts of only some planned circuits stay a partial run. An ``attempt``
     must record the same series.
     """
     options = counts.execution.options
@@ -759,12 +837,23 @@ def _series_locked(counts: MeasuredCounts, attempt: Mapping[str, Any] | None = N
     _, expected, expected_inverse = permute_circuits(list(logical), order_seed)
     if list(permutation) != list(expected) or list(inverse) != list(expected_inverse):
         return False
+    # The submitted plan holds exactly the logical circuits, in the order of the permutation.
+    if _planned_names(options.get("planned_circuits")) != [logical[i] for i in permutation]:
+        return False
 
     if attempt is not None:
         recorded = attempt.get("series")
         if not isinstance(recorded, Mapping) or series_conflict(series, recorded):
             return False
     return True
+
+
+def _planned_names(raw: Any) -> list[str] | None:
+    """The circuit names of a ``planned_circuits`` record, in order, or None when it is not one."""
+    if not isinstance(raw, list | tuple):
+        return None
+    names = [item.get("name") if isinstance(item, Mapping) else item for item in raw]
+    return names if all(isinstance(n, str) and n for n in names) else None
 
 
 def _legacy_planned(attempt: Mapping[str, Any]) -> list[str] | None:
@@ -855,6 +944,8 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
     for key in _FLAG_FIELDS:
         if len({item.get(key) is True for item in group}) > 1:
             _flag(base, "contradictory_attempt")
+    if _series_differ(group):
+        _flag(base, "contradictory_attempt")
     role, _ = _resolve_role(*(item.get("scheduled_role") for item in group))
     if any(item.get("scheduled_role") is not None for item in group):
         base["scheduled_role"] = role
@@ -885,6 +976,14 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
         base["publication_permitted"] = resolved_perm
         if len({_canonical(v) for v in perms if v is not None}) > 1:
             _flag(base, "contradictory_attempt")
+
+
+def _series_differ(group: Sequence[Mapping[str, Any]]) -> bool:
+    """True when copies of one attempt record different paid series records."""
+    found = [item["series"] for item in group if item.get("series") is not None]
+    if not all(isinstance(s, Mapping) for s in found):
+        return True
+    return any(series_conflict(found[0], other) for other in found[1:])
 
 
 def _flag(attempt: dict[str, Any], reason: str) -> None:

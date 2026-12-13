@@ -1299,6 +1299,11 @@ def collect(
     ``_previous_responses``). Every write holds each of them, in the order of the tasks, and a
     retry never replaces a valid response or a valid SDK summary. Parsing starts after the last
     task returns.
+
+    Each task id that the provider gives (the task object, the result metadata and the saved
+    results file) must be the accepted task id. A task with another id gives no counts: its
+    circuits are failed, its record keeps the response and the ids it returned, and
+    ``task_ids`` holds the returned id, so the counts file shows the mismatch.
     """
     from braket.aws import AwsQuantumTask
 
@@ -1318,10 +1323,11 @@ def collect(
         persist(_raw_response_bytes(records, submitted))
 
     def summarize(record: dict[str, Any], summary: Any) -> None:
-        if _valid_summary(summary) or not _valid_summary(record.get("sdk_summary")):
+        # The first valid summary stays. A retry never replaces it, also not with a valid one.
+        if not _valid_summary(record.get("sdk_summary")):
             record["sdk_summary"] = summary
 
-    fetched: list[tuple[Any, str, tuple[str, ...], Any, str | None]] = []
+    fetched: list[tuple[Any, str, tuple[str, ...], Any, str | None, str | None]] = []
     for task, (task_id, names) in zip(tasks, submitted.tasks, strict=True):
         record: dict[str, Any] | None = None
         if persist is not None:
@@ -1349,13 +1355,20 @@ def collect(
             state = str(task.state())
             if state not in NO_RESULT:
                 raise NoiseVaultError(f"task {task_id} has no result yet ({state})")
-        fetched.append((task, task_id, names, result, state))
         if persist is not None and record is not None:
             if record["provider_response"].get("available") is not True:
                 # The provider writes the results file when the task ends.
                 record["provider_response"] = _kept_response(task, task_id, kept)
             record["state"] = state
             summarize(record, _sdk_summary(result, task_id, names, ps=submitted.program_set))
+        returned = _returned_task_ids(
+            task, result, None if record is None else record["provider_response"]
+        )
+        other = next((found for found in returned if found != task_id), None)
+        fetched.append((task, task_id, names, result, state, other))
+        if persist is not None and record is not None:
+            if other is not None:
+                record["returned_task_ids"] = sorted(set(returned))
             save()
 
     counts: dict[str, dict[str, int]] = {}
@@ -1367,7 +1380,20 @@ def collect(
     mapping_mismatches: list[str] = []
     planned = {c.name: c for c in submitted.planned}
     rigetti_ps = "/qpu/rigetti/" in submitted.arn and submitted.program_set and not submitted.local
-    for task, task_id, names, result, state in fetched:
+    for task, task_id, names, result, state, other in fetched:
+        if other is not None:
+            # The provider names another task, so its measurements prove nothing of this task.
+            reason = f"the provider returned task {other}, not the accepted task"
+            failed.extend({"circuit": name, "task": task_id, "reason": reason} for name in names)
+            raw_results.append(
+                {
+                    "task": task_id,
+                    "circuits": list(names),
+                    "program_set": submitted.program_set,
+                    "returned_task": other,
+                }
+            )
+            continue
         if result is None:
             assert state is not None
             failed.extend({"circuit": name, "task": task_id, "reason": state} for name in names)
@@ -1456,7 +1482,9 @@ def collect(
         source="hardware" if hardware and not submitted.local else "simulated",
         run_at=min(created or ended),
         counts=counts,
-        task_ids=tuple(task_id for task_id, _ in submitted.tasks),
+        task_ids=tuple(
+            task_id if other is None else other for _, task_id, _, _, _, other in fetched
+        ),
         times=tuple(times),
         failed=tuple(failed),
         probabilities=probabilities,
@@ -1467,6 +1495,27 @@ def collect(
 
 
 NO_RESULT = {"FAILED", "CANCELLED"}
+
+
+def _returned_task_ids(task: Any, result: Any, response: Any) -> list[str]:
+    """Every task id that the provider gives for one task, in a fixed order.
+
+    The ids come from the task object, the metadata of its result and the ``taskMetadata`` of
+    the saved results file. A source that gives no id adds nothing.
+    """
+    found = [getattr(task, "id", None)]
+    if result is not None:
+        found.append(getattr(getattr(result, "task_metadata", None), "id", None))
+    parsed = response.get("parsed") if isinstance(response, Mapping) else None
+    if not isinstance(parsed, Mapping) and isinstance(response, Mapping):
+        raw_text = response.get("raw_text")
+        if isinstance(raw_text, str):
+            with contextlib.suppress(ValueError):
+                parsed = json.loads(raw_text)
+    metadata = parsed.get("taskMetadata") if isinstance(parsed, Mapping) else None
+    if isinstance(metadata, Mapping):
+        found.append(metadata.get("id"))
+    return [str(value) for value in found if isinstance(value, str)]
 
 
 def _times(task_id: str, created: Any, ended: Any) -> dict[str, Any]:
@@ -1696,14 +1745,19 @@ def _require_series(*, slot_id: str | None, tests: int, role: str) -> None:
     )
 
 
+# An attempt id that ``_identity`` writes, and a manifest hash that ``build_manifest`` gives.
+_ATTEMPT_ID = re.compile(r"att_[0-9a-f]{16}")
+_MANIFEST_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
 def _resolve_attempt(pending: Path, submitted: Submitted) -> tuple[Path | None, str | None]:
     """The attempt record of the submission that ``pending`` records, or why there is none.
 
     A job file names its record by file name, and the record is in the folder of the job file,
-    whatever the output path of the collection is. The job file must record an attempt id and
-    a manifest hash, and the record must hold the same two. Without both, the script never
-    changes the record. Returns the path and None, or None and the problem. A job file that
-    names no record gives None and None.
+    whatever the output path of the collection is. The job file must record a valid attempt id
+    (``att_`` and 16 hex digits) and a valid manifest hash (64 hex digits), and the record must
+    hold the same two. Without both, the script never changes the record. Returns the path and
+    None, or None and the problem. A job file that names no record gives None and None.
     """
     recorded = submitted.attempt_path
     if recorded is None:
@@ -1716,7 +1770,7 @@ def _resolve_attempt(pending: Path, submitted: Submitted) -> tuple[Path | None, 
     if not isinstance(current, dict):
         return None, f"the attempt record {path} is not a JSON object"
     want_id = submitted.identity.get("attempt_id")
-    if not isinstance(want_id, str) or not want_id:
+    if not isinstance(want_id, str) or not _ATTEMPT_ID.fullmatch(want_id):
         return None, (
             f"{pending} records no attempt id to verify against the attempt record {path}"
         )
@@ -1726,7 +1780,7 @@ def _resolve_attempt(pending: Path, submitted: Submitted) -> tuple[Path | None, 
             f" {want_id!r} of {pending}"
         )
     want_manifest = submitted.manifest_sha256
-    if not isinstance(want_manifest, str) or not want_manifest:
+    if not isinstance(want_manifest, str) or not _MANIFEST_SHA256.fullmatch(want_manifest):
         return None, (
             f"{pending} records no manifest hash to verify against the attempt record {path}"
         )
@@ -1786,8 +1840,9 @@ def counts_file(
     identity. A planned circuit that no accepted task holds, or that gave no counts, makes the
     completion "partial". So does a task list that is not exactly the accepted tasks, in order
     and with each task once, and an accepted task with a circuit that is not planned or that
-    another accepted task also holds. Raises ValueError when the identity lists other planned
-    circuits than the job file plans.
+    another accepted task also holds. On the single-task route each accepted task must hold
+    exactly one circuit, and in a program set each accepted task must hold at least one.
+    Raises ValueError when the identity lists other planned circuits than the job file plans.
     """
     series = submitted.identity.get("series")
     logical = _logical_order(submitted.planned, series)
@@ -1841,7 +1896,14 @@ def counts_file(
     ):
         problems.append("the returned task ids do not match the submitted tasks")
     assigned = [name for _, names in submitted.tasks for name in names]
-    if any(name not in planned_names for name in assigned) or len(set(assigned)) != len(assigned):
+    sizes = [len(names) for _, names in submitted.tasks]
+    # A single-task route runs one circuit in each task. A program set runs at least one.
+    shape_ok = all(size >= 1 if submitted.program_set else size == 1 for size in sizes)
+    if (
+        any(name not in planned_names for name in assigned)
+        or len(set(assigned)) != len(assigned)
+        or not shape_ok
+    ):
         problems.append("the accepted tasks do not assign each planned circuit to one task")
     if problems:
         recorded["completion"] = "partial"

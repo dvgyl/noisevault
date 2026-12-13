@@ -15,7 +15,13 @@ import numpy as np
 from . import gates, metrics
 from .channels import gate_channels
 from .conversion import resolve_op
-from .counts import counts_lineage, outcome_probabilities, program_hash, refuse_wide
+from .counts import (
+    counts_lineage,
+    is_sha256,
+    outcome_probabilities,
+    program_hash,
+    refuse_wide,
+)
 from .errors import (
     CountsError,
     DisabledGateError,
@@ -267,6 +273,12 @@ class Comparison:
             and isinstance(lineage.get("split_id"), str)
             and lineage.get("partition") in ("first", "second")
         )
+        # The digest of the fitted split half lets a score check a complementary label.
+        split_counts = None
+        if split and lineage["op"] == "split":
+            split_counts = self.counts.sha256
+        elif split and is_sha256(lineage.get("split_counts_sha256")):
+            split_counts = lineage["split_counts_sha256"]
         block["fit"] = {
             "counts": self.counts.sha256,
             "source": self.counts.source,
@@ -280,6 +292,7 @@ class Comparison:
             ),
             "split_id": lineage["split_id"] if split else None,
             "split_partition": lineage["partition"] if split else None,
+            "split_counts": split_counts,
             "fit_circuits": [c.name for c in fitted],
             "fit_programs": [program_hash(c) for c in fitted],
         }

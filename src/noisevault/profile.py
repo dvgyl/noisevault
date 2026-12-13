@@ -529,9 +529,9 @@ class ErrorFactor(_Model):
 class CountsFit(_Model):
     """The counts that the fit used. The first seven fields are required, ``p_value`` included.
 
-    The optional fields record the lineage of the fitted shots: the root counts, the split and
-    its part, and the name and physical program hash of each fitted circuit. A file leaves out
-    an optional field that is None.
+    The optional fields record the lineage of the fitted shots: the root counts, the split, its
+    part and the ``sha256`` of that split half, and the name and physical program hash of each
+    fitted circuit. A file leaves out an optional field that is None.
     """
 
     counts: Sha256
@@ -544,6 +544,7 @@ class CountsFit(_Model):
     root_counts: Sha256 | None = None
     split_id: Sha256 | None = None
     split_partition: Literal["first", "second"] | None = None
+    split_counts: Sha256 | None = None
     fit_circuits: Annotated[tuple[str, ...], Field(min_length=1)] | None = None
     fit_programs: Annotated[tuple[Sha256, ...], Field(min_length=1)] | None = None
 
@@ -556,6 +557,8 @@ class CountsFit(_Model):
             raise ValueError(f"impossible_shots is {self.impossible_shots}, so p_value must be 0")
         if (self.split_id is None) != (self.split_partition is None):
             raise ValueError("give split_id and split_partition together")
+        if self.split_counts is not None and self.split_id is None:
+            raise ValueError("split_counts requires split_id and split_partition")
         circuits, programs = self.fit_circuits, self.fit_programs
         if circuits is not None and programs is not None and len(circuits) != len(programs):
             raise ValueError("fit_programs needs one program hash for each of fit_circuits")
@@ -571,7 +574,14 @@ class CountsFit(_Model):
         }
 
 
-_FIT_LINEAGE = ("root_counts", "split_id", "split_partition", "fit_circuits", "fit_programs")
+_FIT_LINEAGE = (
+    "root_counts",
+    "split_id",
+    "split_partition",
+    "split_counts",
+    "fit_circuits",
+    "fit_programs",
+)
 
 
 class UnmodeledError(_Model):

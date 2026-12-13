@@ -26,7 +26,12 @@ campaign = load_script("ibm_campaign")
 
 LIVE = Path(__file__).parent / "fixtures" / "ibm" / "live"
 # The plan line of a job file, as the runner saves it before it submits.
-PLAN_LINE = '{"planned": [{"name": "readout"}]}'
+PLAN_LINE = '{"planned": [{"name": "readout", "qubits": [0, 1], "ops": []}]}'
+# A counts file of one circuit on four qubits, with ``counts`` in place of COUNTS.
+COUNTS = (
+    '{"run_at": "2026-10-27T09:00:00Z", "circuits": [{"name": "readout_1",'
+    ' "qubits": [0, 1, 2, 3], "shots": 1250, "counts": COUNTS}]}'
+)
 MONDAY = date(2026, 11, 2)
 THURSDAY = date(2026, 11, 5)
 NEXT_MONDAY = date(2026, 11, 9)
@@ -719,6 +724,24 @@ def test_the_command_rejects_a_resolution_without_collect_only(
             "ibm_marrakesh/2026-10-26/median-deep.counts.json",
             '{"run_at": "invalid", "circuits": [null]}',
         ),
+        # The cases of the review of 13 December, round 4.
+        (
+            "ibm_marrakesh/2026-10-26/median-deep.usage.json",
+            '{"usage_s": 3.0, "disposition": null, "disposition": "not submitted"}',
+        ),
+        (
+            "ibm_marrakesh/2026-10-26/median-deep.usage.json",
+            '{"usage_s": 3.0, "disposition": "not submitted", "disposition": null}',
+        ),
+        ("ibm_marrakesh/2026-10-26/median-deep.job.json", '{"planned": [null]}\n{"job_id": "x"}\n'),
+        (
+            "ibm_marrakesh/2026-10-26/median-deep.counts.json",
+            COUNTS.replace("COUNTS", '{"not-bits": 1250}'),
+        ),
+        (
+            "ibm_marrakesh/2026-10-26/median-deep.counts.json",
+            COUNTS.replace("COUNTS", '{"0": 400, "11": 850}'),
+        ),
     ],
     ids=[
         "truncated job",
@@ -730,6 +753,11 @@ def test_the_command_rejects_a_resolution_without_collect_only(
         "no plan",
         "empty plan",
         "damaged counts",
+        "disposition null, then not submitted",
+        "disposition not submitted, then null",
+        "null plan item",
+        "key that is no bit string",
+        "keys of two widths",
     ],
 )
 def test_unknown_exposure_on_another_device_blocks_every_new_job(
@@ -799,6 +827,65 @@ def test_a_resolution_that_does_not_fit_the_folder_changes_nothing(tmp_path: Pat
     ]
     assert json.loads((week / "best.usage.json").read_text()) == {"usage_s": 5.0}
     assert (week / "median.job.json").exists()
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        '{"usage_s": 50.0, "disposition": null, "disposition": "not submitted"}',
+        '{"usage_s": 50.0, "disposition": "not submitted", "disposition": null}',
+        '{"usage_s": 50.0, "usage_s": 1.0, "disposition": "not submitted"}',
+    ],
+    ids=["null, then not submitted", "not submitted, then null", "estimate two times"],
+)
+def test_a_usage_record_with_a_key_two_times_blocks_the_chain_and_keeps_its_reservation(
+    tmp_path: Path, record: str
+) -> None:
+    root = tmp_path / "campaign"
+    week = root / "ibm_fez" / "2026-11-02"
+    week.mkdir(parents=True)
+    (week / "best.usage.json").write_text(record + "\n")
+    with _fake_ibm(tmp_path / "nv_home") as ibm:
+        assert _chains(_run(root, ibm, MONDAY)) == [("best", "unresolved")]
+        assert ibm.submitted == []
+        account = ibm.account(campaign)
+        run = campaign.Campaign(root=root, account=account, budget=campaign.Budget(None, 0.0))
+        assert run._reserved_s() == 50.0
+        assert run._unknown() == [("ibm_fez", "2026-11-02", "best")]
+        # The owner finds no job in the IBM account, and the next run submits the chain.
+        resolve = {"ibm_fez/2026-11-02/best": "none"}
+        assert _run(root, ibm, THURSDAY, resolve=resolve, collect_only=True) == []
+        usage = json.loads((week / "best.usage.json").read_text())
+        assert usage["disposition"] == campaign.NO_JOB_IN_ACCOUNT
+        later = _run(root, ibm, THURSDAY)
+        assert _chains(later) == [("best", "collected"), ("median", "collected")]
+        assert len(ibm.submitted) == 2
+
+
+@pytest.mark.parametrize(
+    ("record", "reserved"),
+    [
+        ('{"usage_s": 14}', 14.0),
+        ('{"usage_s": "14"}', 14.0),
+        ('{"usage_s": 14, "usage_s": "x"}', 14.0),
+        ('{"usage_s": 2, "usage_s": 14}', 14.0),
+        ('{"usage_s": NaN}', campaign.UNKNOWN_USAGE_S),
+        ('{"usage_s": -5}', campaign.UNKNOWN_USAGE_S),
+        ('{"usage_s": true}', campaign.UNKNOWN_USAGE_S),
+        ('{"detail": {"usage_s": 99}}', campaign.UNKNOWN_USAGE_S),
+        ("{", campaign.UNKNOWN_USAGE_S),
+        ("[14]", campaign.UNKNOWN_USAGE_S),
+    ],
+)
+def test_the_reservation_of_a_usage_record_is_never_smaller_than_its_estimate(
+    tmp_path: Path, record: str, reserved: float
+) -> None:
+    week = tmp_path / "ibm_fez" / "2026-11-02"
+    week.mkdir(parents=True)
+    (week / "best.usage.json").write_text(record + "\n")
+    run = campaign.Campaign(root=tmp_path, account=None, budget=campaign.Budget(None, 0.0))
+    assert run._unknown() == [("ibm_fez", "2026-11-02", "best")]
+    assert run._reserved_s() == reserved
 
 
 def test_the_budget_reserves_each_uncertain_job_once(tmp_path: Path) -> None:

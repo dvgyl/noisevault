@@ -1565,6 +1565,7 @@ LINEAGE = {
     "root_counts": "sha256:" + "a" * 64,
     "split_id": "sha256:" + "b" * 64,
     "split_partition": "first",
+    "split_counts": "sha256:" + "e" * 64,
     "fit_circuits": ["readout", "deep_d4_s0"],
     "fit_programs": ["sha256:" + "c" * 64, "sha256:" + "d" * 64],
 }
@@ -1588,6 +1589,7 @@ def test_a_fit_with_lineage_saves_and_reads_each_optional_field() -> None:
     assert {k: saved[k] for k in LINEAGE} == LINEAGE
     reread = Profile.from_dict(json.loads(fitted.to_json()))
     assert reread.unmodeled_error.fit.split_partition == "first"
+    assert reread.unmodeled_error.fit.split_counts == LINEAGE["split_counts"]
     assert reread.unmodeled_error.fit.fit_circuits == ("readout", "deep_d4_s0")
     assert reread.fingerprint == fitted.fingerprint
     _, root_only = _fitted(root_counts=LINEAGE["root_counts"])
@@ -1605,6 +1607,18 @@ def test_a_fit_with_lineage_saves_and_reads_each_optional_field() -> None:
         ),
         ({"split_id": LINEAGE["split_id"], "split_partition": "third"}, "'first' or 'second'"),
         ({"root_counts": "sha256:abc"}, "pattern"),
+        (
+            {"split_counts": LINEAGE["split_counts"]},
+            "split_counts requires split_id and split_partition",
+        ),
+        (
+            {
+                "split_id": LINEAGE["split_id"],
+                "split_partition": "first",
+                "split_counts": "sha256:ABC",
+            },
+            "pattern",
+        ),
     ],
 )
 def test_a_fit_with_inconsistent_lineage_is_refused(fit: dict, message: str) -> None:

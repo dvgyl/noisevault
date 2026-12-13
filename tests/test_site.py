@@ -275,3 +275,51 @@ def test_a_new_early_ibm_row_without_permission_never_reaches_the_page() -> None
     assert "4 January 2027" not in SITE.status_html(status)
     # The eight committed early rows still need no recorded permission.
     assert SITE.hardware_status(REALISM)["early"] == 8
+
+
+def _saved_early_garnet() -> dict[str, Any]:
+    digest = "sha256:" + "b" * 64
+    old = weekly("iqm_garnet", "iqm", "2027-01-04", "early", False)
+    old.update(
+        route="braket_program_set",
+        counts=digest,
+        run_counts=digest,
+        attempt_id=None,
+        publication_permitted=True,
+        p_value=0.005,
+    )
+    return old
+
+
+@pytest.mark.parametrize("denied_first", [False, True], ids=["permitted_first", "denied_first"])
+def test_a_conflicting_copy_of_a_denial_keeps_the_saved_early_row_off_the_page(
+    denied_first: bool,
+) -> None:
+    old = _saved_early_garnet()
+    deny = {k: old[k] for k in ("device", "vendor", "route", "scheduled_role", "date")}
+    deny.update(
+        status="collected",
+        attempt_id="att_" + "a" * 16,
+        counts_sha256=old["run_counts"],
+        publication_permitted=False,
+    )
+    other = dict(deny, counts_sha256="sha256:" + "0" * 64, publication_permitted=True)
+    pair = [deny, other] if denied_first else [other, deny]
+    built = TABLES.build(None, attempts=pair, early_rows=[old])
+    assert built["summary"]["count_1_vendors"] == 0
+    assert "iqm_garnet" not in TABLES.markdown(built, "Table")
+    status = SITE.hardware_status(built)
+    assert status["early"] == 0 and status["count1"] == []
+    assert "4 January 2027" not in SITE.status_html(status)
+
+
+def test_copies_of_one_saved_early_row_count_as_one_run_on_the_page() -> None:
+    old = _saved_early_garnet()
+    built = TABLES.build(None, early_rows=[old, dict(old)])
+    assert len(built["early_rows"]) == 1
+    assert built["summary"]["distinct_runs"] == 1
+    assert SITE.hardware_status(built)["early"] == 1
+    # A table file with the copies still counts one run.
+    status = SITE.hardware_status(table([], [old, dict(old)]))
+    assert status["early"] == 1
+    assert "lists 1 early hardware run as" in SITE.status_html(status)

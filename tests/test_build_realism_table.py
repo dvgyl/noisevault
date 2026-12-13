@@ -1719,3 +1719,135 @@ def test_copies_with_one_row_key_keep_the_denial_whatever_the_digest_form() -> N
         assert summary["per_device"]["iqm_garnet"]["permitted"] == 0
         page = script.markdown({"rows": pair, "summary": summary}, "Realism table")
         assert "iqm_garnet" not in page
+
+
+# Round 4: permissions before a merge, saved early rows, and physical links ---------------------
+
+
+def _claim(old: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    """A collected attempt record for the run of the saved row ``old``."""
+    base = {key: old[key] for key in ("device", "vendor", "route", "scheduled_role", "date")}
+    return base | {"status": "collected"} | changes
+
+
+@pytest.mark.parametrize("denied_first", [False, True], ids=["permitted_first", "denied_first"])
+def test_a_conflicting_copy_of_an_attempt_never_hides_its_denial_of_a_saved_row(
+    denied_first: bool,
+) -> None:
+    old = _saved_early(attempt_id=None)
+    deny = _claim(old, attempt_id=AID, counts_sha256=DENIED_DIGEST, publication_permitted=False)
+    other = deny | {"counts_sha256": "sha256:" + "0" * 64, "publication_permitted": True}
+    pair = [deny, other] if denied_first else [other, deny]
+
+    public = script.build(None, attempts=pair, early_rows=[old])
+    assert public["rows"] == [] and "early_rows" not in public
+    assert public["summary"]["count_1_vendors"] == 0
+    assert public["summary"]["per_device"] == {}
+    page = script.markdown(public, "Realism table")
+    assert "iqm_garnet" not in page and "2027-01-04" not in page
+
+    private = script.build(None, attempts=pair, early_rows=[old], include_unpermitted=True)
+    (kept,) = private["early_rows"]
+    assert kept["publication_permitted"] is False
+
+
+@pytest.mark.parametrize("permitted", [True, False], ids=["permitted", "denied"])
+@pytest.mark.parametrize(
+    "link",
+    [
+        {"counts_sha256": DENIED_DIGEST},
+        {"counts_sha256": DENIED_DIGEST, "attempt_id": "sha256:" + "c" * 64},
+        {"attempt_id": AID},
+        {"attempt_id": AID, "counts_sha256": DENIED_DIGEST},
+    ],
+    ids=["counts_only", "counts_and_legacy_id", "attempt_id_only", "attempt_id_and_counts"],
+)
+def test_an_attempt_that_names_a_saved_early_run_counts_as_that_one_attempt(
+    tmp_path: Path, link: dict[str, Any], permitted: bool
+) -> None:
+    old = _saved_early()
+    attempt = _claim(old, completion="complete", publication_permitted=permitted) | link
+    folder = tmp_path / "in"
+    folder.mkdir()
+    (folder / "run.attempt.json").write_text(json.dumps(attempt), encoding="utf-8")
+
+    public = script.build(folder, early_rows=[old])
+    assert public["rows"] == []
+    if permitted:
+        assert len(public["early_rows"]) == 1
+        assert public["summary"]["per_device"]["iqm_garnet"]["attempted"] == 1
+    else:
+        assert "early_rows" not in public and public["summary"]["per_device"] == {}
+
+    private = script.build(folder, early_rows=[old], include_unpermitted=True)
+    assert private["rows"] == []
+    stats = private["summary"]["per_device"]["iqm_garnet"]
+    assert (stats["attempted"], stats["acquired"]) == (1, 1)
+
+
+def test_a_saved_early_row_holds_only_its_own_attempt_of_shared_counts(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    early = _with_options(bound_run, scheduled_role="early")
+    _save(tmp_path, early, "run.counts.json")
+    claims = [
+        _collected(early, attempt_id=AID, publication_permitted=True),
+        _collected(early, attempt_id=OTHER_AID, publication_permitted=False),
+    ]
+    (saved,) = script.build(tmp_path, attempts=claims[:1])["rows"]
+    assert saved["attempt_id"] == AID
+
+    for attempts in (claims, list(reversed(claims))):
+        for early_rows in ([], [saved]):
+            public = script.build(tmp_path, attempts=attempts, early_rows=early_rows)
+            assert public["rows"] == [] and "early_rows" not in public
+            assert public["summary"]["per_device"] == {}
+
+            private = script.build(
+                tmp_path, attempts=attempts, early_rows=early_rows, include_unpermitted=True
+            )
+            stats = private["summary"]["per_device"]["line"]
+            assert (stats["attempted"], stats["acquired"]) == (2, 1), early_rows
+        (other,) = private["rows"]
+        assert other["attempt_id"] == OTHER_AID and other["run_counts"] is None
+
+    # A saved row of the second attempt holds the counts, so the first attempt stays an attempt.
+    saved_other = saved | {"attempt_id": OTHER_AID}
+    private = script.build(
+        tmp_path, attempts=claims, early_rows=[saved_other], include_unpermitted=True
+    )
+    stats = private["summary"]["per_device"]["line"]
+    assert (stats["attempted"], stats["acquired"]) == (2, 1)
+    (first,) = private["rows"]
+    assert first["attempt_id"] == AID and first["run_counts"] is None
+    assert first["publication_permitted"] is False
+
+
+def test_copies_of_one_saved_early_row_give_one_row_and_one_acquisition() -> None:
+    old = _saved_early()
+    for copies in ([old, dict(old)], [old, old | {"publication_permitted": False}]):
+        built = script.build(None, early_rows=copies, include_unpermitted=True)
+        (kept,) = built["early_rows"]
+        assert kept["publication_permitted"] is (copies[1]["publication_permitted"] is True)
+        stats = built["summary"]["per_device"]["iqm_garnet"]
+        assert (stats["attempted"], stats["acquired"]) == (1, 1)
+        assert built["summary"]["distinct_runs"] == 1
+
+
+@pytest.mark.parametrize(
+    ("attempt_id", "linked"),
+    [("", False), (" ", False), (MANIFEST, False), ("b" * 64, False), (AID, True)],
+    ids=["empty", "blank", "manifest", "bare_hash", "unique_id"],
+)
+def test_only_a_unique_submission_id_links_a_direct_row_to_its_run(
+    bound_run: MeasuredCounts, attempt_id: str, linked: bool
+) -> None:
+    counts = _with_options(bound_run, attempt_id=attempt_id)
+    built = script.row(
+        counts,
+        _line_profile().compare(counts),
+        scheduled_role="scheduled",
+        attempt={"status": "collected", "attempt_id": attempt_id},
+    )
+    assert built["interval_eligible"] is linked, built["ineligible_reasons"]
+    assert ("unreconciled_attempt" in built["ineligible_reasons"]) is not linked

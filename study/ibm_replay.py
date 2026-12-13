@@ -23,7 +23,8 @@ the same counts SHA-256, and gives the difference between the two fits. The froz
 not change. The join uses all those rows, so their order changes nothing. A frozen row that
 gives another device, cohort or chain, or marks the run, makes the run ineligible, and so do two
 frozen rows of one run that differ. Two runs with different counts for one device, planned week,
-chain and kind of run are both ineligible.
+chain and kind of run are both ineligible. Two runs with different counts that record one IBM job
+are both ineligible too: the campaign submits one job for each chain.
 
 A hardware run needs one job ID in its counts, from the SamplerV2 client of qiskit-ibm-runtime.
 The attempt of the run is ``ibm_campaign:<job ID>``. Simulated counts, another client, no job ID
@@ -144,6 +145,7 @@ def replay(
     runs = [_replay_run(found, frozen) for found in copies.values()]
     runs.sort(key=lambda r: (r["device"] or "", r["run_at"], r["chain"] or ""))
     _reject_duplicate_identities(runs)
+    _reject_shared_jobs(runs, {sha: found[0][1] for sha, found in copies.items()})
     replayed = {r["counts_sha256"] for r in runs}
     ledger = _ledger(runs, as_of)
     return {
@@ -323,6 +325,29 @@ def _reject_duplicate_identities(runs: Sequence[dict[str, Any]]) -> None:
         if len(group) > 1:
             for run in group:
                 _disqualify(run, ["duplicate_identity"], ["contradictory_attempt"])
+
+
+def _reject_shared_jobs(
+    runs: Sequence[dict[str, Any]], counts: Mapping[str, MeasuredCounts]
+) -> None:
+    """Make ineligible each run that records an IBM job ID that another run with other counts
+    records too. The campaign submits one job for each chain, so one job cannot fill two slots.
+    ``counts`` gives the counts of each run by their SHA-256. The job IDs stay in this function:
+    the output names no job."""
+    by_job: dict[str, list[dict[str, Any]]] = {}
+    for run in runs:
+        jobs = {_job_key(job) for job in counts[run["counts_sha256"]].execution.job_ids}
+        for job in jobs - {""}:
+            by_job.setdefault(job, []).append(run)
+    for group in by_job.values():
+        if len(group) > 1:
+            for run in group:
+                _disqualify(run, ["duplicate_job_id"], ["contradictory_attempt"])
+
+
+def _job_key(job_id: str) -> str:
+    """The IBM job ID in one form for comparison: no spaces around it and no capital letters."""
+    return job_id.strip().casefold()
 
 
 def _disqualify(run: dict[str, Any], conflicts: Sequence[str], reasons: Sequence[str]) -> None:

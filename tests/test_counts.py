@@ -1036,6 +1036,44 @@ def test_a_selection_keeps_the_split_in_any_order_and_through_save_and_reload(
         assert lineage["root_counts_sha256"] == whole.sha256
 
 
+def test_a_selection_of_a_split_half_keeps_the_digests_of_that_half_at_every_depth() -> None:
+    whole = load_counts(EXAMPLES / "kingston-suite-simulated.counts.json")
+    first, second = whole.split(0.5, seed=3)
+    # A first-level split keeps its lineage, so its hash stays as before.
+    assert "split_counts_sha256" not in counts_lineage(first)
+    assert "root_programs" not in counts_lineage(first)
+    data = first.to_dict()
+    data["execution"]["options"]["lineage"]["partition"] = "second"
+    relabeled = MeasuredCounts.model_validate(data)
+
+    for half, other in ((first, relabeled.sha256), (second, None)):
+        picked = half.select(["readout", "readout_1", "mirror"])
+        for part in (picked, picked.select(["readout", "mirror"]).select(["readout"])):
+            lineage = counts_lineage(part)
+            assert lineage["split_counts_sha256"] == half.sha256
+            assert lineage["split_other_partition_sha256"] != half.sha256
+            if other is not None:
+                assert lineage["split_other_partition_sha256"] == other
+    # A selection of a relabeled half gives the digest of the genuine half as the other digest.
+    assert counts_lineage(relabeled.select(["readout"]))["split_other_partition_sha256"] == (
+        first.sha256
+    )
+    # A nested split starts a new split, and its selections record the nested half.
+    low, _ = first.select(["readout", "mirror"]).split(0.5, seed=2)
+    lineage = counts_lineage(low.select(["mirror"]))
+    assert lineage["split_counts_sha256"] == low.sha256
+    assert (
+        lineage["split_id"] == counts_lineage(low)["split_id"] != counts_lineage(first)["split_id"]
+    )
+    # A selection of a run without a split records no split digest.
+    assert "split_counts_sha256" not in counts_lineage(whole.select(["mirror"]))
+
+
+def test_the_workshop_split_keeps_its_published_hashes() -> None:
+    train, test = load_counts(EXAMPLES / "kingston-simulated.counts.json").split(0.5, seed=1)
+    assert (train.sha256[7:19], test.sha256[7:19]) == ("7c227e48c5ae", "5976b6755a6d")
+
+
 def test_circuit_roles_refuses_a_recorded_role_that_is_not_the_role_of_its_name() -> None:
     from noisevault.errors import CountsError
     from noisevault.suite import circuit_roles

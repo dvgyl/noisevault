@@ -31,6 +31,7 @@ from noisevault.counts import PlannedCircuit, load_counts, plan, program_hash, s
 from noisevault.design import permute_circuits, select_paid_tests
 from noisevault.errors import NoiseVaultError, install_hint
 from noisevault.profile import Profile
+from noisevault.qualification import qualify_run
 from noisevault.reference import MAX_QUBITS, Op
 from noisevault.suite import TEST_SEED, role, suite
 
@@ -1816,7 +1817,7 @@ def test_rigetti_program_set_checks_executed_physical_mapping(
     real = real_task.result()
     planned = plan(script.calibration(run_ok.target.properties, "rigetti_cepheus-1-108q"))
 
-    def with_quil(rewire_second: bool, drop_meta: bool = False) -> Any:
+    def with_quil(rewire_second: bool, drop_meta: bool = False, task_id: str = tid) -> Any:
         wrapped_entries = []
         for idx, (comp, circ) in enumerate(zip(real.entries, planned, strict=True)):
             if drop_meta:
@@ -1837,11 +1838,11 @@ def test_rigetti_program_set_checks_executed_physical_mapping(
                     )
                 )
             wrapped_entries.append(SimpleNamespace(entries=comp.entries, additional_metadata=meta))
+        # The task and its result metadata name the task that the run accepted.
+        metadata = real.task_metadata.copy(update={"id": task_id})
         return SimpleNamespace(
-            id=tid,
-            result=lambda: SimpleNamespace(
-                entries=wrapped_entries, task_metadata=real.task_metadata
-            ),
+            id=task_id,
+            result=lambda: SimpleNamespace(entries=wrapped_entries, task_metadata=metadata),
         )
 
     run_ok.hardware.tasks[tid] = with_quil(rewire_second=False)
@@ -1857,7 +1858,7 @@ def test_rigetti_program_set_checks_executed_physical_mapping(
     (tmp_path / "bad").mkdir()
     _submitted_and_stopped(run_bad, monkeypatch, shots=100)
     ((tid2, _),) = run_bad.hardware.tasks.items()
-    run_bad.hardware.tasks[tid2] = with_quil(rewire_second=True)
+    run_bad.hardware.tasks[tid2] = with_quil(rewire_second=True, task_id=tid2)
     capsys.readouterr()
     measured_bad = run_bad(shots=100)
     assert measured_bad.execution.options["mapping_check"] == {
@@ -1871,7 +1872,7 @@ def test_rigetti_program_set_checks_executed_physical_mapping(
     (tmp_path / "miss").mkdir()
     _submitted_and_stopped(run_miss, monkeypatch, shots=100)
     ((tid3, _),) = run_miss.hardware.tasks.items()
-    run_miss.hardware.tasks[tid3] = with_quil(rewire_second=False, drop_meta=True)
+    run_miss.hardware.tasks[tid3] = with_quil(rewire_second=False, drop_meta=True, task_id=tid3)
     measured_miss = run_miss(shots=100)
     assert measured_miss.execution.options["mapping_check"]["ok"] is False
     assert all(
@@ -2860,7 +2861,11 @@ def _legacy_plan() -> tuple[Profile, tuple[PlannedCircuit, ...]]:
 
 
 def _legacy(
-    tasks: tuple[tuple[str, tuple[str, ...]], ...], counted: list[str], task_ids: tuple[str, ...]
+    tasks: tuple[tuple[str, tuple[str, ...]], ...],
+    counted: list[str],
+    task_ids: tuple[str, ...],
+    *,
+    program_set: bool = False,
 ) -> Any:
     profile, planned = _legacy_plan()
     truth = profile.model_copy(update={"unmodeled_error": {"gates": {"factor": 1.3}}})
@@ -2870,7 +2875,7 @@ def _legacy(
     histograms = {c.name: dict(c.counts) for c in sim.circuits}
     histograms["unplanned"] = {"00": 400}
     by_name = {c.name: c for c in planned}
-    submitted = script.Submitted(GARNET, False, profile, planned, 400, False, tasks, True)
+    submitted = script.Submitted(GARNET, False, profile, planned, 400, program_set, tasks, True)
     ran = script.Ran(
         "hardware",
         datetime(2026, 12, 6, tzinfo=UTC),
@@ -3154,3 +3159,145 @@ def test_a_refused_submission_keeps_its_attempt_and_points_to_a_new_output_path(
     with pytest.raises(NoiseVaultError, match="another run uses this file name"):
         garnet()
     assert not garnet.hardware.tasks and _attempt(garnet) == refused
+
+
+# Round 4: task identity, one circuit per task, the first SDK summary, valid identity ----------
+
+
+class _Renamed:
+    """A task whose task object names another task than the accepted one."""
+
+    def __init__(self, task: Any, task_id: str) -> None:
+        self._task = task
+        self.id = task_id
+
+    def result(self) -> Any:
+        return self._task.result()
+
+    def state(self) -> str:
+        return str(self._task.state())
+
+
+def test_a_task_that_names_another_task_gives_no_counts_and_blocks_the_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _run(tmp_path, FORTE)
+    _submitted_and_stopped(run, monkeypatch, shots=100)
+    second = list(run.hardware.tasks)[1]
+    other = second[:-1] + ("0" if second[-1] != "0" else "1")
+    run.hardware.tasks[second] = _Renamed(run.hardware.tasks[second], other)
+    measured = run(shots=100)
+    options = measured.execution.options
+    assert "mirror" not in [c.name for c in measured.circuits]
+    (failed,) = options["failed"]
+    assert failed["circuit"] == "mirror" and failed["task"] == second
+    assert f"returned task {other}" in failed["reason"]
+    assert other in measured.execution.job_ids and second not in measured.execution.job_ids
+    assert options["completion"] == "partial"
+    assert "returned task ids do not match" in options["unconfirmed"]
+    raw = _raw_tasks(run)
+    # The task object names the other task, and the result metadata names the accepted task.
+    assert raw[1]["task"] == second and set(raw[1]["returned_task_ids"]) == {other, second}
+    assert all("returned_task_ids" not in t for i, t in enumerate(raw) if i != 1)
+    qual = qualify_run(measured, factors_identified=True)
+    assert qual.interval_eligible is False
+
+
+@pytest.mark.parametrize("program_set", [False, True], ids=["single_task", "program_set"])
+def test_every_accepted_task_holds_the_circuits_that_its_route_allows(program_set: bool) -> None:
+    _, planned = _legacy_plan()
+    names = [c.name for c in planned]
+    tasks = tuple((str(i), (n,)) for i, n in enumerate(names))
+    ids = tuple(t for t, _ in tasks)
+    cases = {"extra_empty_task": ((*tasks, ("extra", ())), names, (*ids, "extra"))}
+    if not program_set:
+        cases["every_circuit_in_one_task"] = ((("single", tuple(names)),), names, ("single",))
+    for case, (given, counted, returned) in cases.items():
+        _, _, counts = _legacy(given, counted, returned, program_set=program_set)
+        options = counts.execution.options
+        assert options["completion"] == "partial", case
+        assert "do not assign each planned circuit to one task" in options["unconfirmed"], case
+        qual = qualify_run(counts, factors_identified=True)
+        assert qual.interval_eligible is False, case
+    profile, _, control = _legacy(tasks, names, ids, program_set=program_set)
+    assert "unconfirmed" not in control.execution.options
+
+
+def test_a_retry_never_replaces_the_first_valid_sdk_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _run(tmp_path, FORTE)
+    _submitted_and_stopped(run, monkeypatch, shots=100)
+    inner = dict(run.hardware.tasks)
+    order = list(inner)
+    bodies = [json.dumps({"capture": i}).encode() for i in range(len(order))]
+
+    def stage(body: Any, failing: int | None) -> None:
+        for i, task_id in enumerate(order):
+            error = RuntimeError(f"task {i} failed") if i == failing else None
+            run.hardware.tasks[task_id] = _Stored(inner[task_id], body(i), error)
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("the counts could not be read")
+
+    stage(lambda i: bodies[i], None)
+    with monkeypatch.context() as patch:
+        patch.setattr(script, "_clbit0_left", refuse)
+        with pytest.raises((ValueError, NoiseVaultError), match="could not be read"):
+            run(confirm_cost=None, collect_only=True)
+    first = [json.dumps(t["sdk_summary"], sort_keys=True) for t in _raw_tasks(run)]
+    assert all(json.loads(summary) for summary in first)
+
+    original = script._sdk_summary
+
+    def changed(*args: Any, **kwargs: Any) -> Any:
+        summary = original(*args, **kwargs)
+        assert script._valid_summary(summary)
+        return {**summary, "extra_field": "retry metadata"}
+
+    stage(lambda i: None, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(script, "_sdk_summary", changed)
+        with pytest.raises(NoiseVaultError, match="task 1 failed"):
+            run(confirm_cost=None, collect_only=True)
+    after = [json.dumps(t["sdk_summary"], sort_keys=True) for t in _raw_tasks(run)]
+    assert after == first
+    for i, task in enumerate(_raw_tasks(run)):
+        assert task["provider_response"]["raw_text"].encode("utf-8") == bodies[i]
+
+
+@pytest.mark.parametrize(
+    ("attempt_id", "manifest"),
+    [
+        (" ", " "),
+        ("", "f" * 64),
+        (" att_" + "f" * 16, "f" * 64),
+        ("att_" + "f" * 16, " "),
+        ("att_" + "f" * 16, "z" * 64),
+        ("att_" + "f" * 16, "sha256:" + "f" * 64),
+    ],
+    ids=["blank_both", "empty_id", "padded_id", "blank_manifest", "not_hex", "prefixed"],
+)
+def test_an_invalid_attempt_id_or_manifest_hash_never_changes_the_attempt_record(
+    garnet: Run,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attempt_id: str,
+    manifest: str,
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+
+    def header_change(header: dict[str, Any]) -> None:
+        header["manifest_sha256"] = manifest
+        header["identity"]["manifest_sha256"] = manifest
+        header["identity"]["attempt_id"] = attempt_id
+
+    _edit_job(garnet, header_change)
+    before = _edit_attempt(
+        garnet, lambda record: record.update(attempt_id=attempt_id, manifest_sha256=manifest)
+    )
+    measured = garnet(confirm_cost=None, collect_only=True)
+    assert load_counts(garnet.output) == measured
+    assert garnet.output.with_name("dev.attempt.json").read_bytes() == before
+    assert garnet.pending.exists()
+    assert "to verify against the attempt record" in capsys.readouterr().err

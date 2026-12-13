@@ -1679,6 +1679,20 @@ def test_one_restriction_blocks_every_record_of_the_run_in_any_order() -> None:
     assert alone[0]["publication_permitted"] is True
 
 
+def test_conflicting_copies_of_one_attempt_keep_every_link_and_every_denial() -> None:
+    # Two copies of one attempt name different counts. Each original copy links its own digest
+    # to the attempt id, so the denial of one copy reaches a saved row of the other digest.
+    saved = {"run_counts": DIGEST, "counts": DIGEST, "publication_permitted": True}
+    deny = {"attempt_id": AID, "counts_sha256": DIGEST, "publication_permitted": False}
+    other = {"attempt_id": AID, "counts_sha256": "sha256:" + "0" * 64}
+    for copies in itertools.permutations([deny, other | {"publication_permitted": True}]):
+        (kept,) = reconcile_publication([saved], list(copies))
+        assert kept["publication_permitted"] is False
+    # A merge that keeps only the other digest loses the link, so a caller must give the copies.
+    (lost,) = reconcile_publication([saved], [other | {"publication_permitted": False}])
+    assert lost["publication_permitted"] is True
+
+
 def test_a_run_without_a_restriction_keeps_its_records_unchanged() -> None:
     records = [{"run_counts": DIGEST}, {"run_counts": DIGEST, "publication_permitted": True}]
     assert reconcile_publication(records) == records
