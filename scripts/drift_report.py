@@ -12,10 +12,13 @@ device. For each device, the script does these steps:
 2. It fits the error factors of each run as ``nv compare`` does. The fit uses the execution
    profile beside the counts file (``<name>.profile.json``): the calibration that the counts bind
    to. When that file is not there, the fit uses the planning calibration ``calibration.json`` of
-   the week folder, and the report says so.
-3. For each two consecutive runs of a series, it compares the two profiles as ``nv diff`` does.
-   It also gives the chain of each run and the qubits that the two chains share. A change of the
-   chain changes the qubits under test, so it is not drift of one set of qubits.
+   the week folder, and the report says so. It also says whether the profile binds the counts,
+   even when the fit fails.
+3. For each two consecutive runs of a series, it compares the two execution profiles as
+   ``nv diff`` does. A pair with a planning calibration keeps its labels, but it is not drift of
+   the execution profile, so the script does not compare it. The script also gives the chain of
+   each run and the qubits that the two chains share. A change of the chain changes the qubits
+   under test, so it is not drift of one set of qubits.
 
 The script writes ``drift.json`` and ``drift.md`` in the campaign folder. With ``--json``, it
 writes the JSON report to standard output and no file. The report holds no job ID and no path.
@@ -135,6 +138,9 @@ def _run(week: Path, kind: str, path: Path, counts: MeasuredCounts) -> dict[str,
         "chain": _chain(week, kind, counts),
         "profile": origin,
         "calibration": None if profile is None else profile.calibration_fingerprint,
+        "profile_binds_counts": None
+        if profile is None
+        else profile.calibration_fingerprint == counts.profile.fingerprint,
         "_profile": profile,
     }
     if profile is None:
@@ -202,9 +208,20 @@ def _change(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     }
     a, b = before["_profile"], after["_profile"]
     if a is None or b is None:
-        return {**found, "error": "a run of the two has no profile"}
+        return {
+            **found,
+            "execution_profile_drift": False,
+            "error": "a run of the two has no profile",
+        }
+    if found["profiles"] != ["execution", "execution"]:
+        return {**found, "execution_profile_drift": False, "excluded_reason": "planning_fallback"}
     compared = diff(a, b, top=TOP)
-    return {**found, **compared.to_dict(), "summary": compared.summary()}
+    return {
+        **found,
+        "execution_profile_drift": True,
+        **compared.to_dict(),
+        "summary": compared.summary(),
+    }
 
 
 def _read_counts(path: Path) -> MeasuredCounts:
@@ -286,7 +303,7 @@ def _changes_md(changes: Sequence[dict[str, Any]], any_run: bool) -> list[str]:
     ]
     for c in changes:
         missing = ", ".join(c["missing_weeks"]) or "none"
-        calibration = "not compared" if "error" in c else _same(c)
+        calibration = _same(c) if c["execution_profile_drift"] else "not compared"
         lines.append(
             f"| {c['series']} | {c['from']} | {c['to']} | {missing} | {' / '.join(c['profiles'])} |"
             f" {_chain_change(c)} | {calibration} |"
@@ -295,6 +312,15 @@ def _changes_md(changes: Sequence[dict[str, Any]], any_run: bool) -> list[str]:
         title = f"#### {c['series']}: {c['from']} to {c['to']}"
         if "error" in c:
             lines += ["", title, "", f"Not compared: {c['error']}."]
+            continue
+        if not c["execution_profile_drift"]:
+            lines += [
+                "",
+                title,
+                "",
+                "Not compared: a run of the two has only the planning calibration, so the change"
+                " is not drift of the execution profile.",
+            ]
             continue
         lines += ["", title, "", "```text", c["summary"], "```"]
     return lines

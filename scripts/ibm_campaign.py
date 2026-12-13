@@ -27,9 +27,10 @@ Each week folder holds these files:
     best.usage.json         IBM's estimate of the QPU time of that job
     median.*                the same files for the median chain
 
-A usage file with no counts and no job file is a submission with no known outcome: IBM may have
-accepted the job. The script submits nothing more for that chain until ``--resolve`` records
-the outcome.
+A submission with no known outcome is a usage file with no counts, no confirmed job file and no
+terminal disposition, or a job file that is damaged or has no job id that IBM confirmed. IBM may
+have accepted the job. While the campaign folder holds one, the script submits no new job on any
+chain. ``--resolve`` records the outcome in a run with ``--collect-only``.
 
 The script needs an IBM Quantum account. Save the account with
 ``QiskitRuntimeService.save_account``, or put an API key in ``IBM_QUANTUM_TOKEN``.
@@ -82,6 +83,12 @@ UNKNOWN_USAGE_S = 10.0
 FINAL_STATES = frozenset({"DONE", "ERROR", "CANCELLED"})
 UNRESOLVED = "unresolved"
 NO_JOB = "none"
+# The terminal dispositions of a usage file: the owner found no job in the IBM account, or IBM
+# cannot have accepted the job. The check before submission in .github/workflows/ibm-campaign.yml
+# accepts these values and no other.
+NO_JOB_IN_ACCOUNT = "no job in the IBM account"
+NOT_SUBMITTED = "not submitted"
+TERMINAL = (NO_JOB_IN_ACCOUNT, NOT_SUBMITTED)
 
 
 @dataclass(frozen=True)
@@ -164,8 +171,10 @@ class Campaign:
         """Submit this week's jobs on ``devices``, then collect the jobs of every device folder.
 
         A device folder that is not in ``devices`` is only collected, so a device that leaves the
-        campaign keeps its last jobs."""
-        submitting = not self.collect_only and not self._closed(today)
+        campaign keeps its last jobs. A run that resolves a submission submits nothing, and so
+        does a run while any chain of the campaign folder has a submission with no known
+        outcome."""
+        submitting = not self.collect_only and not self.resolve and not self._closed(today)
         locked: list[str] = []
         try:
             resolving = [key.split("/")[0] for key in self.resolve]
@@ -177,9 +186,12 @@ class Campaign:
                     continue
                 locked.append(device)
             self._resolve(locked)
+            unknown = self._unknown()
+            for device, week, kind in unknown:
+                self.statuses.append(Status(device, week, kind, UNRESOLVED))
             submitted: list[Path] = []
             for device in locked:
-                if submitting and device in devices:
+                if submitting and not unknown and device in devices:
                     submitted += self._submit(device, today)
             for device in locked:
                 for job in self._pending(device):
@@ -208,6 +220,27 @@ class Campaign:
             if p.is_dir() and not p.name.startswith(".") and any(self._pending(p.name))
         ]
 
+    def _unknown(self) -> list[tuple[str, str, str]]:
+        """Each chain of the campaign folder with a submission with no known outcome, as
+        (device, week, chain): a damaged or unconfirmed job file, or an unresolved usage file. A
+        job id that ``resolve`` gives in this run makes its job file known."""
+        if not self.root.is_dir():
+            return []
+        found = set()
+        for pattern in ("*/*/*.job.json", "*/*/*.usage.json"):
+            for path in self.root.glob(pattern):
+                if path.name.startswith("._") or not _is_week(path.parent):
+                    continue
+                kind = path.name.split(".")[0]
+                if path.name.endswith(".job.json"):
+                    unknown = not _known_job(path) and path not in self.job_ids
+                else:
+                    resolved = any(p in self.job_ids for p in _job_files(path.parent, kind))
+                    unknown = _unresolved(path.parent, kind) and not resolved
+                if unknown:
+                    found.add((path.parent.parent.name, path.parent.name, kind))
+        return sorted(found)
+
     def _resolve(self, locked: Sequence[str]) -> None:
         """Record the outcome of each submission that ``resolve`` names: the id of the job that
         IBM shows, or ``none`` when IBM shows no job. The owner reads it in the IBM account."""
@@ -234,7 +267,7 @@ class Campaign:
             else:
                 for job in unknown:
                     job.unlink()
-                _dispose(folder, kind, "no job in the IBM account")
+                _dispose(folder, kind, NO_JOB_IN_ACCOUNT)
                 continue
             self.statuses.append(Status(device, week, kind, "error", f"cannot resolve: {problem}"))
 
@@ -287,7 +320,7 @@ class Campaign:
                     planner=week_suite(folder.name) if kind.endswith((DEEP, TRIAL)) else plan,
                 )
             except runner.NotSubmitted as exc:
-                _dispose(folder, kind, exc.message)
+                _dispose(folder, kind, NOT_SUBMITTED, exc.message)
                 self.statuses.append(Status(device, folder.name, kind, "error", _message(exc)))
                 continue
             except NoiseVaultError as exc:
@@ -337,6 +370,13 @@ class Campaign:
             raise NoiseVaultError(
                 f"the {kind} chain of the week of {folder.name} has counts, a job or a submission"
                 " with no known outcome already, so the campaign did not submit another job"
+            )
+        if self._unknown():
+            raise NoiseVaultError(
+                "the campaign folder has a submission with no known outcome, so the campaign did"
+                " not submit another job",
+                hint="find the job in your IBM Quantum account. Then run the campaign with"
+                " --collect-only and --resolve",
             )
         self.budget.approve(batch.usage_s, self._reserved_s())
         usage = {"usage_s": batch.usage_s}
@@ -667,20 +707,62 @@ def _usage_s(folder: Path, kind: str) -> float:
 
 def _unresolved(folder: Path, kind: str) -> bool:
     """True for a submission with no known outcome: the campaign approved the job and saved its
-    usage, but there are no counts, no job file and no recorded outcome."""
-    if _counts(folder, kind).exists() or _job_files(folder, kind):
+    usage, but there are no counts, no confirmed job file and no terminal disposition."""
+    if _counts(folder, kind).exists() or any(_known_job(p) for p in _job_files(folder, kind)):
         return False
     record = _usage_record(folder, kind)
-    return record is not None and "disposition" not in record
+    return record is not None and record.get("disposition") not in TERMINAL
 
 
-def _dispose(folder: Path, kind: str, reason: str) -> None:
-    """Record that no job exists for the usage file of a chain, so the chain can be submitted."""
+def _dispose(folder: Path, kind: str, disposition: str, detail: str | None = None) -> None:
+    """Record that no job exists for the usage file of a chain, so the chain can be submitted.
+    ``disposition`` is one of ``TERMINAL``. ``detail`` tells why."""
+    assert disposition in TERMINAL, disposition
     record = _usage_record(folder, kind)
     if record is None:
         return
-    record["disposition"] = reason
+    record["disposition"] = disposition
+    if detail is not None:
+        record["detail"] = detail
     _write(_usage(folder, kind), (json.dumps(record) + "\n").encode("utf-8"))
+
+
+def _confirmed_id(job: Path) -> str | None:
+    """The job id of a whole job file that IBM confirmed, or None.
+
+    A job file is JSON lines: the plan, then the job id, or a mark that IBM did not confirm the
+    job. A line that is not a JSON object, an empty or padded job id and a mark of no
+    confirmation all give None. The check before submission in the IBM campaign workflow reads
+    job files in the same way."""
+    try:
+        lines = job.read_bytes().splitlines()
+    except OSError:
+        return None
+    record: dict[str, Any] = {}
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(entry, dict):
+            return None
+        record.update(entry)
+    job_id = record.get("job_id")
+    if "unconfirmed" in record or not isinstance(job_id, str) or not job_id.strip():
+        return None
+    return job_id if job_id == job_id.strip() else None
+
+
+def _known_job(job: Path) -> bool:
+    """True for a job file of a known chain whose name and content agree on a confirmed job:
+    ``<chain>.job.json``, or the copy ``<chain>.<job id>.job.json``."""
+    kind, _, copy = job.name.removesuffix(".job.json").partition(".")
+    job_id = _confirmed_id(job)
+    return (
+        kind in (*CHAINS, *SUITE_CHAINS, *TRIAL_CHAINS)
+        and job_id is not None
+        and copy in ("", job_id)
+    )
 
 
 def _recorded_id(job: Path) -> str | None:
@@ -749,7 +831,13 @@ def ibm_account() -> Account:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.resolve and not args.collect_only:
+        parser.error(
+            "--resolve needs --collect-only: a recovery run records the outcome and collects"
+            " known jobs, and submits no new job"
+        )
     try:
         import qiskit_ibm_runtime  # noqa: F401
     except ImportError:
@@ -849,7 +937,7 @@ def _parser() -> argparse.ArgumentParser:
         default=[],
         help="record the outcome of a submission with no job id: the job id that your IBM Quantum"
         f" account shows, which the campaign then collects, or {NO_JOB} when the account shows"
-        " no job",
+        " no job. Give it with --collect-only",
     )
     return parser
 

@@ -1462,7 +1462,7 @@ html:not(.js) .tabs {
 
       <article class="story-step" data-kf="7" id="step-7">
         <div class="step-body">
-          <p>Put the fingerprint in your paper. When a reader loads the profile with it, NoiseVault checks the numbers first and stops with an error if they differ. So a reader either gets exactly your noise or finds out at once.</p>
+          <p>Put the fingerprint in your paper. When a reader loads the profile with it, NoiseVault checks the saved profile numbers first and stops with an error if they differ. So a reader either loads the same saved profile numbers or gets an error at once. The fingerprint checks the saved profile only. It does not show that a simulator or a device gives the same noise.</p>
           <div class="code-block" id="k7-code">
             <pre>fez = nv.load("ibm_fez@2025-02-26", expect="...")</pre>
             <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
@@ -1532,7 +1532,7 @@ html:not(.js) .tabs {
       <div class="band-head">
         <div class="band-head-inner">
           <h2 id="h-compare">Score a profile against a device</h2>
-          <p>A profile is a model of the hardware, so it helps to know how far it is from the real thing. <code>nv compare</code> takes counts measured on a device and fits two factors, one for the gate errors and one for the readout errors. Each factor comes with a 95% interval, and a fit test checks whether the two factors explain every circuit. A factor of 1 leaves the errors of the profile unchanged, but it does not show that the profile is accurate.</p>
+          <p>A profile is a model of the hardware, so it helps to know how far it is from the real thing. <code>nv compare</code> takes counts measured on a device and fits two factors, one for the gate errors and one for the readout errors. On a qualified run, each identified factor comes with a 95% interval, and a fit test checks whether the two factors explain every circuit. A factor that the counts cannot identify gets no estimate. Hardware runs in evidence class C keep descriptive factors only, with no interval and no p-value. A factor of 1 leaves the errors of the profile unchanged, but it does not show that the profile is accurate.</p>
           <p><strong>Simulation.</strong> In this example the counts come from a simulation with known factors, and both intervals contain the true values.</p>
           <p id="hardware-status">__HARDWARE__</p>
         </div>
@@ -1697,7 +1697,7 @@ print(counts)</pre>
       <div class="band-head">
         <div class="band-head-inner">
           <h2 id="h-limits">What the model leaves out</h2>
-          <p>The models use average error rates and treat every error as independent of the others. As a result, they don't include these five effects.</p>
+          <p>The default noise model uses average error rates and treats every error as independent of the others. As a result, it leaves out these five effects. Optional effects in a profile can add some of them. For example, leakage and heralded erasure are not in the default calibration model, but optional effects can model them in Stim and Cirq. The limitations page gives the details.</p>
         </div>
       </div>
 

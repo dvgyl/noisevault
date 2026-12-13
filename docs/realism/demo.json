@@ -16,7 +16,11 @@
    "google_weber": {
     "attempted": 1,
     "acquired": 1,
+    "scored": 0,
+    "permitted": 0,
     "qualified": 0,
+    "two_sided": 0,
+    "one_sided": 0,
     "spare": 0,
     "distinct_dates": 1,
     "distinct_runs": 1
@@ -24,7 +28,11 @@
    "ibm_kingston": {
     "attempted": 2,
     "acquired": 2,
+    "scored": 0,
+    "permitted": 0,
     "qualified": 0,
+    "two_sided": 0,
+    "one_sided": 0,
     "spare": 0,
     "distinct_dates": 2,
     "distinct_runs": 2
@@ -32,7 +40,11 @@
    "quantinuum_h1-1": {
     "attempted": 1,
     "acquired": 1,
+    "scored": 0,
+    "permitted": 0,
     "qualified": 0,
+    "two_sided": 0,
+    "one_sided": 0,
     "spare": 0,
     "distinct_dates": 1,
     "distinct_runs": 1

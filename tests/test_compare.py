@@ -1816,3 +1816,42 @@ def test_wide_test_circuits_that_no_exact_score_runs_leave_the_split_unscored() 
 if __name__ == "__main__":
     example_counts().save(EXAMPLE)
     print(f"wrote {EXAMPLE.relative_to(ROOT)}")
+
+
+SUITE_EXAMPLE = ROOT / "examples" / "kingston-suite-simulated.counts.json"
+HELD_FAR = ["ghz_chain", "mirror", "single_qubit"]
+
+
+def test_a_selection_of_held_out_suite_circuits_is_never_a_training_set(tmp_path: Path) -> None:
+    base = nv.load(KINGSTON)
+    counts = load_counts(SUITE_EXAMPLE)
+    selected = counts.select(HELD_FAR)
+    reloaded = load_counts(selected.save(tmp_path / "far.counts.json"))
+    first, _ = counts.split(0.5, seed=3)
+
+    for part in (selected, reloaded, first.select(HELD_FAR), reloaded.split(0.5, seed=1)[0]):
+        with pytest.raises(CountsError, match="no train circuit") as raised:
+            base.compare(part)
+        assert raised.value.hint == "score the fixed profile on these counts with nv score"
+
+
+def test_a_suite_selection_with_a_train_circuit_fits_on_its_train_circuits_only() -> None:
+    base = nv.load(KINGSTON)
+    part = load_counts(SUITE_EXAMPLE).select(["readout", "readout_1", "deep_d24_s0", "mirror"])
+
+    comparison = base.compare(part)
+
+    assert comparison.fit_on == "train" and comparison.split_note is None
+    assert [s.name for s in comparison.circuits] == ["readout", "readout_1", "deep_d24_s0"]
+    assert comparison.held_out is not None
+    assert [(c.name, c.role) for c in comparison.held_out.circuits] == [("mirror", "test_far")]
+
+
+def test_a_selection_of_a_plan_run_still_fits_on_all_of_its_circuits() -> None:
+    base = nv.load(KINGSTON)
+    part = load_counts(EXAMPLE).select(["mirror", "readout"])
+
+    comparison = base.compare(part)
+
+    assert comparison.fit_on == "all" and comparison.split_note == "no held-out split"
+    assert comparison.held_out is None

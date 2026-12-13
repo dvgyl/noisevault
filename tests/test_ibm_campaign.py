@@ -578,21 +578,28 @@ def test_a_reply_lost_after_ibm_accepts_a_job_never_leads_to_a_second_job(tmp_pa
         root = tmp_path / "campaign"
         week = root / "ibm_fez" / "2026-11-02"
         monday = _run(root, ibm, MONDAY)
-        assert _chains(monday) == [("best", "error"), ("best", "error"), ("median", "collected")]
+        # The unconfirmed best job stops the median job of the same run.
+        assert _chains(monday) == [("best", "error"), ("median", "error"), ("best", "error")]
         assert "IBM did not confirm the job (read timed out)" in monday[0].detail
+        assert "a submission with no known outcome" in monday[1].detail
         assert json.loads((week / "best.job.json").read_bytes().splitlines()[-1]) == {
             "unconfirmed": "read timed out"
         }
+        assert not (week / "median.usage.json").exists()
         thursday = _run(root, ibm, THURSDAY)
-        assert _chains(thursday) == [("median", "done"), ("best", "error")]
+        assert _chains(thursday) == [("best", "unresolved"), ("best", "error")]
         assert "did not confirm" in thursday[1].detail
-        assert len(ibm.submitted) == 2
+        assert len(ibm.submitted) == 1
 
         job_id = ibm.submitted[0]
-        recovered = _run(root, ibm, THURSDAY, resolve={"ibm_fez/2026-11-02/best": job_id})
-        assert _chains(recovered) == [("median", "done"), ("best", "collected")]
+        resolve = {"ibm_fez/2026-11-02/best": job_id}
+        recovered = _run(root, ibm, THURSDAY, resolve=resolve, collect_only=True)
+        assert _chains(recovered) == [("best", "collected")]
         assert load_counts(week / "best.counts.json").execution.job_ids == (job_id,)
         assert not (week / "best.job.json").exists()
+        assert len(ibm.submitted) == 1
+        later = _run(root, ibm, THURSDAY)
+        assert _chains(later) == [("best", "done"), ("median", "collected")]
         assert len(ibm.submitted) == 2
 
 
@@ -610,8 +617,8 @@ def test_an_interrupted_submission_stops_the_campaign_and_blocks_a_second_job(
         assert not (root / "ibm_fez" / campaign.LOCK).exists()
         assert len(ibm.submitted) == 1
         thursday = _run(root, ibm, THURSDAY)
-        assert _chains(thursday) == [("best", "error"), ("median", "collected")]
-        assert len(ibm.submitted) == 2
+        assert _chains(thursday) == [("best", "unresolved"), ("best", "error")]
+        assert len(ibm.submitted) == 1
 
 
 @pytest.mark.parametrize(
@@ -632,7 +639,9 @@ def test_a_job_that_ibm_cannot_have_accepted_is_submitted_again_later(
         assert _chains(monday) == [("best", "error"), ("median", "collected")]
         assert monday[0].detail.startswith(message)
         assert not (week / "best.job.json").exists()
-        assert json.loads((week / "best.usage.json").read_text())["disposition"] == message
+        usage = json.loads((week / "best.usage.json").read_text())
+        assert usage["disposition"] == campaign.NOT_SUBMITTED
+        assert usage["detail"] == message
         assert len(ibm.submitted) == 1
         thursday = _run(root, ibm, THURSDAY)
         assert _chains(thursday) == [("median", "done"), ("best", "collected")]
@@ -647,15 +656,74 @@ def test_a_usage_file_without_counts_or_a_job_blocks_the_chain_until_it_is_resol
     week.mkdir(parents=True)
     (week / "best.usage.json").write_text('{"usage_s": 50.0}\n')
     with _fake_ibm(tmp_path / "nv_home") as ibm:
-        monday = _run(root, ibm, MONDAY)
-        assert _chains(monday) == [("best", "unresolved"), ("median", "collected")]
-        assert len(ibm.submitted) == 1
-        assert _chains(_run(root, ibm, THURSDAY)) == [("median", "done"), ("best", "unresolved")]
-        assert len(ibm.submitted) == 1
+        assert _chains(_run(root, ibm, MONDAY)) == [("best", "unresolved")]
+        assert _chains(_run(root, ibm, THURSDAY)) == [("best", "unresolved")]
+        assert ibm.submitted == []
 
-        resolved = _run(root, ibm, THURSDAY, resolve={"ibm_fez/2026-11-02/best": "none"})
-        assert _chains(resolved) == [("median", "done"), ("best", "collected")]
+        resolve = {"ibm_fez/2026-11-02/best": "none"}
+        assert _run(root, ibm, THURSDAY, resolve=resolve, collect_only=True) == []
+        assert json.loads((week / "best.usage.json").read_text()) == {
+            "usage_s": 50.0,
+            "disposition": campaign.NO_JOB_IN_ACCOUNT,
+        }
+        assert ibm.submitted == []
+        later = _run(root, ibm, THURSDAY)
+        assert _chains(later) == [("best", "collected"), ("median", "collected")]
         assert len(ibm.submitted) == 2
+
+
+def test_a_resolution_never_submits_in_the_same_run(tmp_path: Path) -> None:
+    root = tmp_path / "campaign"
+    week = root / "ibm_fez" / "2026-11-02"
+    week.mkdir(parents=True)
+    (week / "best.usage.json").write_text('{"usage_s": 50.0}\n')
+    with _fake_ibm(tmp_path / "nv_home") as ibm:
+        # A library caller that leaves out collect_only gets a recovery run all the same.
+        resolved = _run(root, ibm, MONDAY, resolve={"ibm_fez/2026-11-02/best": "none"})
+        assert resolved == [] and ibm.submitted == []
+        assert not (week / "median.usage.json").exists()
+
+
+def test_the_command_rejects_a_resolution_without_collect_only(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        campaign.main(["ibm_fez", "--resolve", "ibm_fez/2026-11-02/best=none"])
+    assert stopped.value.code == 2
+    assert "--resolve needs --collect-only" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        ("ibm_marrakesh/2026-10-26/median-deep.job.json", "{"),
+        (
+            "ibm_marrakesh/2026-10-26/median-deep.job.json",
+            '{"planned": []}\n{"unconfirmed": "x"}\n',
+        ),
+        ("ibm_marrakesh/2026-10-26/median-deep.other.job.json", '{"job_id": "job-1"}\n'),
+        (
+            "ibm_marrakesh/2026-10-26/median-deep.usage.json",
+            '{"usage_s": 3.0, "disposition": null}',
+        ),
+        ("ibm_marrakesh/2026-10-26/median-deep.usage.json", '{"usage_s": 3.0, "disposition": ""}'),
+    ],
+    ids=["truncated job", "unconfirmed job", "copy under another name", "null", "empty"],
+)
+def test_unknown_exposure_on_another_device_blocks_every_new_job(
+    tmp_path: Path, damage: tuple[str, str]
+) -> None:
+    root = tmp_path / "campaign"
+    path = root / damage[0]
+    path.parent.mkdir(parents=True)
+    path.write_text(damage[1])
+    with _fake_ibm(tmp_path / "nv_home") as ibm:
+        statuses = _run(root, ibm, MONDAY, wait=False)
+        assert ibm.submitted == []
+    assert ("ibm_marrakesh", "2026-10-26", "median-deep", "unresolved") in [
+        (s.device, s.week, s.chain, s.state) for s in statuses
+    ]
+    assert not (root / "ibm_fez" / "2026-11-02").exists()
 
 
 def test_a_resolution_that_does_not_fit_the_folder_changes_nothing(tmp_path: Path) -> None:
@@ -688,6 +756,7 @@ def test_a_resolution_that_does_not_fit_the_folder_changes_nothing(tmp_path: Pat
             " cannot collect the job",
         ),
         ("median", "error", "cannot resolve: the chain has no submission with no known outcome"),
+        ("best", "unresolved", ""),
         ("median", "submitted", "earlier"),
     ]
     assert json.loads((week / "best.usage.json").read_text()) == {"usage_s": 5.0}
@@ -702,7 +771,7 @@ def test_the_budget_reserves_each_uncertain_job_once(tmp_path: Path) -> None:
     (fez / "best.job.json").write_text("plan\n")
     (fez / "best.job-2.job.json").write_text("plan\n")
     (fez / "best.usage.json").write_text('{"usage_s": 7.0}\n')
-    (fez / "median.usage.json").write_text('{"usage_s": 3.0, "disposition": "refused"}\n')
+    (fez / "median.usage.json").write_text('{"usage_s": 3.0, "disposition": "not submitted"}\n')
     (marrakesh / "best-deep.usage.json").write_text('{"usage_s": 11.0}\n')
     (marrakesh / "median-deep.usage.json").write_text('{"usage_s": 5.0}\n')
     (marrakesh / "median-deep.counts.json").write_text("{}\n")

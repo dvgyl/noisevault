@@ -4,7 +4,7 @@ import copy
 import math
 import re
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
@@ -31,7 +31,7 @@ from .profile import POOR_FIT_P_VALUE, Bound, ErrorFactor, UnmodeledError, iso_z
 from .qualification import ClassBAttestation, Qualification, finalize_qualification, qualify_run
 from .reference import MAX_QUBITS, charged_as, outcome_bits
 from .report import Report
-from .suite import ideal_result, role, train_names
+from .suite import Role, circuit_roles, ideal_result
 from .table import GateNoise, refuse_disabled, unscaled_phrases
 
 if TYPE_CHECKING:
@@ -547,7 +547,8 @@ def compare(
 ) -> Comparison:
     """Score ``profile`` on ``counts`` and fit its gate and readout factors.
 
-    When ``counts`` carry suite circuit names, the fit uses only ``train`` circuits. The
+    When ``counts`` are a suite run, the fit uses only ``train`` circuits. A suite run carries
+    suite circuit names, or a lineage from select or split that records the circuit roles. The
     held-out circuits (``test_near`` and ``test_far``) that the reference simulator can run, and
     whose physical program is not a training program, are scored on the unchanged calibration
     and on the fixed fit. Files without a suite split keep an all-circuit fit labelled "no
@@ -558,11 +559,11 @@ def compare(
     probe circuits.
     """
     base = _bind(profile, counts)
-    names = [c.name for c in counts.circuits]
-    train = train_names(names)
+    roles = circuit_roles(counts)
     held_overlap: tuple[str, ...] = ()
     too_wide: tuple[str, ...] = ()
-    if train is not None:
+    if roles is not None:
+        train = [c.name for c in counts.circuits if roles[c.name] == "train"]
         if not train:
             raise CountsError(
                 "the counts hold suite circuits but no train circuit, and a fit never uses test"
@@ -572,7 +573,7 @@ def compare(
         train_set = set(train)
         circuits = tuple(c for c in counts.circuits if c.name in train_set)
         trained = {program_hash(c) for c in circuits}
-        held = [c for c in counts.circuits if role(c.name) in ("test_near", "test_far")]
+        held = [c for c in counts.circuits if roles[c.name] in ("test_near", "test_far")]
         too_wide = tuple(c.name for c in held if len(c.qubits) > MAX_QUBITS)
         scorable = [c for c in held if len(c.qubits) <= MAX_QUBITS]
         held_overlap = tuple(c.name for c in scorable if program_hash(c) in trained)
@@ -673,7 +674,7 @@ def compare(
         fixed_readout = (
             results["readout"].factor if isinstance(results["readout"], ErrorFactor) else None
         )
-        held_out = _score_held_out(base, held_circuits, fixed_gate, fixed_readout)
+        held_out = _score_held_out(base, held_circuits, roles or {}, fixed_gate, fixed_readout)
         held_out = replace(held_out, supplied_corrected=profile.unmodeled_error is not None)
     qualification = finalize_qualification(
         qualification,
@@ -2021,6 +2022,7 @@ def _brier(frequencies: np.ndarray, probs: np.ndarray) -> float:
 def _score_held_out(
     base: Profile,
     held_circuits: Sequence[Any],
+    roles: Mapping[str, Role],
     gate: float | None,
     readout: float | None,
 ) -> HeldOutSummary:
@@ -2037,7 +2039,7 @@ def _score_held_out(
         freq = vec / c.shots
         p_prof = np.maximum(unchanged[part], 0.0)
         p_fit = np.maximum(fitted[part], 0.0)
-        circuit_role = role(c.name)
+        circuit_role = roles[c.name]
         assert circuit_role in ("test_near", "test_far")
         scored.append(
             HeldOutCircuit(

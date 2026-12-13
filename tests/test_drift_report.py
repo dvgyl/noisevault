@@ -246,6 +246,7 @@ def test_the_deep_files_make_their_own_series_and_a_copy_is_one_run(deep: Path) 
     assert [r["copies"] for r in best] == [2, 1, 1]
     assert [r["chain"] for r in best] == [[0, 1], [0, 1], [2, 3]]
     assert all(r["fit"]["state"] == "fitted" for r in best)
+    assert all(r["profile_binds_counts"] is True for r in best)
     first = deep / "ibm_fez" / "2026-11-16"
     assert best[0]["counts_sha256"] == load_counts(first / "best-deep.counts.json").sha256
     assert (
@@ -283,6 +284,7 @@ def test_a_change_compares_execution_profiles_and_records_the_chain_change(deep:
     assert second["chain_before"] == [0, 1] and second["chain_after"] == [2, 3]
     assert second["qubits_changed"] is True and second["shared_qubits"] == 0
     assert second["profiles"] == ["execution", "execution"]
+    assert first["execution_profile_drift"] is second["execution_profile_drift"] is True
     text = drift.markdown(found)
     assert "| best-deep | 2026-11-23 | 2026-12-07 | 2026-11-30 | execution / execution |" in text
     assert "0-1 to 2-3, 0 of 2 shared" in text
@@ -294,9 +296,44 @@ def test_a_run_with_only_a_planning_profile_is_flagged(deep: Path) -> None:
     assert last["profile"] == "planning"
     planning = nv.load(deep / "ibm_fez" / "2026-12-07" / "calibration.json")
     assert last["calibration"] == planning.calibration_fingerprint
+    assert last["profile_binds_counts"] is False
     change = _changes(found, "ibm_fez", "median-deep")[-1]
     assert change["profiles"] == ["execution", "planning"]
     assert change["qubits_changed"] is False and change["shared_qubits"] == 2
+    # The planning calibration keeps its label, but it is not drift of the execution profile.
+    assert change["execution_profile_drift"] is False
+    assert change["excluded_reason"] == "planning_fallback"
+    assert "medians" not in change and "summary" not in change and "identical" not in change
+    text = drift.markdown(found)
+    assert (
+        "| median-deep | 2026-11-23 | 2026-12-07 | 2026-11-30 | execution / planning | the same |"
+        " not compared |"
+    ) in text
+    assert "a run of the two has only the planning calibration" in text
+
+
+def test_the_execution_profile_is_checked_against_the_counts_when_the_fit_fails(
+    deep: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "campaign"
+    shutil.copytree(deep / "ibm_fez" / "2026-12-07", root / "ibm_fez" / "2026-12-07")
+    week = root / "ibm_fez" / "2026-12-07"
+    # A profile of two qubits cannot fit counts on the chain 2-3.
+    small = nv.Profile.uniform(
+        "ibm_fez",
+        technology="superconducting",
+        num_qubits=2,
+        one_qubit_error=0.002,
+        two_qubit_error=0.02,
+        readout_error=0.02,
+        one_qubit_ns=30,
+        two_qubit_ns=60,
+        connectivity=[(0, 1)],
+    )
+    small.save(week / "best-deep.profile.json")
+    (run,) = _runs(drift.report(root), "ibm_fez", "best-deep")
+    assert run["profile"] == "execution" and run["fit"]["state"] == "error"
+    assert run["profile_binds_counts"] is False
 
 
 def test_the_json_output_holds_no_path_and_no_job_id(

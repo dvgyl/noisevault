@@ -961,3 +961,47 @@ def test_a_file_without_lineage_keeps_its_hash_on_read(tmp_path: Path) -> None:
     data = json.loads(path.read_text(encoding="utf-8"))
     assert "lineage" not in json.dumps(data)
     assert load_counts(path).sha256 == MeasuredCounts.model_validate(_run()).sha256
+
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+HELD_FAR = ["ghz_chain", "mirror", "single_qubit"]
+
+
+def test_a_part_of_a_suite_run_keeps_its_circuit_roles_through_save_and_reload(
+    tmp_path: Path,
+) -> None:
+    from noisevault.suite import circuit_roles, role
+
+    whole = load_counts(EXAMPLES / "kingston-suite-simulated.counts.json")
+    # The original file has no lineage, so its bytes and its hash stay as they were.
+    assert whole.sha256.startswith("sha256:39e4adb7c25d") and counts_lineage(whole) is None
+
+    picked = whole.select(HELD_FAR)
+    lineage = counts_lineage(picked)
+    assert lineage is not None and lineage["suite"] is True
+    assert lineage["circuit_roles"] == dict.fromkeys(HELD_FAR, "test_far")
+    loaded = load_counts(picked.save(tmp_path / "far.counts.json"))
+    assert loaded.sha256 == picked.sha256 and counts_lineage(loaded) == lineage
+    # The names alone hold no circuit that only the suite makes, but the roles stay known.
+    assert circuit_roles(loaded) == dict.fromkeys(HELD_FAR, "test_far")
+
+    first, second = whole.split(0.5, seed=3)
+    for part in (first, second):
+        assert counts_lineage(part)["circuit_roles"] == {
+            c.name: role(c.name) for c in whole.circuits
+        }
+    chained = loaded.split(0.5, seed=1)[0].select(["mirror"])
+    assert counts_lineage(chained)["suite"] is True
+    assert counts_lineage(chained)["circuit_roles"] == {"mirror": "test_far"}
+
+
+def test_a_part_of_a_plan_run_records_no_role_and_keeps_its_hash() -> None:
+    whole = load_counts(EXAMPLES / "kingston-simulated.counts.json")
+    train, test = whole.split(0.5, seed=1)
+
+    # The workshop prints these digests, so the lineage of a plan run must not change.
+    assert train.sha256.startswith("sha256:7c227e48c5ae")
+    assert test.sha256.startswith("sha256:5976b6755a6d")
+    for part in (train, test, whole.select(["mirror"]), train.select(["mirror"])):
+        lineage = counts_lineage(part)
+        assert lineage is not None and "suite" not in lineage and "circuit_roles" not in lineage

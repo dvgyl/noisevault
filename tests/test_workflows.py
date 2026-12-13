@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import zipfile
 from collections.abc import Iterator
@@ -156,6 +157,7 @@ def _module(workflow: dict[str, Any], job: str, name: str) -> SimpleNamespace:
 
 campaign_yml = load(CAMPAIGN)
 study_yml = load(STUDY)
+gate = _module(campaign_yml, "gate", "check")
 restore = _module(campaign_yml, "campaign", "restore")
 preflight = _module(campaign_yml, "campaign", "preflight")
 study_restore = _module(study_yml, "results", "restore")
@@ -256,7 +258,8 @@ def _gate(tmp_path: Path, ref: str, token: str = "token") -> tuple[int, dict[str
     out = tmp_path / "output"
     out.write_text("")
     env = {
-        "PATH": os.environ["PATH"],
+        # The step runs python3. The one of this environment is new enough for every case.
+        "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
         "IBM_QUANTUM_TOKEN": token,
         "DEFAULT_BRANCH": BRANCH,
         "CAMPAIGN_REF": ref,
@@ -275,6 +278,11 @@ def _gate(tmp_path: Path, ref: str, token: str = "token") -> tuple[int, dict[str
     return done.returncode, values, done.stdout
 
 
+FOLLOWUP_SHA = "0123456789abcdef0123456789abcdef01234567"
+WEEK_8 = date(2027, 1, 4)
+WEEK_9 = date(2027, 1, 11)
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 def test_the_gate_selects_the_frozen_tag_or_a_reviewed_commit_and_nothing_else(
     tmp_path: Path,
@@ -283,13 +291,20 @@ def test_the_gate_selects_the_frozen_tag_or_a_reviewed_commit_and_nothing_else(
         0,
         {"run": "true", "ref": "realism-study-v1", "sha": FROZEN_SHA},
     )
-    reviewed = "0123456789abcdef0123456789abcdef01234567"
-    assert _gate(tmp_path, reviewed)[:2] == (0, {"run": "true", "ref": reviewed, "sha": reviewed})
-    for moving in ("main", "realism-study-v2", reviewed[:12], reviewed.upper()):
+    for moving in ("main", "realism-study-v2", FOLLOWUP_SHA[:12], FOLLOWUP_SHA.upper()):
         status, values, stdout = _gate(tmp_path, moving)
         assert status == 1 and values == {}
         assert "IBM_CAMPAIGN_REF must be realism-study-v1" in stdout
     assert _gate(tmp_path, "realism-study-v1", token="")[:2] == (0, {"run": "false"})
+    env = campaign_yml["env"]
+    for day in (date(2026, 12, 14), WEEK_8 + timedelta(days=6), WEEK_9, date(2027, 2, 8)):
+        assert gate.revision("realism-study-v1", day, env) == (FROZEN_SHA, None)
+        assert gate.revision(FROZEN_SHA, day, env) == (FROZEN_SHA, None)
+    for day in (date(2026, 12, 14), WEEK_8 + timedelta(days=6)):
+        sha, stop = gate.revision(FOLLOWUP_SHA, day, env)
+        assert sha is None and "Weeks 1 to 8 run only the registered revision" in stop
+    for day in (WEEK_9, date(2027, 2, 1), date(2027, 2, 8)):
+        assert gate.revision(FOLLOWUP_SHA, day, env) == (FOLLOWUP_SHA, None)
     campaign_job = campaign_yml["jobs"]["campaign"]
     assert campaign_yml["jobs"]["gate"]["steps"][0]["env"]["CAMPAIGN_REF"] == (
         "${{ vars.IBM_CAMPAIGN_REF || 'realism-study-v1' }}"
@@ -305,7 +320,9 @@ def test_the_submission_runs_only_after_the_check_and_the_check_needs_no_secret(
     assert check < names.index("Run this week's jobs and collect earlier jobs")
     run = _step(campaign_yml, "campaign", "Run this week's jobs and collect earlier jobs")
     assert run["if"] == "steps.preflight.outputs.mode == 'submit'"
-    assert "env" not in _step(campaign_yml, "campaign", "preflight")
+    assert _step(campaign_yml, "campaign", "preflight")["env"] == {
+        "RESTORE_STATE": "${{ steps.restore.outputs.state }}"
+    }
     assert "python -I -" in _step(campaign_yml, "campaign", "preflight")["run"]
     blocked = _step(campaign_yml, "campaign", "Stop when submission is blocked")
     assert blocked["if"] == "always() && steps.preflight.outputs.blocked != ''"
@@ -489,6 +506,25 @@ def test_a_run_that_may_have_submitted_without_saving_an_archive_stops_the_resto
     assert _chosen(gated) == (701, 1, 11)
 
 
+def test_a_run_whose_jobs_prove_nothing_may_have_submitted() -> None:
+    campaign_job = {"name": "campaign", "conclusion": "failure"}
+    for jobs in (
+        [],
+        None,
+        [{"name": "gate", "conclusion": "success"}],
+        [{**campaign_job, "steps": []}],
+        [campaign_job],
+        [{**campaign_job, "steps": [{"name": "Set up job", "conclusion": "success"}]}],
+    ):
+        assert restore.may_have_submitted(jobs) is True, jobs
+    assert restore.may_have_submitted(_jobs(None)) is False
+    assert restore.may_have_submitted(_jobs("skipped")) is False
+    runs = [_run_record(702, 12), _run_record(701, 10)]
+    api = FakeGitHub(runs, [_artifact(11, 701, 10)], {(702, 1): [{**campaign_job, "steps": []}]})
+    with pytest.raises(restore.Blocked, match="run 702 .attempt 1. may have submitted jobs"):
+        restore.choose(api, _ctx())
+
+
 def test_an_expired_archive_of_the_last_run_stops_the_restore() -> None:
     api = FakeGitHub(
         [_run_record(702, 12), _run_record(701, 10)],
@@ -606,12 +642,19 @@ def test_the_restore_extracts_only_a_whole_archive_that_the_token_opens(
             tmp_path / "campaign/ibm_fez/2026-12-07/best-deep.counts.json"
         ).read_bytes() == b"{}"
         shutil.rmtree("campaign")
+        broken = [
+            (_sealed({"campaign/a": b"x"}, token="other"), "could not decrypt"),
+            (_sealed({"other/a": b"x"}), "outside the campaign folder"),
+            (_sealed({"campaign/../a": b"x"}), "damaged|outside"),
+            (b"not a zip file", "is damaged"),
+        ]
         cases = [
             (good, "sha256:" + "0" * 64, "does not match its digest"),
-            (_sealed({"campaign/a": b"x"}, token="other"), None, "could not decrypt"),
-            (_sealed({"other/a": b"x"}), None, "outside the campaign folder"),
-            (_sealed({"campaign/../a": b"x"}), None, "damaged|outside"),
-            (b"not a zip file", None, "is damaged"),
+            # An artifact with no digest is never restored: its bytes cannot be verified.
+            (good, None, "has no SHA-256 digest"),
+            (good, "", "has no SHA-256 digest"),
+            (good, "md5:" + "0" * 32, "has no SHA-256 digest"),
+            *((data, _digest(data), message) for data, message in broken),
         ]
         for data, digest, message in cases:
             with pytest.raises(restore.Blocked, match=message):
@@ -626,22 +669,51 @@ def test_the_restore_extracts_only_a_whole_archive_that_the_token_opens(
 
 # The check before submission.
 
+PLAN = preflight.schedule(campaign_yml["env"])
+DECEMBER_14 = date(2026, 12, 14)
+
 
 def _usage(week: Path, kind: str, **record: Any) -> None:
     week.mkdir(parents=True, exist_ok=True)
     (week / f"{kind}.usage.json").write_text(json.dumps({"usage_s": 14.0, **record}))
 
 
+def _job_file(week: Path, name: str, *lines: Any) -> None:
+    """A job file of JSON lines. The default is a plan and a confirmed job id."""
+    week.mkdir(parents=True, exist_ok=True)
+    found = lines or ({"planned": []}, {"job_id": "job-1"})
+    text = "".join(line if isinstance(line, str) else json.dumps(line) + "\n" for line in found)
+    (week / name).write_text(text)
+
+
 def _check(
-    root: Path, today: date, devices: str = "ibm_kingston ibm_fez", circuits: str = "deep"
+    root: Path,
+    today: date,
+    devices: str = "ibm_kingston ibm_fez",
+    circuits: str = "deep",
+    *,
+    sha: str = FROZEN_SHA,
+    origin: str = "restored",
 ) -> tuple[str, list[str], str | None]:
-    return preflight.check(root, devices.split(), circuits, today, date(2027, 2, 1))
+    return preflight.check(root, devices.split(), circuits, today, PLAN, sha, origin)
+
+
+def test_the_calendar_of_the_check_is_the_calendar_of_the_study() -> None:
+    assert PLAN == {
+        "frozen_sha": FROZEN_SHA,
+        "followup_start": WEEK_9,
+        "last_week": date(2027, 2, 1),
+        "registered_devices": ("ibm_kingston", "ibm_fez", "ibm_marrakesh"),
+        "followup_devices": ("ibm_kingston", "ibm_fez"),
+    }
+    assert campaign_yml["env"]["FIRST_WEEK"] == "2026-11-16"
+    assert campaign_yml["jobs"]["campaign"]["timeout-minutes"] == "345"
 
 
 def test_a_submission_with_no_known_outcome_turns_the_run_into_collection(tmp_path: Path) -> None:
     week = tmp_path / "ibm_fez" / "2026-12-07"
     _usage(week, "best-deep")
-    (week / "median-deep.job.json").write_text("plan\n")
+    _job_file(week, "median-deep.job.json")
     assert _check(tmp_path, date(2026, 12, 10)) == ("collect", ["ibm_fez"], "unresolved")
 
 
@@ -650,8 +722,9 @@ def test_a_chain_with_counts_a_job_or_a_recorded_outcome_blocks_nothing(tmp_path
     _usage(week, "best-deep")
     (week / "best-deep.counts.json").write_text("{}")
     _usage(week, "median-deep")
-    (week / "median-deep.abc.job.json").write_text("plan\n")
+    _job_file(week, "median-deep.abc.job.json", {"planned": []}, {"job_id": "abc"})
     _usage(week, "best", disposition="no job in the IBM account")
+    _usage(week, "median", disposition="not submitted", detail="IBM refused the job")
     (tmp_path / "ibm_fez" / "notes").mkdir()
     (tmp_path / "logs").mkdir()
     assert _check(tmp_path, date(2026, 12, 10)) == ("submit", [], None)
@@ -669,36 +742,201 @@ def test_a_damaged_usage_file_blocks_submission(tmp_path: Path) -> None:
     assert _check(tmp_path, date(2026, 12, 10))[2] == "unresolved"
 
 
-def test_a_marrakesh_job_of_week_8_is_collected_in_week_9_with_no_new_job(tmp_path: Path) -> None:
+# A lone usage file of a 14 s job under ibm_fez/2026-12-14 blocks the run of 14 December. No file
+# beside it is a known outcome unless it holds a job id that IBM confirmed under a name that
+# agrees with it.
+NOT_A_KNOWN_JOB = {
+    "truncated": ("best-deep.job.json", ["{"]),
+    "plan only": ("best-deep.job.json", [{"planned": []}]),
+    "unconfirmed": ("best-deep.job.json", [{"planned": []}, {"unconfirmed": "timeout"}]),
+    "confirmed, then unconfirmed": (
+        "best-deep.job.json",
+        [{"planned": []}, {"job_id": "job-1"}, {"unconfirmed": "timeout"}],
+    ),
+    "null id": ("best-deep.job.json", [{"planned": []}, {"job_id": None}]),
+    "empty id": ("best-deep.job.json", [{"planned": []}, {"job_id": " "}]),
+    "padded id": ("best-deep.job.json", [{"planned": []}, {"job_id": " job-1"}]),
+    "not an object": ("best-deep.job.json", [["job_id", "job-1"]]),
+    "blank line": ("best-deep.job.json", [{"job_id": "job-1"}, "\n"]),
+    "suffix under another name": ("best-deep.other.job.json", [{"job_id": "job-1"}]),
+    "junk under the chain name": ("best-deep.x.job.json", ["plan\n"]),
+    "unknown chain": ("best-deeper.job.json", [{"job_id": "job-1"}]),
+}
+
+
+@pytest.mark.parametrize("case", NOT_A_KNOWN_JOB, ids=list(NOT_A_KNOWN_JOB))
+def test_only_a_confirmed_job_file_is_a_known_outcome(tmp_path: Path, case: str) -> None:
+    week = tmp_path / "ibm_fez" / DECEMBER_14.isoformat()
+    _usage(week, "best-deep")
+    assert _check(tmp_path, DECEMBER_14) == ("collect", [], "unresolved")
+    name, lines = NOT_A_KNOWN_JOB[case]
+    _job_file(week, name, *lines)
+    assert _check(tmp_path, DECEMBER_14) == ("collect", ["ibm_fez"], "unresolved")
+    for known in ("best-deep.job.json", "best-deep.job-1.job.json"):
+        clean = tmp_path / known
+        _job_file(clean / "ibm_fez" / DECEMBER_14.isoformat(), known)
+        _usage(clean / "ibm_fez" / DECEMBER_14.isoformat(), "best-deep")
+        assert _check(clean, DECEMBER_14) == ("submit", [], None)
+
+
+def test_the_check_and_the_campaign_script_agree_on_known_outcomes(tmp_path: Path) -> None:
+    from fake_ibm import load_script
+
+    script = load_script("ibm_campaign")
+    assert preflight.TERMINAL == receipt.TERMINAL == script.TERMINAL
+    assert set(preflight.KINDS) == {*script.CHAINS, *script.SUITE_CHAINS, *script.TRIAL_CHAINS}
+    for i, (name, lines) in enumerate(NOT_A_KNOWN_JOB.values()):
+        _job_file(tmp_path / str(i), name, *lines)
+        path = tmp_path / str(i) / name
+        assert preflight.known_job(path) is False and script._known_job(path) is False, name
+    for name in ("best-deep.job.json", "best-deep.job-1.job.json", "median.job.json"):
+        _job_file(tmp_path / "known", name)
+        path = tmp_path / "known" / name
+        assert preflight.known_job(path) is True and script._known_job(path) is True, name
+
+
+@pytest.mark.parametrize(
+    "disposition", [None, "", "none", "refused", "IBM refused the job", True, 0, {"status": "x"}]
+)
+def test_only_a_terminal_disposition_resolves_a_usage_file(
+    tmp_path: Path, disposition: Any
+) -> None:
+    week = tmp_path / "ibm_fez" / DECEMBER_14.isoformat()
+    _usage(week, "best-deep", disposition=disposition)
+    assert _check(tmp_path, DECEMBER_14) == ("collect", [], "unresolved")
+    for terminal in ("no job in the IBM account", "not submitted"):
+        _usage(week, "best-deep", disposition=terminal)
+        assert _check(tmp_path, DECEMBER_14) == ("submit", [], None)
+
+
+def test_unknown_exposure_on_one_chain_blocks_new_jobs_on_every_chain(tmp_path: Path) -> None:
+    # The week of 14 December is clean on both devices. One damaged job file of an earlier
+    # week, with no usage file, blocks the whole run.
+    for device in ("ibm_kingston", "ibm_fez"):
+        _usage(
+            tmp_path / device / DECEMBER_14.isoformat(), "best-deep", disposition="not submitted"
+        )
+    assert _check(tmp_path, DECEMBER_14) == ("submit", [], None)
+    _job_file(tmp_path / "ibm_marrakesh" / "2026-12-07", "median-deep.job.json", "{")
+    assert _check(tmp_path, DECEMBER_14) == ("collect", ["ibm_marrakesh"], "unresolved")
+    assert _check(tmp_path, DECEMBER_14, devices="ibm_kingston") == (
+        "collect",
+        ["ibm_marrakesh"],
+        "unresolved",
+    )
+
+
+def test_a_campaign_folder_without_a_proven_origin_blocks_submission(tmp_path: Path) -> None:
+    missing = tmp_path / "campaign"
+    assert _check(missing, DECEMBER_14, origin="start_empty") == ("submit", [], None)
+    for origin in ("restored", "", "unknown"):
+        assert _check(missing, DECEMBER_14, origin=origin) == (
+            "collect",
+            [],
+            "restore_unverified",
+        )
+    missing.mkdir()
+    (missing / "._junk").write_text("")
+    assert _check(missing, DECEMBER_14) == ("collect", [], "restore_unverified")
+    _usage(missing / "ibm_fez" / "2026-12-07", "best-deep", disposition="not submitted")
+    assert _check(missing, DECEMBER_14) == ("submit", [], None)
+    assert _check(missing, DECEMBER_14, origin="")[2] == "restore_unverified"
+
+
+def test_weeks_1_to_8_submit_only_the_registered_revision_on_the_registered_devices(
+    tmp_path: Path,
+) -> None:
+    _usage(tmp_path / "ibm_fez" / "2026-12-07", "best-deep", disposition="not submitted")
+    for day in (DECEMBER_14, WEEK_8 + timedelta(days=6)):
+        assert _check(tmp_path, day, "ibm_kingston ibm_fez ibm_marrakesh") == ("submit", [], None)
+        assert _check(tmp_path, day, sha=FOLLOWUP_SHA) == (
+            "collect",
+            [],
+            "unregistered_revision",
+        )
+        for devices in ("ibm_torino", "ibm_fez ibm_torino", ""):
+            assert _check(tmp_path, day, devices) == ("collect", [], "unregistered_device")
+
+
+def test_week_9_with_the_default_devices_or_the_frozen_revision_only_collects(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "ibm_marrakesh" / "2027-01-04").mkdir(parents=True)
-    (tmp_path / "ibm_marrakesh" / "2027-01-04" / "best-deep.job.json").write_text("plan\n")
-    assert _check(tmp_path, date(2027, 1, 11)) == ("submit", ["ibm_marrakesh"], None)
+    _job_file(tmp_path / "ibm_marrakesh" / "2027-01-04", "best-deep.job.json")
+    three = "ibm_kingston ibm_fez ibm_marrakesh"
+    incomplete = ("collect", ["ibm_marrakesh"], "followup_transition_incomplete")
+    for day in (WEEK_9, date(2027, 2, 1) + timedelta(days=6)):
+        assert _check(tmp_path, day, three) == incomplete
+        assert _check(tmp_path, day, three, sha=FOLLOWUP_SHA) == incomplete
+        assert _check(tmp_path, day) == incomplete
+        assert _check(tmp_path, day, "ibm_fez", sha="not-a-sha") == incomplete
+        assert _check(tmp_path, day, "", sha=FOLLOWUP_SHA) == incomplete
+        assert _check(tmp_path, day, sha=FOLLOWUP_SHA) == ("submit", ["ibm_marrakesh"], None)
+        assert _check(tmp_path, day, "ibm_fez", sha=FOLLOWUP_SHA) == (
+            "submit",
+            ["ibm_marrakesh"],
+            None,
+        )
 
 
 def test_after_week_12_and_on_request_the_run_only_collects(tmp_path: Path) -> None:
-    (tmp_path / "ibm_fez" / "2027-02-01").mkdir(parents=True)
-    (tmp_path / "ibm_fez" / "2027-02-01" / "best-deep.job.json").write_text("plan\n")
-    assert _check(tmp_path, date(2027, 2, 4)) == ("submit", [], None)
-    assert _check(tmp_path, date(2027, 2, 8)) == ("collect", ["ibm_fez"], None)
+    _job_file(tmp_path / "ibm_fez" / "2027-02-01", "best-deep.job.json")
+    assert _check(tmp_path, date(2027, 2, 4), sha=FOLLOWUP_SHA) == ("submit", [], None)
+    for sha in (FOLLOWUP_SHA, FROZEN_SHA):
+        assert _check(tmp_path, date(2027, 2, 8), sha=sha) == ("collect", ["ibm_fez"], None)
     assert _check(tmp_path, date(2026, 12, 7), circuits="collect") == ("collect", ["ibm_fez"], None)
-    assert _check(tmp_path / "none", date(2026, 12, 7)) == ("submit", [], None)
+    assert _check(tmp_path / "none", date(2026, 12, 7), origin="start_empty") == (
+        "submit",
+        [],
+        None,
+    )
 
 
+@pytest.mark.parametrize(
+    ("origin", "sha", "message"),
+    [
+        ("restored", FROZEN_SHA, "no known outcome"),
+        ("", FROZEN_SHA, "did not prove the origin"),
+        ("restored", FOLLOWUP_SHA, "only with the registered revision"),
+    ],
+)
 def test_the_check_writes_only_public_outputs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    origin: str,
+    sha: str,
+    message: str,
 ) -> None:
     week = tmp_path / "campaign" / "ibm_fez" / "2026-12-07"
-    _usage(week, "best-deep", job="secret-job-id")
+    if message == "no known outcome":
+        _usage(week, "best-deep", job="secret-job-id")
+    else:
+        _usage(week, "best-deep", disposition="not submitted", detail="secret-job-id")
     out = tmp_path / "output"
+    for name, value in campaign_yml["env"].items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.setenv("DEVICES", "ibm_kingston ibm_fez")
     monkeypatch.setenv("CIRCUITS", "deep")
-    monkeypatch.setenv("LAST_SUBMISSION_WEEK", "2027-02-01")
+    monkeypatch.setenv("EXPECTED_SHA", sha)
+    monkeypatch.setenv("RESTORE_STATE", origin)
     with _inside(tmp_path):
         assert preflight.main() == 0
-    assert out.read_text() == "mode=collect\ncollect=\nblocked=unresolved\n"
+    blocked = preflight.check(
+        Path(tmp_path / "campaign"),
+        ["ibm_kingston", "ibm_fez"],
+        "deep",
+        datetime.now(UTC).date(),
+        PLAN,
+        sha,
+        origin,
+    )[2]
+    if blocked is None:
+        pytest.skip("on this date the case submits")
+    assert out.read_text() == f"mode=collect\ncollect=\nblocked={blocked}\n"
     printed = capsys.readouterr().out
-    assert "no known outcome" in printed
+    assert message in printed
     for private in ("secret-job-id", "2026-12-07", "ibm_fez", "best-deep", str(tmp_path)):
         assert private not in printed
 
@@ -747,8 +985,56 @@ def test_the_study_takes_the_archive_of_its_exact_parent_attempt() -> None:
         "event": "schedule",
         "head_sha": "c" * 40,
     }
-    _, latest, _ = study_restore.parent_archive(api, _study_ctx(), 48683059379, 0)
+    _, latest, _ = study_restore.parent_archive(
+        api, _study_ctx(), 48683059379, 0, require_attempt=False
+    )
     assert latest["id"] == 17000000000
+    assert study_restore.parent_archive(api, _study_ctx(), 48683059379, 0)[1:] == (
+        None,
+        "missing_attempt",
+    )
+
+
+class Rerun(FakeGitHub):
+    """A rerun of the parent starts after the first read of the run: the next read of the run
+    gives attempt 2, and the list holds the archive of the rerun."""
+
+    def __init__(self, runs: list[dict[str, Any]], artifacts: list[dict[str, Any]]) -> None:
+        super().__init__(runs, artifacts)
+        self.reads = 0
+
+    def run(self, run_id: int) -> dict[str, Any]:
+        self.reads += 1
+        found = super().run(run_id)
+        if self.reads == 1:
+            return found
+        return {**found, "run_attempt": 2, "status": "in_progress"}
+
+    def attempt(self, run_id: int, attempt: int) -> dict[str, Any]:
+        assert attempt == 1
+        return super().run(run_id)
+
+
+def test_an_archive_of_a_rerun_never_counts_for_an_earlier_attempt() -> None:
+    # Run 801, attempt 1, ran on 11 December. Artifact 101 is its archive. Artifact 102 is the
+    # archive of a rerun on 12 December.
+    run = _run_record(801, 11, updated_at=_when(11, 10))
+    artifacts = [_artifact(101, 801, 11, 9), _artifact(102, 801, 12, 9)]
+    parent, found, reason = study_restore.parent_archive(
+        FakeGitHub([run], artifacts), _study_ctx(), 801, 1
+    )
+    assert (parent["run_attempt"], found["id"], reason) == (1, 101, None)
+    late = [_artifact(102, 801, 12, 9)]
+    assert study_restore.parent_archive(FakeGitHub([run], late), _study_ctx(), 801, 1)[1:] == (
+        None,
+        "parent_archive_missing",
+    )
+    for listed in (artifacts, late):
+        rerun = Rerun([_run_record(801, 11)], listed)
+        assert study_restore.parent_archive(rerun, _study_ctx(), 801, 1)[1:] == (
+            None,
+            "parent_attempt_changed",
+        )
 
 
 def test_a_parent_without_its_own_archive_is_blocked_and_gets_no_other_one() -> None:
@@ -777,21 +1063,80 @@ def test_a_parent_from_a_wrong_source_is_blocked(changes: dict[str, Any], reason
     assert study_restore.parent_archive(api, _study_ctx(), 702, 3)[2] == "unknown_attempt"
 
 
-def test_the_study_restore_reports_a_blocked_parent_without_private_detail(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    out = tmp_path / "output"
+def _study_env(monkeypatch: pytest.MonkeyPatch, out: Path, **changes: str) -> None:
     for name, value in {
         "GITHUB_OUTPUT": str(out),
         "GITHUB_REPOSITORY_ID": str(REPO_ID),
         "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_EVENT_NAME": "workflow_run",
         "DEFAULT_BRANCH": BRANCH,
         "PARENT_RUN_ID": "",
         "PARENT_ATTEMPT": "",
         "ARTIFACT": "ibm-campaign",
         "ARCHIVE": "campaign.tar.gz.enc",
+        **changes,
     }.items():
         monkeypatch.setenv(name, value)
+
+
+def test_an_automatic_start_must_name_the_attempt_of_its_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "output"
+    _study_env(monkeypatch, out, PARENT_RUN_ID="702")
+    with _inside(tmp_path):
+        assert study_restore.main() == 0
+    parent, blocked = out.read_text().splitlines()
+    assert json.loads(parent.removeprefix("parent="))["reason"] == "missing_attempt"
+    assert blocked == "blocked=missing_attempt"
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
+@pytest.mark.parametrize(
+    ("digest", "reason", "verified"),
+    [
+        ("good", None, True),
+        (None, None, False),
+        ("sha256:" + "0" * 64, "archive_digest_mismatch", None),
+    ],
+    ids=["verified", "no digest", "mismatch"],
+)
+def test_the_receipt_records_whether_the_archive_digest_was_verified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    digest: str | None,
+    reason: str | None,
+    verified: bool | None,
+) -> None:
+    data = _sealed({"campaign/ibm_fez/2026-12-07/best-deep.counts.json": b"{}"})
+    artifact = _artifact(101, 801, 11, 9, digest=_digest(data) if digest == "good" else digest)
+
+    class Api(FakeGitHub):
+        def __init__(self, repo: str) -> None:
+            super().__init__([_run_record(801, 11)], [artifact])
+
+        def download(self, artifact_id: int) -> bytes:
+            return data
+
+    monkeypatch.setitem(study_restore.main.__globals__, "GitHub", Api)
+    out = tmp_path / "output"
+    _study_env(monkeypatch, out, PARENT_RUN_ID="801", PARENT_ATTEMPT="1", IBM_QUANTUM_TOKEN="token")
+    with _inside(tmp_path):
+        assert study_restore.main() == 0
+    facts = json.loads(out.read_text().splitlines()[0].removeprefix("parent="))
+    assert facts["reason"] == reason
+    if verified is None:
+        assert facts["archive"] is None
+    else:
+        assert facts["archive"]["digest_verified"] is verified
+        assert facts["archive"]["sha256"] == _digest(data)
+
+
+def test_the_study_restore_reports_a_blocked_parent_without_private_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "output"
+    _study_env(monkeypatch, out)
     with _inside(tmp_path):
         assert study_restore.main() == 0
     parent, blocked = out.read_text().splitlines()
@@ -810,26 +1155,35 @@ NOW = datetime(2026, 12, 13, 12, tzinfo=UTC)
 JOB_ID = "d4c9e1f0-secret-job"
 
 
-def _counts(week: Path, kind: str, run_at: datetime, *, gz: bool = False) -> None:
+def _canonical(parsed: Any) -> str:
+    text = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _digest(text.encode("utf-8"))
+
+
+def _counts(week: Path, kind: str, run_at: datetime, *, gz: bool = False) -> str:
+    """Save a counts file and give the SHA-256 of its counts, as a row of the analysis has it."""
     week.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(
-        {
-            "run_at": run_at.isoformat().replace("+00:00", "Z"),
-            "execution": {"job_ids": [JOB_ID]},
-            "circuits": [{"name": "readout_1", "counts": {"0000": 1250}}],
-        }
-    ).encode()
+    parsed = {
+        "run_at": run_at.isoformat().replace("+00:00", "Z"),
+        "execution": {"job_ids": [JOB_ID]},
+        "circuits": [{"name": "readout_1", "counts": {"0000": 1250}}],
+    }
+    data = json.dumps(parsed, indent=1).encode()
     path = week / f"{kind}.counts.json"
     if gz:
         path = path.with_name(path.name + ".gz")
         data = gzip.compress(data)
     path.write_bytes(data)
+    return _canonical(parsed)
 
 
-def _row(device: str, chain: str, run_at: datetime, **changes: Any) -> dict[str, Any]:
+def _row(
+    device: str, chain: str, run_at: datetime, digest: str | None = None, **changes: Any
+) -> dict[str, Any]:
     row = {
         "device": device,
         "chain": chain,
+        "counts_sha256": digest,
         "trial": False,
         "run_at": run_at.isoformat().replace("+00:00", "Z"),
         "marked": False,
@@ -854,8 +1208,8 @@ def _full_week(root: Path, week: int, rows: list[dict[str, Any]]) -> None:
     for device in ("ibm_kingston", "ibm_fez", "ibm_marrakesh"):
         for chain in ("best", "median"):
             run_at = _start(week, hour=9 + len(rows))
-            _counts(root / device / _week_start(week).isoformat(), f"{chain}-deep", run_at)
-            rows.append(_row(device, chain, run_at))
+            digest = _counts(root / device / _week_start(week).isoformat(), f"{chain}-deep", run_at)
+            rows.append(_row(device, chain, run_at, digest))
 
 
 def _status(slots: list[dict[str, Any]], week: int, device: str, chain: str) -> tuple[str, Any]:
@@ -904,14 +1258,18 @@ def test_the_ledger_tells_each_state_of_a_slot(tmp_path: Path) -> None:
     )
     _usage(tmp_path / "ibm_marrakesh" / _week_start(3).isoformat(), "median-deep")
     _usage(
-        tmp_path / "ibm_kingston" / _week_start(3).isoformat(), "median-deep", disposition="none"
+        tmp_path / "ibm_kingston" / _week_start(3).isoformat(),
+        "median-deep",
+        disposition="no job in the IBM account",
     )
+    # A usage file with a disposition that is not terminal keeps its slot pending.
+    _usage(tmp_path / "ibm_fez" / _week_start(4).isoformat(), "median-deep", disposition="none")
     # A trial run and an early run are in no slot.
     _counts(tmp_path / "ibm_fez" / _week_start(1).isoformat(), "best-trial", _start(1, 3))
     _counts(tmp_path / "ibm_fez" / "2026-11-12", "best-deep", datetime(2026, 11, 12, 9, tzinfo=UTC))
     (tmp_path / "ibm_fez" / "notes").mkdir()
     analysis = {"rows": rows, "failures": []}
-    slots, latest, outside = receipt.ledger(tmp_path, analysis, NOW)
+    slots, latest, outside, without_file = receipt.ledger(tmp_path, analysis, NOW)
 
     assert _status(slots, 1, "ibm_kingston", "best") == ("complete", "2026-11-16")
     assert _status(slots, 1, "ibm_kingston", "median")[0] == "marked"
@@ -928,10 +1286,66 @@ def test_the_ledger_tells_each_state_of_a_slot(tmp_path: Path) -> None:
     assert _status(slots, 3, "ibm_marrakesh", "median") == ("pending", None)
     assert _status(slots, 3, "ibm_kingston", "median") == ("missing", None)
     assert _status(slots, 4, "ibm_fez", "best") == ("pending", None)
+    assert _status(slots, 4, "ibm_fez", "median") == ("pending", None)
     assert _status(slots, 5, "ibm_fez", "best") == ("future", None)
     assert _status(slots, 12, "ibm_kingston", "median") == ("future", None)
     assert latest == _week_start(4).isoformat()
-    assert outside == 1
+    assert outside == [
+        {
+            "device": "ibm_fez",
+            "planned_week": "2026-11-09",
+            "chain": "best",
+            "counts": 1,
+            "unread": 0,
+            "start_weeks": ["2026-11-09"],
+            "waiting": False,
+        }
+    ]
+    assert without_file == 0
+
+
+def test_the_canonical_counts_hash_is_the_hash_of_the_counts(tmp_path: Path) -> None:
+    from noisevault.counts import load_counts
+
+    source = ROOT / "examples" / "kingston-suite-simulated.counts.json"
+    counts = load_counts(source)
+    counts.save(tmp_path / "copy.counts.json.gz")
+    for path in (source, tmp_path / "copy.counts.json.gz"):
+        start, raw, canonical = receipt.read_counts(path)
+        assert canonical == counts.sha256
+        assert raw == _digest(path.read_bytes())
+        assert start == counts.run_at
+    (tmp_path / "damaged.counts.json").write_text("{")
+    assert receipt.read_counts(tmp_path / "damaged.counts.json")[::2] == (None, None)
+
+
+def test_a_slot_credits_only_a_run_of_its_own_week_with_its_own_counts(tmp_path: Path) -> None:
+    week_5 = tmp_path / "ibm_fez" / "2026-12-14"
+    now = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    # A file under the slot of 14 December whose job ran on 7 December, with a scored row of
+    # unrelated counts.
+    early = datetime(2026, 12, 7, 9, tzinfo=UTC)
+    _counts(week_5, "best-deep", early)
+    unrelated = "sha256:" + "0" * 64
+    rows = [_row("ibm_fez", "best", early, unrelated)]
+    slots, _, _, without_file = receipt.ledger(tmp_path, {"rows": rows, "failures": []}, now)
+    assert _status(slots, 5, "ibm_fez", "best") == ("early", "2026-12-07")
+    assert without_file == 1
+
+    on_time = datetime(2026, 12, 15, 9, tzinfo=UTC)
+    digest = _counts(week_5, "best-deep", on_time)
+    for found, status in (
+        ([_row("ibm_fez", "best", on_time, unrelated)], "unmatched"),
+        ([_row("ibm_fez", "best", on_time)], "unmatched"),
+        ([_row("ibm_fez", "best", on_time, digest), _row("ibm_fez", "best", on_time)], "unmatched"),
+        ([_row("ibm_fez", "best", on_time, digest)], "complete"),
+    ):
+        slots, _, _, _ = receipt.ledger(tmp_path, {"rows": found, "failures": []}, now)
+        assert _status(slots, 5, "ibm_fez", "best") == (status, "2026-12-14")
+    late = datetime(2026, 12, 21, 9, tzinfo=UTC)
+    _counts(week_5, "best-deep", late)
+    slots, _, _, _ = receipt.ledger(tmp_path, None, now)
+    assert _status(slots, 5, "ibm_fez", "best") == ("late", "2026-12-21")
 
 
 def test_a_counts_file_that_the_analysis_could_not_read_is_unscorable(tmp_path: Path) -> None:
@@ -943,10 +1357,10 @@ def test_a_counts_file_that_the_analysis_could_not_read_is_unscorable(tmp_path: 
         "rows": [_row("ibm_fez", "best", _start(1))],
         "failures": [{"error": "CountsError", "file": digest}],
     }
-    slots, _, _ = receipt.ledger(tmp_path, analysis, NOW)
+    slots, _, _, _ = receipt.ledger(tmp_path, analysis, NOW)
     assert _status(slots, 1, "ibm_fez", "best")[0] == "unscorable"
     assert _status(slots, 1, "ibm_fez", "median") == ("unscorable", None)
-    slots, _, _ = receipt.ledger(tmp_path, None, NOW)
+    slots, _, _, _ = receipt.ledger(tmp_path, None, NOW)
     assert _status(slots, 1, "ibm_fez", "best") == ("pending", "2026-11-16")
 
 
@@ -1001,6 +1415,7 @@ def test_the_receipt_of_the_11_december_run_names_its_failed_parent_and_its_inpu
     }
     assert made["totals"]["later"] == {"future": 16}
     assert made["latest_execution_week"] == "2026-11-16"
+    assert (made["outside_slots"], made["outside"], made["rows_without_file"]) == (0, [], 0)
 
     inputs = made["inputs_sha256"]
     (root / "logs" / "run.log").write_text("another log")

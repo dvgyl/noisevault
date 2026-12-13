@@ -53,6 +53,8 @@ A small p-value means the fixed profile does not match the device.
 
 On hardware Class C runs (unattested probabilities, filtered results, enabled mitigation, or `"unknown"` origin), `nv score` prints the evidence class.
 It keeps descriptive log and quadratic scores while suppressing the multinomial p-value (`null` in JSON).
+A profile fitted on the scored shots gets the same treatment.
+Its `excess_noise_mean`, `excess_noise_95`, and `p_value` are `null`, and its text shows `-` in the `noise 95%` column.
 Simulated files (`source: "simulated"`) always compute full p-values normally.
 
 ## The paired test
@@ -64,6 +66,7 @@ The comparison is descriptive by default.
 `PairedTest.better` and `RuleTest.better` are always `"neither"`, and `reason` says why no forecast wins.
 The empirical `difference` stays in every result.
 It is `null` in JSON when it has no value, for example when both forecasts give probability `0` to a measured shot.
+A support conflict keeps the finite mean difference of the observed shots, because the conflict is on an outcome that no shot showed.
 
 The normal values `standard_error`, `z`, and `p_value` are approximate diagnostics.
 JSON labels them with `"diagnostic": "approximate_normal"`.
@@ -183,6 +186,8 @@ ibm_fez against ibm_kingston@2026-04-15:
 `ibm_fez` states `P(1|0) = 0` on qubits 148 and 150, so 52 readout errors rule it out.
 The quadratic score stays finite, and its normal values appear only as a diagnostic.
 In wider terminals, `nv score` also displays `fingerprint` and `noise 95%`, and `--json` emits every per-circuit and paired metric.
+In each `paired` entry of the JSON, the `best` key names the model that the ranking lists first, by observed log score with ruled-out models last.
+It is not a proved winner, and `better` is always `"neither"`.
 
 ## Probe circuits and what a score leaves out
 

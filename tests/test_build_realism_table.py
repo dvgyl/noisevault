@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -13,7 +14,7 @@ from typing import Any
 import pytest
 
 import noisevault as nv
-from noisevault.counts import MeasuredCounts, load_counts, plan, simulate
+from noisevault.counts import MeasuredCounts, load_counts, plan, program_hash, simulate
 from noisevault.errors import NoiseVaultError
 from noisevault.profile import ErrorFactor
 from noisevault.suite import suite
@@ -190,6 +191,12 @@ def _row(**changes: Any) -> dict[str, Any]:
             "mean_brier_fitted": 0.004,
             "mean_log_loss_profile": 0.5,
             "mean_log_loss_fitted": 0.3,
+            "baseline": "unchanged_calibration",
+            "circuits_scored": 2,
+            "log_gain": 0.0154613,
+            "quadratic_gain": 0.0021,
+            "worst_ideal_error": 0.0180567,
+            "worst_ideal_circuit": "deep_d24_s2",
         },
         "p_value": 0.4,
         "counts": "sha256:00",
@@ -217,11 +224,45 @@ def _row(**changes: Any) -> dict[str, Any]:
                 "x1.84 (1.54 to 2.12)",
                 "x0.9 (0.85 to 0.95)",
                 "0.0412 -> 0.0123",
-                "TVD 0.0520 -> 0.0190",
+                "log gain +0.0155 nats/shot over unchanged calibration,"
+                " worst ideal-result error 0.0181 on `deep_d24_s2`, TVD 0.0520 -> 0.0190",
                 "within shot noise (p = 0.4)",
                 "qualified",
             ],
         ),
+        (
+            {
+                "held_out": {
+                    "circuits": 2,
+                    "mean_tvd_profile": 0.052,
+                    "mean_tvd_fitted": 0.019,
+                }
+            },
+            [
+                "log gain unavailable (not recorded) over an unrecorded baseline,"
+                " worst ideal-result error unavailable (not recorded), TVD 0.0520 -> 0.0190",
+            ],
+        ),
+        (
+            {
+                "held_out": {
+                    "circuits": 2,
+                    "mean_tvd_profile": 0.052,
+                    "mean_tvd_fitted": 0.019,
+                    "baseline": "supplied_without_factors",
+                    "log_gain": None,
+                    "worst_ideal_error": None,
+                    "worst_ideal_circuit": None,
+                }
+            },
+            [
+                "log gain unavailable (a forecast gave a measured result probability 0)"
+                " over supplied profile without factors, worst ideal-result error unavailable"
+                " (no circuit with one ideal result), TVD 0.0520 -> 0.0190",
+            ],
+        ),
+        ({"held_out": None, "fit_on": "train"}, ["unavailable (not recorded)"]),
+        ({"held_out": None, "fit_on": "all"}, ["unavailable (no held-out split)"]),
         (
             {"gates": _factor(0.06, None, 0.4, "lower"), "p_value": 0.003},
             [
@@ -350,10 +391,38 @@ def test_suite_counts_report_train_fit_and_held_out_score(tmp_path: Path) -> Non
     assert row["held_out"] is not None
     assert row["held_out"]["circuits"] >= 2
     assert row["tvd_profile"] is not None and row["tvd_fitted"] is not None
+    held = row["held_out"]
+    result = profile.compare(counts)
+    assert result.held_out is not None
+    assert held["baseline"] == "unchanged_calibration"
+    assert held["circuits_scored"] == result.held_out.circuits_scored
+    assert held["log_gain"] == pytest.approx(result.held_out.log_gain, rel=1e-5)
+    assert held["quadratic_gain"] == pytest.approx(result.held_out.quadratic_gain, rel=1e-5)
+    assert held["worst_ideal_circuit"] == result.held_out.worst_ideal_circuit
     page = script.markdown(table, "Realism table")
     (line,) = _main_table_rows(page)
     assert "| train / held-out |" in line
-    assert "| TVD " in line
+    assert "nats/shot over unchanged calibration" in line
+    assert ", TVD " in line
+
+
+def test_the_shipped_suite_shows_held_out_gain_baseline_and_worst_ideal_error(
+    tmp_path: Path,
+) -> None:
+    source = ROOT / "examples" / "kingston-suite-simulated.counts.json"
+    (tmp_path / "suite.counts.json").write_bytes(source.read_bytes())
+    (row,) = script.build(tmp_path)["rows"]
+    held = row["held_out"]
+    assert held["log_gain"] == pytest.approx(0.0154613, abs=5e-6)
+    assert held["worst_ideal_error"] == pytest.approx(0.0180567, abs=5e-6)
+    assert held["worst_ideal_circuit"] == "deep_d24_s2"
+    assert held["baseline"] == "unchanged_calibration"
+    page = script.markdown({"rows": [row]}, "Realism table")
+    (line,) = _main_table_rows(page)
+    assert (
+        "log gain +0.0155 nats/shot over unchanged calibration,"
+        " worst ideal-result error 0.0181 on `deep_d24_s2`, TVD "
+    ) in line
 
 
 def test_hardware_class_c_refuses_intervals_and_p_value_with_no_override(tmp_path: Path) -> None:
@@ -421,7 +490,11 @@ def test_attempt_records_without_counts_emit_descriptive_rows_without_task_ids(
     assert summary["per_device"]["rigetti_cepheus"] == {
         "attempted": 1,
         "acquired": 0,
+        "scored": 0,
+        "permitted": 0,
         "qualified": 0,
+        "two_sided": 0,
+        "one_sided": 0,
         "spare": 0,
         "distinct_dates": 1,
         "distinct_runs": 1,
@@ -515,7 +588,11 @@ def test_summary_counts_separates_count_1_count_2_spares_early_and_deduplicates(
     assert summary["per_device"]["rigetti_cepheus"] == {
         "attempted": 2,
         "acquired": 2,
+        "scored": 2,
+        "permitted": 2,
         "qualified": 2,
+        "two_sided": 2,
+        "one_sided": 0,
         "spare": 1,
         "distinct_dates": 2,
         "distinct_runs": 2,
@@ -573,6 +650,7 @@ QUALIFIED_OPTIONS = {
     "count_origin": "per_shot",
     "calibration_binding": "bound",
     "executed_mapping_verified": True,
+    "default_shots": 400,
 }
 
 
@@ -607,6 +685,22 @@ def _device(table: dict[str, Any]) -> dict[str, int]:
 
 
 ONE = {"attempted": 1, "acquired": 1, "qualified": 1}
+
+
+def _collected(counts: MeasuredCounts, **changes: Any) -> dict[str, Any]:
+    """The collected attempt record that produced ``counts``."""
+    options = counts.execution.options
+    attempt = {
+        "counts_sha256": counts.sha256,
+        "scheduled_role": options.get("scheduled_role", "scheduled"),
+        "status": "collected",
+        "completion": "complete",
+        "device": "line",
+    }
+    for key in ("attempt_id", "manifest_sha256", "slot_id"):
+        if key in options:
+            attempt[key] = options[key]
+    return attempt | changes
 
 
 @pytest.mark.parametrize(
@@ -644,7 +738,7 @@ def test_original_halves_gz_copy_and_renamed_copy_give_one_qualified_run(
         (scheduled_run, first, second, scheduled_run, scheduled_run), names, strict=True
     ):
         _save(tmp_path, counts, name)
-    table = script.build(tmp_path)
+    table = script.build(tmp_path, attempts=[_collected(scheduled_run)])
     (row,) = table["rows"]
     assert row["run_counts"] == scheduled_run.sha256
     assert row["interval_eligible"] is True, row["ineligible_reasons"]
@@ -890,3 +984,300 @@ def test_the_legend_says_a_factor_of_1_proves_no_accuracy() -> None:
     page = script.markdown({"rows": [_row()]}, "Realism table")
     assert "A factor of 1 means that the calibration explains the counts." not in page
     assert "It does not prove that the calibration is accurate." in page
+
+
+AID = "att_" + "a" * 16
+MANIFEST = "sha256:" + "b" * 64
+
+
+@pytest.fixture(scope="module")
+def bound_run() -> MeasuredCounts:
+    """A scheduled hardware run that records its plan, attempt, manifest and slot."""
+    base = _hardware(QUALIFIED_OPTIONS)
+    planned = [{"name": c.name, "program_hash": program_hash(c)} for c in base.circuits]
+    return _hardware(
+        QUALIFIED_OPTIONS
+        | {
+            "scheduled_role": "scheduled",
+            "attempt_id": AID,
+            "manifest_sha256": MANIFEST,
+            "slot_id": "A",
+            "planned_circuits": planned,
+        }
+    )
+
+
+def _counts_of(table: dict[str, Any]) -> tuple[int, int]:
+    """The Count 1 and Count 2 contributions of the test device, which has no vendor name."""
+    stats = table["summary"]["per_device"]["line"]
+    return stats["permitted"], stats["qualified"]
+
+
+def _with_options(counts: MeasuredCounts, **changes: Any) -> MeasuredCounts:
+    data = counts.to_dict()
+    data["execution"]["options"] = dict(counts.execution.options) | changes
+    return MeasuredCounts.model_validate(data)
+
+
+def test_the_bound_control_qualifies_with_its_collected_attempt(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    table = script.build(tmp_path, attempts=[_collected(bound_run)])
+    (row,) = table["rows"]
+    assert row["interval_eligible"] is True, row["ineligible_reasons"]
+    assert row["ineligible_reasons"] == []
+    assert _counts_of(table) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("counts_role", "attempt_role", "role", "count_1"),
+    [("trial", "scheduled", "trial", 0), ("early", "scheduled", "early", 1)],
+    ids=["counts_trial", "counts_early"],
+)
+def test_a_scheduled_attempt_never_promotes_a_trial_or_early_run(
+    tmp_path: Path,
+    bound_run: MeasuredCounts,
+    counts_role: str,
+    attempt_role: str,
+    role: str,
+    count_1: int,
+) -> None:
+    counts = _with_options(bound_run, scheduled_role=counts_role)
+    _save(tmp_path, counts, "run.counts.json")
+    table = script.build(tmp_path, attempts=[_collected(counts, scheduled_role=attempt_role)])
+    (row,) = table["rows"]
+    assert row["scheduled_role"] == role
+    assert "contradictory_attempt" in row["ineligible_reasons"]
+    assert row["interval_eligible"] is False
+    assert _counts_of(table) == (count_1, 0)
+
+
+def test_copies_of_one_attempt_with_conflicting_roles_keep_the_trial_role(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    copies = [_collected(bound_run), _collected(bound_run, scheduled_role="trial")]
+    for attempts in (copies, list(reversed(copies))):
+        table = script.build(tmp_path, attempts=attempts)
+        (row,) = table["rows"]
+        assert row["scheduled_role"] == "trial"
+        assert "contradictory_attempt" in row["ineligible_reasons"]
+        assert _counts_of(table) == (0, 0)
+
+
+def test_an_attempt_with_another_manifest_and_slot_is_contradictory(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    other = _collected(bound_run, manifest_sha256="sha256:" + "c" * 64, slot_id="B")
+    table = script.build(tmp_path, attempts=[other])
+    (row,) = table["rows"]
+    assert "contradictory_attempt" in row["ineligible_reasons"]
+    assert row["interval_eligible"] is False
+    assert _counts_of(table) == (1, 0)
+
+    slot_only = script.build(tmp_path, attempts=[_collected(bound_run, slot_id="B")])
+    assert _counts_of(slot_only) == (1, 0)
+
+
+def test_copies_of_one_attempt_with_two_counts_digests_keep_the_contradiction(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    copies = [
+        _collected(bound_run),
+        _collected(bound_run, counts_sha256="sha256:" + "0" * 64),
+    ]
+    for attempts in (copies, list(reversed(copies))):
+        table = script.build(tmp_path, attempts=attempts)
+        credited = [r for r in table["rows"] if r["run_counts"] == bound_run.sha256]
+        (row,) = credited
+        assert "contradictory_attempt" in row["ineligible_reasons"]
+        assert row["interval_eligible"] is False
+        assert _counts_of(table) == (1, 0)
+
+
+def test_an_attempt_with_a_mapping_mismatch_and_a_transition_never_qualifies(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    attempt = _collected(
+        bound_run,
+        mapping_mismatches=[bound_run.circuits[0].name],
+        calibration_binding="transition",
+    )
+    table = script.build(tmp_path, attempts=[attempt])
+    (row,) = table["rows"]
+    assert "missing_executed_mapping" in row["ineligible_reasons"]
+    assert "calibration_transition" in row["ineligible_reasons"]
+    assert row["calibration_binding"] == "transition"
+    assert _counts_of(table) == (1, 0)
+
+
+def test_a_hardware_run_without_a_supporting_attempt_earns_no_interval_credit(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    table = script.build(tmp_path)
+    (row,) = table["rows"]
+    assert "unreconciled_attempt" in row["ineligible_reasons"]
+    assert row["interval_eligible"] is False
+    assert _counts_of(table) == (1, 0)
+
+
+def test_a_manifest_link_never_overrides_a_conflicting_attempt_id(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    attempt = {
+        "attempt_id": "att_" + "f" * 16,
+        "manifest_sha256": MANIFEST,
+        "scheduled_role": "scheduled",
+        "status": "collected",
+    }
+    table = script.build(tmp_path, attempts=[attempt])
+    (row,) = table["rows"]
+    assert "contradictory_attempt" in row["ineligible_reasons"]
+    assert _counts_of(table) == (1, 0)
+
+
+def test_a_supplied_qualification_never_erases_a_stricter_comparison_result(
+    bound_run: MeasuredCounts,
+) -> None:
+    result = _line_profile().compare(bound_run)
+    assert result.qualification is not None
+    permissive = result.qualification
+    stricter = replace(
+        result,
+        qualification=replace(
+            permissive,
+            split_valid=False,
+            interval_eligible=False,
+            ineligible_reasons=(*permissive.ineligible_reasons, "held_out_not_scored"),
+        ),
+    )
+    attempt = _collected(bound_run)
+    plain = script.row(bound_run, result, scheduled_role="scheduled", attempt=attempt)
+    assert plain["interval_eligible"] is True, plain["ineligible_reasons"]
+    for supplied in (None, permissive):
+        found = script.row(
+            bound_run,
+            stricter,
+            qualification=supplied,
+            scheduled_role="scheduled",
+            attempt=attempt,
+        )
+        assert "held_out_not_scored" in found["ineligible_reasons"]
+        assert found["interval_eligible"] is False
+
+
+def test_an_unidentified_factor_is_no_hardware_score() -> None:
+    unscored = _row(
+        gates={"not_identified": "the counts do not move it"},
+        readout={"not_identified": "the counts do not move it"},
+        tvd_profile=None,
+        tvd_fitted=None,
+        held_out=None,
+        interval_eligible=False,
+    )
+    summary = script.summary_counts([unscored])
+    assert summary["count_1_vendors"] == 0
+    assert summary["per_device"]["iqm_garnet"]["scored"] == 0
+    one_factor = _row(
+        readout={"not_identified": "the counts do not move it"},
+        tvd_profile=None,
+        held_out=None,
+    )
+    assert script.summary_counts([one_factor])["count_1_vendors"] == 1
+
+
+@pytest.mark.parametrize(
+    ("permission", "credited"),
+    [
+        (None, True),
+        (True, True),
+        ("yes", False),
+        (False, False),
+        ("denied", False),
+        ("pending", False),
+    ],
+)
+def test_publication_permission_gates_public_credit(permission: Any, credited: bool) -> None:
+    changes = {} if permission is None else {"publication_permitted": permission}
+    summary = script.summary_counts([_row(**changes)])
+    assert summary["count_1_vendors"] == int(credited)
+    assert summary["count_2_vendors"] == int(credited)
+    stats = summary["per_device"]["iqm_garnet"]
+    assert stats["scored"] == 1
+    assert stats["permitted"] == int(credited)
+
+
+def test_the_totals_keep_one_sided_and_two_sided_intervals_apart() -> None:
+    rows = [
+        _row(run_counts="sha256:01", counts="sha256:01"),
+        _row(
+            run_counts="sha256:02",
+            counts="sha256:02",
+            gates=_factor(0.06, None, 0.4, "lower"),
+        ),
+        _row(
+            run_counts="sha256:03",
+            counts="sha256:03",
+            interval_eligible=False,
+            ineligible_reasons=["shot_shortfall"],
+        ),
+        script.attempt_row({"device": "iqm_garnet", "status": "failed"}),
+    ]
+    stats = script.summary_counts(rows)["per_device"]["iqm_garnet"]
+    assert stats == {
+        "attempted": 4,
+        "acquired": 3,
+        "scored": 3,
+        "permitted": 3,
+        "qualified": 2,
+        "two_sided": 1,
+        "one_sided": 1,
+        "spare": 0,
+        "distinct_dates": 1,
+        "distinct_runs": 4,
+    }
+
+
+def test_publication_permission_flows_from_counts_and_attempt_through_build(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    denied_attempt = tmp_path / "attempt"
+    denied_attempt.mkdir()
+    _save(denied_attempt, bound_run, "run.counts.json")
+    t1 = script.build(
+        denied_attempt, attempts=[_collected(bound_run, publication_permitted="pending")]
+    )
+    assert t1["rows"][0]["publication_permitted"] == "pending"
+    assert _counts_of(t1) == (0, 0)
+
+    denied_counts = tmp_path / "counts"
+    denied_counts.mkdir()
+    blocked = _with_options(bound_run, publication_permitted=False)
+    _save(denied_counts, blocked, "run.counts.json")
+    # Restrictive counts permission beats permissive attempt permission.
+    t2 = script.build(denied_counts, attempts=[_collected(blocked, publication_permitted=True)])
+    assert t2["rows"][0]["publication_permitted"] is False
+    assert _counts_of(t2) == (0, 0)
+
+
+def test_a_contradictory_attempt_never_supplies_a_scheduled_role_to_unlabelled_counts(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    data = bound_run.to_dict()
+    opts = dict(data["execution"]["options"])
+    opts.pop("scheduled_role", None)
+    data["execution"]["options"] = opts
+    unlabelled = MeasuredCounts.model_validate(data)
+    _save(tmp_path, unlabelled, "run.counts.json")
+    conflicting = _collected(unlabelled, scheduled_role="scheduled", slot_id="B")
+    table = script.build(tmp_path, attempts=[conflicting])
+    (built_row,) = table["rows"]
+    assert built_row["scheduled_role"] == "unknown"
+    assert "contradictory_attempt" in built_row["ineligible_reasons"]
+    assert _counts_of(table) == (0, 0)

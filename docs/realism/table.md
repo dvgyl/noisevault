@@ -13,11 +13,11 @@ High shot counts give the fit test high statistical power, so small mismatches p
 - **Count 2 (interval-qualified)** covers 0 vendors, 0 devices, and 0 technologies.
 - **Deduplicated totals** cover 3 dates, 8 runs, 3 devices, and 1 vendor.
 
-| Device | Attempted | Acquired | Qualified | Spare | Dates | Runs |
-| --- | --- | --- | --- | --- | --- | --- |
-| `ibm_fez` | 4 | 4 | 0 | 0 | 2 | 4 |
-| `ibm_kingston` | 2 | 2 | 0 | 0 | 1 | 2 |
-| `ibm_marrakesh` | 2 | 2 | 0 | 0 | 1 | 2 |
+| Device | Attempted | Acquired | Scored | Permitted | Qualified | Two-sided | One-sided | Spare | Dates | Runs |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `ibm_fez` | 4 | 4 | 4 | 4 | 0 | 0 | 0 | 0 | 2 | 4 |
+| `ibm_kingston` | 2 | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 1 | 2 |
+| `ibm_marrakesh` | 2 | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 1 | 2 |
 
 No weekly split-recorded runs qualify for the main table yet.
 
@@ -28,13 +28,13 @@ They are descriptive rows only and stay outside Count 2.
 
 | Device | Vendor | Technology | Date | Evidence | Split | Gate factor (95% interval) | Readout factor (95% interval) | Profile TVD -> fitted TVD | Held-out score | Fit | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `ibm_fez` | ibm | superconducting | 2026-11-09 | class A (per-shot) | no held-out split | x1.75 (1.36 to 2.19) | x0.859 (0.515 to 1.3) | - | no held-out split | two factors do not explain every circuit (p = 0) | descriptive (early run) |
-| `ibm_fez` | ibm | superconducting | 2026-11-09 | class A (per-shot) | no held-out split | x2.77 (1.78 to 3.93) | x0.793 (0.583 to 1.04) | - | no held-out split | two factors do not explain every circuit (p = 0.0025) | descriptive (early run) |
-| `ibm_fez` | ibm | superconducting | 2026-11-12 | class A (per-shot) | train only | x0.936 (0.883 to 0.994) | x0.967 (0.616 to 1.41) | - | not recorded | two factors do not explain every circuit (p = 0.0025) | descriptive (early run) |
-| `ibm_fez` | ibm | superconducting | 2026-11-12 | class A (per-shot) | train only | x1.04 (0.981 to 1.1) | x0.902 (0.68 to 1.16) | - | not recorded | two factors do not explain every circuit (p = 0) | descriptive (early run) |
-| `ibm_kingston` | ibm | superconducting | 2026-11-09 | class A (per-shot) | no held-out split | x1.78 (1.32 to 2.36) | x1.44 (0.637 to 2.59) | - | no held-out split | two factors do not explain every circuit (p = 0) | descriptive (early run) |
-| `ibm_kingston` | ibm | superconducting | 2026-11-09 | class A (per-shot) | no held-out split | x3.24 (1.23 to 6.01) | x0.83 (0.456 to 1.33) | - | no held-out split | two factors do not explain every circuit (p = 0) | descriptive (early run) |
-| `ibm_marrakesh` | ibm | superconducting | 2026-11-10 | class A (per-shot) | no held-out split | x1.66 (1.35 to 2.02) | x1.46 (1.07 to 1.92) | - | no held-out split | two factors do not explain every circuit (p = 0) | descriptive (early run) |
-| `ibm_marrakesh` | ibm | superconducting | 2026-11-10 | class A (per-shot) | no held-out split | x2.12 (0.949 to 3.98) | x0.898 (0.525 to 1.4) | - | no held-out split | two factors do not explain every circuit (p = 0) | descriptive (early run) |
+| `ibm_fez` | ibm | superconducting | 2026-11-09 | class A (per-shot) | no held-out split | x1.75 (1.36 to 2.19) | x0.859 (0.515 to 1.3) | - | unavailable (no held-out split) | two factors do not explain every circuit (p = 0) | descriptive (early run) |
+| `ibm_fez` | ibm | superconducting | 2026-11-09 | class A (per-shot) | no held-out split | x2.77 (1.78 to 3.93) | x0.793 (0.583 to 1.04) | - | unavailable (no held-out split) | two factors do not explain every circuit (p = 0.0025) | descriptive (early run) |
+| `ibm_fez` | ibm | superconducting | 2026-11-12 | class A (per-shot) | train only | x0.936 (0.883 to 0.994) | x0.967 (0.616 to 1.41) | - | unavailable (not recorded) | two factors do not explain every circuit (p = 0.0025) | descriptive (early run) |
+| `ibm_fez` | ibm | superconducting | 2026-11-12 | class A (per-shot) | train only | x1.04 (0.981 to 1.1) | x0.902 (0.68 to 1.16) | - | unavailable (not recorded) | two factors do not explain every circuit (p = 0) | descriptive (early run) |
+| `ibm_kingston` | ibm | superconducting | 2026-11-09 | class A (per-shot) | no held-out split | x1.78 (1.32 to 2.36) | x1.44 (0.637 to 2.59) | - | unavailable (no held-out split) | two factors do not explain every circuit (p = 0) | descriptive (early run) |
+| `ibm_kingston` | ibm | superconducting | 2026-11-09 | class A (per-shot) | no held-out split | x3.24 (1.23 to 6.01) | x0.83 (0.456 to 1.33) | - | unavailable (no held-out split) | two factors do not explain every circuit (p = 0) | descriptive (early run) |
+| `ibm_marrakesh` | ibm | superconducting | 2026-11-10 | class A (per-shot) | no held-out split | x1.66 (1.35 to 2.02) | x1.46 (1.07 to 1.92) | - | unavailable (no held-out split) | two factors do not explain every circuit (p = 0) | descriptive (early run) |
+| `ibm_marrakesh` | ibm | superconducting | 2026-11-10 | class A (per-shot) | no held-out split | x2.12 (0.949 to 3.98) | x0.898 (0.525 to 1.4) | - | unavailable (no held-out split) | two factors do not explain every circuit (p = 0) | descriptive (early run) |
 
 The JSON file beside this page holds each value with six significant digits.

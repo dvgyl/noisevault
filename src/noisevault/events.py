@@ -70,6 +70,7 @@ from .score import (
     _number,
     overlap_note,
     rule_test,
+    support_conflict_phrase,
     training_overlap,
 )
 
@@ -476,14 +477,15 @@ class ModelScore:
     ``events_sampled`` is the mean number of events in a shot from the counted samples, with
     no smoothing. ``events_margin`` is the largest difference between ``events_sampled`` and
     the measured mean that the empirical Bernstein bound does not prove at ``LEVEL``. It is
-    infinite when the counted samples are not known. ``none`` is the
+    infinite when the counted samples are not known, or when one shot or sample gives no
+    variance. It is None when no test ran. ``none`` is the
     forecast share of shots with
     no event. ``few_samples`` is True when a bit or a measured count cell has fewer than
     ``MIN_SAMPLES`` samples. Then a test with this model can give no verdict.
 
     On hardware Class C counts the score holds no inferential value: ``rate_p`` and ``errors``
-    are empty, ``events_error`` and ``events_shot_error`` are None, and ``events_margin`` is
-    infinite. ``training_overlap`` is "reused" when the profile was fitted on shots of the
+    are empty, and ``events_error``, ``events_shot_error`` and ``events_margin`` are None: no
+    test ran. ``training_overlap`` is "reused" when the profile was fitted on shots of the
     scored counts, and "unknown" when its fit records no lineage.
     """
 
@@ -497,7 +499,7 @@ class ModelScore:
     events_error: float | None
     events_shot_error: float | None
     events_sampled: float
-    events_margin: float
+    events_margin: float | None
     none: float
     scores: Scores
     few_samples: bool
@@ -633,7 +635,11 @@ class EventScore:
                     "events_error": m.events_error,
                     "ratio": m.events / self.events if self.events > 0 else None,
                     "events_sampled": m.events_sampled,
-                    "events_margin": m.events_margin if math.isfinite(m.events_margin) else None,
+                    "events_margin": (
+                        m.events_margin
+                        if m.events_margin is not None and math.isfinite(m.events_margin)
+                        else None
+                    ),
                     "events_verdict": self.events_verdict(m),
                     "no_event": m.none,
                     "few_samples": m.few_samples,
@@ -690,11 +696,13 @@ class EventScore:
     def events_verdict(self, m: ModelScore) -> Literal["too few", "too many"] | None:
         """``too few`` or ``too many`` when the number of events of the samples of ``m`` differs
         from the measured number by more than ``m.events_margin``. Else None: no proved
-        difference.
+        difference, or no test when ``m.events_margin`` is None (hardware Class C).
 
         The empirical Bernstein bound holds for each distribution of the number of events. A
         normal test does not: it gives false verdicts when few shots or samples have an event.
         """
+        if m.events_margin is None:
+            return None
         difference = m.events_sampled - self.events
         if abs(difference) <= m.events_margin:
             return None
@@ -703,6 +711,10 @@ class EventScore:
     def _events_phrase(self, m: ModelScore) -> str:
         ratio = _ratio(m.events_sampled, self.events)
         times = "" if ratio == "-" else f", {ratio} times the measured number"
+        if m.events_margin is None:
+            if ratio == "-":
+                return "no test ran (hardware class C)"
+            return f"{ratio} times the measured number of events, no test ran (hardware class C)"
         side = self.events_verdict(m)
         if side is None:
             if ratio == "-":
@@ -838,7 +850,9 @@ def score_wide(
             except NoiseVaultError as exc:
                 raise type(exc)(f"model {name}: {exc.message}", hint=exc.hint) from None
         forecasts[name] = (profile, found)
-    overlaps = {name: training_overlap(profile, counts) for name, profile in named.items()}
+    overlaps = {
+        name: training_overlap(profile, counts, circuits=chosen) for name, profile in named.items()
+    }
     return _report("wide", counts.sha256, groups, forecasts, qualification=qual, overlaps=overlaps)
 
 
@@ -1031,7 +1045,7 @@ def _report(
                 events_error=None if suppress else math.sqrt(forecast_spread) / shots,
                 events_shot_error=None if suppress else math.sqrt(shot_spread) / shots,
                 events_sampled=sampled_events / shots,
-                events_margin=math.inf if suppress else margin / shots,
+                events_margin=None if suppress else margin / shots,
                 none=sum(m.shots * f.none for m, f in zip(measured, found, strict=True)) / shots,
                 scores=scores(measured, found),
                 few_samples=few,
@@ -1208,6 +1222,8 @@ def _test_phrase(test: RuleTest, sampling: Sampling, a: str, b: str, few: str) -
     """One test in words. ``few`` says where a forecast can have too few samples."""
     if test.outcome == "identical":
         return "no difference (the forecasts give the same scores)"
+    if test.outcome == "unbounded":
+        return support_conflict_phrase(test)
     if test.outcome in ("descriptive", "training_reuse"):
         why = (
             "hardware class C, no test"

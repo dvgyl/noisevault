@@ -553,8 +553,9 @@ class MeasuredCounts(_Model):
         """The same run with only the named circuits, in the order of the run.
 
         The result is a new counts file with its own ``sha256``, bound to the same calibration.
-        It records its lineage in ``execution.options["lineage"]``. Names of every circuit give
-        these counts unchanged.
+        It records its lineage in ``execution.options["lineage"]``. The lineage of a part of a
+        suite run also records ``"suite": true`` and the role of each kept circuit in
+        ``"circuit_roles"``. Names of every circuit give these counts unchanged.
         """
         names = [names] if isinstance(names, str) else list(names)
         wanted = set(names)
@@ -637,13 +638,23 @@ class MeasuredCounts(_Model):
         )
 
     def _lineage_base(self, op: str, kept: Sequence[PlannedCircuit]) -> dict[str, Any]:
+        # suite imports this module, so the import waits until a call.
+        from .suite import circuit_roles
+
         parent = counts_lineage(self)
-        return {
+        lineage: dict[str, Any] = {
             "root_counts_sha256": self.sha256 if parent is None else parent["root_counts_sha256"],
             "parent_counts_sha256": self.sha256,
             "op": op,
             "program_hashes": {c.name: program_hash(c) for c in kept},
         }
+        # A part of a suite run keeps the role of each circuit, so a fit on a part never uses
+        # a test circuit. A part of a plan run records no role, and its lineage stays as before.
+        roles = circuit_roles(self)
+        if roles is not None:
+            lineage["suite"] = True
+            lineage["circuit_roles"] = {c.name: roles[c.name] for c in kept}
+        return lineage
 
     def _derived(self, circuits: list[dict[str, Any]], lineage: dict[str, Any]) -> MeasuredCounts:
         execution = self.execution.model_dump(mode="json")

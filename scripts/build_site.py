@@ -210,12 +210,22 @@ def _plural(count: int, word: str) -> str:
 
 
 def _vendors(names: Sequence[str]) -> str:
-    shown = [VENDORS.get(name, name.capitalize()) for name in names]
+    shown = [escape(VENDORS.get(name, name.capitalize())) for name in names]
     return f" ({', '.join(shown)})" if shown else ""
 
 
 def _hardware(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    return [r for r in rows if r.get("source") != "simulated"]
+    """The hardware acquisitions: rows with counts that did not fail.
+
+    A failed attempt without counts adds no hardware run and no run date.
+    """
+    return [
+        r
+        for r in rows
+        if r.get("source") != "simulated"
+        and (r.get("run_counts") is not None or r.get("counts") is not None)
+        and r.get("completion") != "failed"
+    ]
 
 
 def _mismatch(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
@@ -269,7 +279,7 @@ def status_html(status: Mapping[str, Any]) -> str:
     """The hardware status as sentences of HTML, with a link to the realism table."""
     weekly, early = status["weekly"], status["early"]
     if weekly:
-        cohorts = ", ".join(f"{n} {c}" for c, n in status["cohorts"].items())
+        cohorts = ", ".join(f"{n} {escape(c)}" for c, n in status["cohorts"].items())
         parts = [
             f"The weekly series of the realism table holds {_plural(weekly, 'hardware run')}"
             f" ({cohorts}), and {status['qualified']} of them qualify for an interval."

@@ -452,7 +452,11 @@ Score circuits wider than 10 qubits with `nv score --wide` or `noisevault.events
 
 ### Run the campaign on GitHub
 
-`.github/workflows/ibm-campaign.yml` runs on `main` every Monday at 07:41 UTC, with Tuesday and Thursday passes that only collect pending jobs.
+`.github/workflows/ibm-campaign.yml` runs on `main` every Monday, Tuesday, and Thursday at 07:41 UTC.
+The three scheduled runs use the same default, the deep circuit set.
+Each run collects pending jobs.
+Each run also submits every chain of the current ISO week that has no job and no counts yet, unless a check blocks submission.
+So a Tuesday or Thursday run can submit a chain that the Monday run did not submit.
 
 1. Add repository secret `IBM_QUANTUM_TOKEN` (for example `gh secret set IBM_QUANTUM_TOKEN --repo dvgyl/noisevault`), and `IBM_QUANTUM_INSTANCE` if your key sees multiple instances.
 2. Optionally set repository variable `IBM_CAMPAIGN_DEVICES` to override the default `ibm_kingston ibm_fez ibm_marrakesh`.
@@ -472,6 +476,18 @@ A run stops when an earlier attempt may have submitted jobs but saved no archive
 A run also submits nothing while a submission has no known outcome, and it only collects known jobs.
 After the week that starts on 2027-02-01, the workflow submits no new job and only collects.
 Choose `collect` in **Run workflow** to collect without a submission.
+
+The workflow has no input for `--resolve`, and it restores only archives that it saved itself.
+So after a submission with no known outcome, every later run collects known jobs and submits nothing on any device.
+A local run with `--resolve` can record the outcome on a decrypted copy of the archive, but the workflow cannot restore that copy.
+
+Weeks 1 to 8 of the study, from 2026-11-16 to 2027-01-04, run only the frozen tag `realism-study-v1` on the three registered devices.
+The workflow rejects any other commit in `IBM_CAMPAIGN_REF` before week 9.
+Weeks 9 to 12, from 2027-01-11 to 2027-02-01, are follow-up weeks outside the registered study.
+Before week 9, set `IBM_CAMPAIGN_REF` to the full SHA of a reviewed follow-up commit, and set `IBM_CAMPAIGN_DEVICES` to `ibm_kingston ibm_fez`.
+If either setting still matches week 8 on or after 2027-01-11, the pre-flight check blocks new submissions and collects known jobs only.
+A device that leaves `IBM_CAMPAIGN_DEVICES` gets no new job, and each run still collects its outstanding jobs so the last `ibm_marrakesh` jobs of week 8 still arrive.
+If the follow-up commit is not ready, choose `collect` in **Run workflow** for manual collection passes.
 
 To keep account data private on a public repository, the workflow logs only the status table.
 It uploads an AES-256-CBC encrypted `ibm-campaign` artifact kept for 90 days.

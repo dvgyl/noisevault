@@ -6,6 +6,7 @@ import os
 import shutil
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +15,14 @@ from typer.testing import CliRunner
 
 import noisevault as nv
 from noisevault.cli import app
-from noisevault.counts import MeasuredCounts, PlannedCircuit, load_counts, plan, simulate
+from noisevault.counts import (
+    MeasuredCounts,
+    PlannedCircuit,
+    counts_lineage,
+    load_counts,
+    plan,
+    simulate,
+)
 from noisevault.errors import CountsError
 from noisevault.profile import Profile
 from noisevault.reference import Op, probabilities
@@ -272,7 +280,9 @@ def test_the_log_rule_gives_no_test_when_one_model_excludes_an_outcome_the_other
     counts = written(one_qubit(0.1), [("readout", {"0": 100})])
     test = paired(score(one_qubit(0.1), counts), score(one_qubit(0.0), counts))
     assert test.log.outcome == "unbounded" and test.log.z is None
-    assert test.log.reason == "support_conflict" and test.log.difference is None
+    assert test.log.reason == "support_conflict"
+    # The conflict is on the outcome 1, which no shot showed. Each shot read 0.
+    assert test.log.difference == pytest.approx(math.log(0.9), rel=1e-12)
     assert test.quadratic.outcome == "tested"
     # The quadratic rule never decides for the log rule.
     assert test.better == test.log.better == "neither"
@@ -1201,8 +1211,12 @@ def test_complementary_split_shots_test_a_fit_and_other_splits_share_its_shots()
     overlapping = score(fit, other_second)
     assert overlapping.training_overlap == "reused"
     assert paired(overlapping, score(profile, other_second)).log.reason == "training_reuse"
+    # Another run at the same time on the same calibration and device can be a copy of the
+    # fitted counts, so its overlap is unknown. A run at another time shares no shot.
     _, fresh = _fit_data(seed=5)
-    assert score(fit, fresh).training_overlap is None
+    assert score(fit, fresh).training_overlap == "unknown"
+    later = fresh.to_dict() | {"run_at": "2026-04-17T09:30:00Z"}
+    assert score(fit, MeasuredCounts.model_validate(later)).training_overlap is None
 
 
 def test_a_fit_with_no_lineage_warns_that_an_overlap_is_unknown() -> None:
@@ -1272,3 +1286,98 @@ def test_training_overlap_edge_cases_partition_root_and_selected_half() -> None:
     selected_half = test_part.select([test_part.circuits[0].name])
     assert training_overlap(fit, selected_half) is None
     assert training_overlap(fit, train.select([train.circuits[0].name])) == "reused"
+
+
+SUITE_EXAMPLE = (
+    Path(__file__).resolve().parents[1] / "examples" / "kingston-suite-simulated.counts.json"
+)
+HELD_FAR = ["ghz_chain", "mirror", "single_qubit"]
+
+
+@cache
+def _suite_fit() -> tuple[MeasuredCounts, Profile]:
+    counts = load_counts(SUITE_EXAMPLE)
+    return counts, nv.load(KINGSTON).compare(counts).fitted_profile()
+
+
+def test_the_overlap_follows_the_scored_circuits_for_named_and_selected_circuits() -> None:
+    from noisevault.score import training_overlap
+
+    counts, fit = _suite_fit()
+    # The fit used the train circuits of these counts. The test_far circuits share no shot.
+    for names, expected in ((HELD_FAR, None), (["readout", *HELD_FAR], "reused")):
+        named = score(fit, counts, circuits=names)
+        selected = score(fit, counts.select(names))
+        assert named.training_overlap == selected.training_overlap == expected
+        assert score(fit, counts).select(names).training_overlap == expected
+    assert training_overlap(fit, counts) == "reused"
+    held = score(fit, counts, circuits=HELD_FAR)
+    assert held.p_value is not None and held.excess_noise_95 is not None
+
+
+def test_a_copy_of_the_fitted_counts_with_one_changed_option_gives_an_unknown_overlap() -> None:
+    counts, fit = _suite_fit()
+    data = counts.to_dict()
+    data["execution"]["options"]["note"] = "copied"
+    copy = MeasuredCounts.model_validate(data)
+    assert copy.sha256 != counts.sha256 and counts_lineage(copy) is None
+
+    found = score(fit, copy)
+
+    assert found.training_overlap == "unknown"
+    assert "not an independent validation" in " ".join(found.summary().split())
+    # The held-out circuits of the copy share no program with the fit.
+    assert score(fit, copy, circuits=HELD_FAR).training_overlap is None
+    # A run at another time is another run.
+    data["run_at"] = "2026-04-17T09:30:00Z"
+    assert score(fit, MeasuredCounts.model_validate(data)).training_overlap is None
+
+
+def test_a_forecast_of_its_own_training_shots_gives_no_test_in_text_or_json() -> None:
+    kingston = nv.load(KINGSTON)
+    first, _ = kingston_counts(shots=400).split(0.5, seed=3)
+    fit = kingston.compare(first).fitted_profile()
+
+    reused = score(fit, first)
+
+    assert reused.training_overlap == "reused"
+    assert reused.p_value is None
+    assert reused.excess_noise_mean is None and reused.excess_noise_95 is None
+    payload = reused.to_dict()
+    for key in ("p_value", "excess_noise_mean", "excess_noise_95"):
+        assert payload[key] is None
+    json.dumps(payload, allow_nan=False)
+    text = " ".join(reused.summary().split())
+    assert "descriptive only (training reuse, no test)" in text
+    for shown in ("p =", "at 95%", "shot noise"):
+        assert shown not in text
+    assert reused.select([reused.circuits[0].name]).p_value is None
+
+    calibration = score(kingston, first)
+    ranking = rank([("fit", reused), ("calibration", calibration)])
+    table = ranking.summary(width=200).splitlines()
+    assert "noise 95%" in next(line for line in table if line.startswith("model"))
+    assert "-" in next(line for line in table if line.startswith("fit")).split()
+    models = {m["ref"]: m for m in ranking.to_dict()["models"]}
+    assert models["fit"]["p_value"] is None and models["calibration"]["p_value"] is not None
+
+
+def test_a_support_conflict_on_an_unseen_outcome_keeps_the_finite_mean_difference() -> None:
+    counts = written(one_qubit(0.05), [("readout", {"0": 100})])
+    exact, noisy = score(one_qubit(0.0), counts), score(one_qubit(0.05), counts)
+
+    test = paired(exact, noisy)
+
+    log = test.log
+    assert log.outcome == "unbounded" and log.reason == "support_conflict"
+    assert log.difference == pytest.approx(math.log(1 / 0.95), rel=1e-12)
+    assert log.difference == pytest.approx(0.05129329438755, abs=1e-13)
+    assert log.standard_error is None and log.z is None and log.p_value is None
+    assert log.better == test.better == "neither"
+    assert paired(noisy, exact).log.difference == pytest.approx(-math.log(1 / 0.95), rel=1e-12)
+    assert test.quadratic.difference == pytest.approx(0.005, rel=1e-9)
+    phrase = rule_phrase(log, test, "exact", "noisy")
+    assert "no difference" not in phrase
+    assert "mean difference 0.05129 per shot" in phrase and "support conflict" in phrase
+    assert "no difference" not in test.summary(("exact", "noisy"))
+    assert test.to_dict()["log"]["difference"] == pytest.approx(math.log(1 / 0.95))

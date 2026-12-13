@@ -45,8 +45,10 @@ ibm_kingston@2026-04-15  nv:609c845ed934  26 h   -0.85501  0.00362    0.00138   
 
 Read `excess` against `noise 95%`.
 `excess` measures how far the profile sits from the best possible forecast.
-`noise 95%` is the 95th percentile of shot noise if the profile were exact.
-Here `0.00362` exceeds `0.00138`, so the mismatch is larger than shot noise explains.
+`noise 95%` is the 95th percentile of the excess in counts simulated from the profile itself, so it shows the shot noise of an exact profile.
+Here `0.00362` exceeds `0.00138`, so the observed mismatch is larger than 95% of the simulated shot-noise values.
+This shows a mismatch on these shots.
+It does not show the cause of the mismatch, its size on other circuits, or which correction would remove it.
 A `ruled out` column also appears whenever the profile assigns probability `0` to an observed outcome.
 
 ## 3. Fit on one half and score the other half
@@ -83,7 +85,9 @@ print(f"better {result.better}")
 With the downloaded file, replace the lines that make `data` with `data = load_counts("kingston-simulated.counts.json")` from `noisevault.counts`.
 
 The held-out log gain is the fitted log score minus the unchanged log score on the `test` shots.
-A positive gain means that the fit forecasts new shots better than the unchanged calibration.
+A positive gain means that the fit gives a higher log score than the unchanged calibration on these held-out shots.
+It does not show a gain on other circuits or on a later day.
+A fit also does not need to improve every score or every circuit.
 The p-value comes from a normal approximation, so NoiseVault labels it as a diagnostic.
 `better` stays `neither` because the approximation alone cannot decide a winner ([Scoring](scoring.md#the-paired-test)).
 
@@ -92,9 +96,11 @@ It does not test a new circuit or a later day.
 
 ## 4. The mistake to avoid
 
-A fit that sees all shots can only look better on those shots.
+A fit that sees all shots is biased toward those shots, so a score on them is not a test.
+The bias does not make every training score higher, and the training gain can be smaller than a held-out gain.
 NoiseVault detects this reuse from the fit record of the profile.
-It then shows the training improvement only, with no p-value.
+It then shows the training improvement only.
+The score of the fitted profile gives no p-value and no `noise 95%` value, and the paired comparison gives no p-value.
 
 ```python
 from datetime import UTC, datetime
@@ -136,8 +142,11 @@ ibm_kingston@2026-04-15 against fitted.json:
   verdict: none, training improvement only (a profile was fitted on these shots)
 ```
 
-A profile from an older release has no fit record.
-NoiseVault then prints a warning that the overlap is unknown.
+A fitted profile from an older release can hold the seven original fit fields, such as `counts` and `run_at`.
+It does not hold the five newer lineage fields, such as `root_counts` and `fit_programs`.
+NoiseVault still finds reuse when the scored counts have the `counts` digest of the fit.
+For other counts of the same calibration or device, it prints a warning that the overlap is unknown.
+A profile with no fit record, such as a calibration profile, gets no overlap check.
 
 ## 5. Score circuits that the fit never saw
 

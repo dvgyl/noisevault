@@ -9,7 +9,9 @@ counts, so a copy of a file is one run. For each run, it does these steps:
 
 1. It gives the cohort of the run: ``trial`` for a trial file, ``early`` for a run before
    2026-11-16, ``scheduled`` for a run in a slot of the calendar of ``study.summarize``, else
-   ``unknown``. The planned week is the week of the folder date.
+   ``unknown``. The planned week is the week of the folder date. When the counts record a role
+   (``execution.options.scheduled_role``) that differs, the run is contradictory and takes the
+   more restrictive cohort.
 2. It runs ``nv compare`` on the full counts and the execution profile one time. The fit uses
    only the ``train`` circuits and scores the held-out circuits. The script checks that no test
    circuit is in the fit.
@@ -18,7 +20,12 @@ counts, so a copy of a file is one run. For each run, it does these steps:
 
 With ``--analysis``, the script joins each run to the row of the frozen study analysis with the
 same counts SHA-256, and gives the difference between the two fits. The frozen analysis does not
-change.
+change. A frozen row that gives another cohort or chain, or marks the run, makes the run
+ineligible. Two runs with different counts for one device, planned week, chain and kind of run
+are both ineligible.
+
+The summary keeps the historical coverage (early and trial runs) apart from the scheduled runs
+that can qualify.
 
 The script writes ``replay.json`` and ``replay.md``. They hold derived values only: no counts, no
 calibration value, no job ID and no path.
@@ -52,6 +59,9 @@ FORMAT = "1"
 COUNTS_NAME = re.compile(r"^(best|median)-(deep|trial)\.counts\.json(?:\.gz)?$")
 TABLE_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "build_realism_table.py"
 HELD_OUT = ("test_near", "test_far")
+# The cohorts from the most restrictive to the least. Only scheduled and spare runs can qualify.
+RESTRICTIVE = ("unknown", "trial", "early", "spare", "scheduled")
+HISTORICAL = ("early", "trial")
 # The fields of a table row that the replay keeps. Each is a derived value.
 ROW_FIELDS = (
     "device",
@@ -123,6 +133,7 @@ def replay(
     frozen = _frozen_rows(analysis)
     runs = [_replay_run(found, frozen) for found in copies.values()]
     runs.sort(key=lambda r: (r["device"] or "", r["run_at"], r["chain"] or ""))
+    _reject_duplicate_identities(runs)
     replayed = {r["counts_sha256"] for r in runs}
     ledger = slot_ledger(
         [_ledger_row(r) for r in runs if r["cohort"] == "scheduled"],
@@ -142,6 +153,7 @@ def replay(
             for cohort in ("scheduled", "early", "trial", "unknown")
         },
         "interval_eligible": sum(1 for r in runs if r["row"]["interval_eligible"]),
+        "coverage": _coverage(runs),
         "runs": runs,
         "slot_ledger": ledger,
         "frozen_only": sorted(set(frozen) - replayed) if analysis is not None else [],
@@ -154,7 +166,8 @@ def _replay_run(
     counts = found[0][1]
     names = {_name(path) for path, _ in found}
     chains = {chain for chain, _ in names}
-    trial = any(kind == "trial" for _, kind in names)
+    kinds = {kind for _, kind in names}
+    trial = "trial" in kinds
     planned = {_planned_week(path) for path, _ in found} - {None}
     profiles = {}
     for path, _ in found:
@@ -169,13 +182,22 @@ def _replay_run(
     planned_week = planned.pop() if len(planned) == 1 else week
     profile = next(iter(profiles.values())) if len(profiles) == 1 else None
     device = counts.profile.id if profile is None else profile.device.name
-    cohort = _cohort(trial, when, planned_week, device, chain)
+    by_path = _cohort(trial, when, planned_week, device, chain)
+    stated = counts.execution.options.get("scheduled_role")
+    cohort = by_path
+    if stated is not None:
+        recorded = stated if stated in RESTRICTIVE else "unknown"
+        cohort = min(by_path, recorded, key=RESTRICTIVE.index)
+        contradictory = contradictory or recorded != by_path
     run: dict[str, Any] = {
         "counts_sha256": counts.sha256,
         "copies": len(found),
         "device": device,
         "chain": chain,
+        "kind": kinds.pop() if len(kinds) == 1 else None,
         "cohort": cohort,
+        "path_cohort": by_path,
+        "stated_role": stated if stated is None or isinstance(stated, str) else "invalid",
         "planned_week": planned_week.isoformat(),
         "week": week.isoformat(),
         "run_at": iso_z(counts.run_at),
@@ -204,7 +226,75 @@ def _replay_run(
     }
     run["row"] = row
     run["frozen"] = _sensitivity(frozen.get(counts.sha256), run)
+    run["conflicts"] = []
+    _reconcile(run)
     return run
+
+
+def _reconcile(run: dict[str, Any]) -> None:
+    """Make a run ineligible when the frozen analysis gives another cohort or chain, or marks
+    the run. The reasons say which."""
+    found = run["frozen"]
+    if found is None:
+        return
+    conflicts = [
+        name
+        for name, conflict in (
+            ("cohort", not found["cohort_agrees"]),
+            ("chain", not found["chain_agrees"]),
+            ("marked", found.get("marked") is True),
+        )
+        if conflict
+    ]
+    if not conflicts:
+        return
+    reasons = []
+    if "cohort" in conflicts or "chain" in conflicts:
+        reasons.append("contradictory_attempt")
+    if "marked" in conflicts:
+        reasons.append("calibration_transition")
+    _disqualify(run, conflicts, reasons)
+
+
+def _reject_duplicate_identities(runs: Sequence[dict[str, Any]]) -> None:
+    """Make ineligible each run whose device, planned week, chain and kind of run another run
+    with other counts has too: no file can tell which of them is the run of the slot."""
+    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for run in runs:
+        key = (run["device"], run["planned_week"], run["chain"], run["kind"])
+        groups.setdefault(key, []).append(run)
+    for group in groups.values():
+        if len(group) > 1:
+            for run in group:
+                _disqualify(run, ["duplicate_identity"], ["contradictory_attempt"])
+
+
+def _disqualify(run: dict[str, Any], conflicts: Sequence[str], reasons: Sequence[str]) -> None:
+    run["contradictory"] = True
+    run["conflicts"] = [*run["conflicts"], *(c for c in conflicts if c not in run["conflicts"])]
+    row = run["row"]
+    row["interval_eligible"] = False
+    row["ineligible_reasons"] = [
+        *row["ineligible_reasons"],
+        *(r for r in reasons if r not in row["ineligible_reasons"]),
+    ]
+
+
+def _coverage(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The historical coverage apart from the main qualification. Historical runs (early and
+    trial) never qualify. The main runs are the scheduled and spare runs."""
+    main = [r for r in runs if r["cohort"] in ("scheduled", "spare")]
+    return {
+        "historical": {
+            cohort: sum(1 for r in runs if r["cohort"] == cohort) for cohort in HISTORICAL
+        },
+        "main": {
+            "runs": len(main),
+            "contradictory": sum(1 for r in main if r["contradictory"]),
+            "interval_eligible": sum(1 for r in main if r["row"]["interval_eligible"]),
+        },
+        "unknown": sum(1 for r in runs if r["cohort"] == "unknown"),
+    }
 
 
 def _fit(
@@ -361,6 +451,7 @@ def _table_script() -> ModuleType:
 
 def markdown(data: Mapping[str, Any]) -> str:
     cohorts = data["cohorts"]
+    coverage = data["coverage"]
     lines = [
         "# IBM replay with the current fit",
         "",
@@ -369,6 +460,11 @@ def markdown(data: Mapping[str, Any]) -> str:
         f" removed, {len(data['unread'])} not read): {cohorts['scheduled']} scheduled,"
         f" {cohorts['early']} early, {cohorts['trial']} trial, {cohorts['unknown']} unknown."
         f" {data['interval_eligible']} runs are eligible for an interval.",
+        "",
+        f"Historical coverage, which never qualifies: {coverage['historical']['early']} early and"
+        f" {coverage['historical']['trial']} trial runs. Main qualification:"
+        f" {coverage['main']['interval_eligible']} of {coverage['main']['runs']} scheduled runs are"
+        f" eligible, {coverage['main']['contradictory']} are contradictory.",
         "",
         "| Device | Chain | Cohort | Week | Profile | Gate factor | Readout factor |"
         " Held-out circuits | Eligible | Reasons |",

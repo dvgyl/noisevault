@@ -61,7 +61,12 @@ ScheduledRole = Literal["scheduled", "spare", "early", "trial", "unknown"]
 _ROLES = ("scheduled", "spare", "early", "trial")
 # Only scheduled and spare roles can enter Count 2. Trial rows enter neither count.
 _CREDIT_ROLES = ("scheduled", "spare")
+# Roles from the least to the most restrictive. A conflict keeps the most restrictive role.
+_ROLE_ORDER: tuple[ScheduledRole, ...] = ("scheduled", "spare", "early", "trial", "unknown")
 _COMPLETION_ORDER = ("complete", "partial", "failed")
+_BINDING_ORDER = ("bound", "transition", "inconclusive", "missing")
+# Fields that must agree between copies of one attempt record.
+_IDENTITY_FIELDS = ("scheduled_role", "manifest_sha256", "slot_id", "device", "replaces_date")
 _ATTEMPT_STATUS = {
     "complete": "complete",
     "completed": "complete",
@@ -138,12 +143,15 @@ def row(
     replaces_date: str | None = None,
     attempt: Mapping[str, Any] | None = None,
     contradictory: bool = False,
+    unreconciled: bool = False,
 ) -> dict[str, Any]:
     """Build one JSON table row keyed by original counts SHA-256 (``run_counts``).
 
     Hardware Class C rows strip confidence intervals and set ``p_value`` to None with no
-    override. A supplied ``qualification`` can only restrict the one that the counts and
-    ``attempt`` give. A row with role "unknown" never qualifies.
+    override. The row keeps every restriction of the counts and ``attempt``, of the
+    comparison, and of a supplied ``qualification``. A supplied qualification can only add
+    restrictions. A row with role "unknown" never qualifies. ``unreconciled`` marks a
+    hardware run that no attempt record supports.
     """
     profile = result.profile
     device = profile.device
@@ -156,8 +164,7 @@ def row(
         attempt=attempt,
         planned_circuits=None if attempt is None else _legacy_planned(attempt),
     )
-    supplied = qualification if qualification is not None else result.qualification
-    qual = more_restrictive(derived, supplied)
+    qual = more_restrictive(more_restrictive(derived, result.qualification), qualification)
 
     suppress = qual.suppress_inference
     ineligible = list(qual.ineligible_reasons)
@@ -165,11 +172,14 @@ def row(
         ineligible.append("unknown_cohort")
     if contradictory and "contradictory_attempt" not in ineligible:
         ineligible.append("contradictory_attempt")
+    if unreconciled and "unreconciled_attempt" not in ineligible:
+        ineligible.append("unreconciled_attempt")
     interval_eligible = (
         qual.interval_eligible
         and not suppress
         and scheduled_role in _CREDIT_ROLES
         and not contradictory
+        and not unreconciled
     )
 
     gates = _factor(result.gates, strip_interval=suppress)
@@ -207,9 +217,21 @@ def row(
             "mean_brier_fitted": _rounded(h.mean_brier_fitted),
             "mean_log_loss_profile": _rounded(h.mean_log_loss_profile),
             "mean_log_loss_fitted": _rounded(h.mean_log_loss_fitted),
+            "baseline": (
+                "supplied_without_factors" if h.supplied_corrected else "unchanged_calibration"
+            ),
+            "circuits_scored": h.circuits_scored,
+            "log_gain": _rounded(h.log_gain),
+            "quadratic_gain": _rounded(h.quadratic_gain),
+            "worst_ideal_error": _rounded(h.worst_ideal_error),
+            "worst_ideal_circuit": h.worst_ideal_circuit,
         }
 
-    return {
+    permission = _resolve_permission(
+        options.get("publication_permitted"),
+        None if attempt is None else attempt.get("publication_permitted"),
+    )
+    built = {
         "device": profile.id,
         "vendor": device.vendor,
         "technology": device.technology,
@@ -252,6 +274,9 @@ def row(
         "interval_eligible": interval_eligible,
         "ineligible_reasons": ineligible,
     }
+    if permission is not None:
+        built["publication_permitted"] = permission
+    return built
 
 
 def attempt_row(attempt: Mapping[str, Any]) -> dict[str, Any]:
@@ -275,7 +300,8 @@ def attempt_row(attempt: Mapping[str, Any]) -> dict[str, Any]:
     fields = qual.to_dict()
     if scheduled_role == "unknown":
         fields["ineligible_reasons"].append("unknown_cohort")
-    return {
+    permission = _resolve_permission(attempt.get("publication_permitted"))
+    built = {
         "device": str(attempt.get("device") or "unknown"),
         "vendor": attempt.get("vendor"),
         "technology": str(attempt.get("technology") or "other"),
@@ -306,6 +332,9 @@ def attempt_row(attempt: Mapping[str, Any]) -> dict[str, Any]:
         "attempt_id": _safe_attempt_id(attempt),
         **fields,
     }
+    if permission is not None:
+        built["publication_permitted"] = permission
+    return built
 
 
 def summary_counts(
@@ -318,7 +347,11 @@ def summary_counts(
     all_rows = _dedupe_rows([*main_dedup, *early_dedup])
 
     count_1_vendors = sorted(
-        {str(r["vendor"]) for r in all_rows if _is_hardware_scored(r) and r.get("vendor")}
+        {
+            str(r["vendor"])
+            for r in all_rows
+            if _is_hardware_scored(r) and _is_permitted(r) and r.get("vendor")
+        }
     )
     qualified_main = [r for r in main_dedup if _is_qualified(r)]
     count_2_vendors = sorted({str(r["vendor"]) for r in qualified_main if r.get("vendor")})
@@ -334,10 +367,15 @@ def summary_counts(
     per_device: dict[str, dict[str, int]] = {}
     for device in sorted(by_device):
         group = by_device[device]
+        qualified = [r for r in group if _is_qualified(r)]
         per_device[device] = {
             "attempted": len(group),
             "acquired": sum(1 for r in group if _is_acquired(r)),
-            "qualified": sum(1 for r in group if _is_qualified(r)),
+            "scored": sum(1 for r in group if _is_hardware_scored(r)),
+            "permitted": sum(1 for r in group if _is_hardware_scored(r) and _is_permitted(r)),
+            "qualified": len(qualified),
+            "two_sided": sum(1 for r in qualified if _interval_sides(r) == "two_sided"),
+            "one_sided": sum(1 for r in qualified if _interval_sides(r) == "one_sided"),
             "spare": sum(1 for r in group if r.get("scheduled_role") == "spare"),
             "distinct_dates": len(
                 {r["date"] for r in group if r.get("date") and r["date"] != "unknown"}
@@ -406,29 +444,41 @@ def build(
         counts = originals[sha]
         found = linked.get(sha, [])
         attempt = found[0] if len(found) == 1 else None
-        raw_role = (
-            attempt.get("scheduled_role")
-            if attempt is not None
-            else counts.execution.options.get("scheduled_role")
+        options = counts.execution.options
+        role, role_conflict = _resolve_role(
+            options.get("scheduled_role"),
+            None if attempt is None else attempt.get("scheduled_role"),
         )
         raw_replaces = (
             attempt.get("replaces_date")
-            if attempt is not None
-            else counts.execution.options.get("replaces_date")
+            if attempt is not None and attempt.get("replaces_date") is not None
+            else options.get("replaces_date")
+        )
+        conflict = (
+            sha in contradictory
+            or len(found) > 1
+            or role_conflict
+            or (attempt is not None and _conflicts(counts, roots[sha], attempt))
         )
         result = _profile_for_copies(copies[sha], counts).compare(counts)
+        effective_role: ScheduledRole = (
+            "unknown"
+            if len(found) > 1 or (conflict and options.get("scheduled_role") is None)
+            else role
+        )
         rows.append(
             row(
                 counts,
                 result,
-                scheduled_role=_role(raw_role) if len(found) <= 1 else "unknown",
+                scheduled_role=effective_role,
                 replaces_date=(
                     raw_replaces
                     if isinstance(raw_replaces, str) and len(raw_replaces) >= 10
                     else None
                 ),
                 attempt=attempt,
-                contradictory=sha in contradictory or len(found) > 1,
+                contradictory=conflict,
+                unreconciled=attempt is None and counts.source != "simulated",
             )
         )
     for root, found in sorted(linked.items()):
@@ -464,6 +514,56 @@ def _profile_for_copies(paths: Sequence[Path], counts: MeasuredCounts) -> Profil
 
 def _role(raw: Any) -> ScheduledRole:
     return raw if raw in _ROLES else "unknown"
+
+
+def _resolve_permission(*raws: Any) -> Any:
+    """The most restrictive recorded publication permission, or None when none is recorded.
+
+    Any recorded value other than True blocks publication credit.
+    """
+    present = [raw for raw in raws if raw is not None]
+    if not present:
+        return None
+    for raw in present:
+        if raw is not True:
+            return raw
+    return True
+
+
+def _resolve_role(*raws: Any) -> tuple[ScheduledRole, bool]:
+    """The most restrictive recorded role, and whether the recorded roles disagree.
+
+    A trial or early record can never become scheduled because another record says so.
+    """
+    present = [raw for raw in raws if raw is not None]
+    if not present:
+        return "unknown", False
+    worst = max((_role(raw) for raw in present), key=_ROLE_ORDER.index)
+    return worst, len({_canonical(raw) for raw in present}) > 1
+
+
+def _conflicts(counts: MeasuredCounts, root: str, attempt: Mapping[str, Any]) -> bool:
+    """True when the counts and their linked attempt record disagree on any identity field."""
+    options = counts.execution.options
+    raw = attempt.get("ineligible_reasons")
+    if isinstance(raw, list) and "contradictory_attempt" in raw:
+        return True
+    claimed = _attempt_counts(attempt)
+    if claimed is not None and claimed not in {counts.sha256, root}:
+        return True
+    recorded_id = options.get("attempt_id")
+    attempt_id = attempt.get("attempt_id")
+    if recorded_id is not None and attempt_id is not None and recorded_id != attempt_id:
+        return True
+    for key in ("manifest_sha256", "slot_id", "replaces_date"):
+        mine, theirs = options.get(key), attempt.get(key)
+        if mine is None or theirs is None:
+            continue
+        if key == "manifest_sha256" and _digest(mine) is not None:
+            mine, theirs = _digest(mine), _digest(theirs)
+        if mine != theirs:
+            return True
+    return False
 
 
 def _legacy_planned(attempt: Mapping[str, Any]) -> list[str] | None:
@@ -533,10 +633,54 @@ def _distinct_attempts(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, 
             base["completion"] = worst
             if worst != "complete":
                 base["status"] = worst
-        if len({_attempt_counts(item) for item in group} - {None}) > 1:
-            _flag(base, "contradictory_attempt")
+        if len(group) > 1:
+            _merge_evidence(base, group)
         merged.append(base)
     return merged
+
+
+def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) -> None:
+    """Merge copies of one attempt into ``base``, keeping every restriction of every copy.
+
+    Copies that disagree on the counts or on an identity field mark ``base`` contradictory.
+    The role becomes the most restrictive role of the copies.
+    """
+    if len({_attempt_counts(item) for item in group} - {None}) > 1:
+        _flag(base, "contradictory_attempt")
+    for key in _IDENTITY_FIELDS:
+        values = {_canonical(item[key]) for item in group if item.get(key) is not None}
+        if len(values) > 1:
+            _flag(base, "contradictory_attempt")
+    role, _ = _resolve_role(*(item.get("scheduled_role") for item in group))
+    if any(item.get("scheduled_role") is not None for item in group):
+        base["scheduled_role"] = role
+    bindings = [
+        item["calibration_binding"]
+        for item in group
+        if item.get("calibration_binding") in _BINDING_ORDER
+    ]
+    if bindings:
+        base["calibration_binding"] = max(bindings, key=_BINDING_ORDER.index)
+    for key in ("mapping_mismatches", "failed_circuits", "ineligible_reasons"):
+        union: list[Any] = []
+        for item in group:
+            raw = item.get(key)
+            for value in raw if isinstance(raw, list) else ():
+                if value not in union:
+                    union.append(value)
+        if union:
+            base[key] = union
+    for key in ("marked", "calibration_transition", "mapping_mismatch"):
+        if any(item.get(key) is True for item in group):
+            base[key] = True
+    if any(item.get("executed_mapping_verified") is False for item in group):
+        base["executed_mapping_verified"] = False
+    perms = [item.get("publication_permitted") for item in group]
+    resolved_perm = _resolve_permission(*perms)
+    if resolved_perm is not None:
+        base["publication_permitted"] = resolved_perm
+        if len({_canonical(v) for v in perms if v is not None}) > 1:
+            _flag(base, "contradictory_attempt")
 
 
 def _flag(attempt: dict[str, Any], reason: str) -> None:
@@ -608,6 +752,11 @@ def _link_attempts(
             (root,) = candidates
             if root not in linked:
                 linked[root] = [attempt]
+                other = recorded.get(root)
+                unique = _unique_attempt_id(attempt)
+                if other is not None and unique is not None and other != unique:
+                    contradictory.add(root)
+                    _flag(attempt, "contradictory_attempt")
                 continue
         unlinked.append(attempt)
     return linked, contradictory, unlinked
@@ -695,15 +844,27 @@ def _summary_block(summary: Mapping[str, Any]) -> list[str]:
     per_device = summary.get("per_device") or {}
     if per_device:
         lines += [
-            "| Device | Attempted | Acquired | Qualified | Spare | Dates | Runs |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
+            "| Device | Attempted | Acquired | Scored | Permitted | Qualified | Two-sided"
+            " | One-sided | Spare | Dates | Runs |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
         for device, stats in sorted(per_device.items()):
-            lines.append(
-                f"| `{device}` | {stats['attempted']} | {stats['acquired']} |"
-                f" {stats['qualified']} | {stats['spare']} | {stats['distinct_dates']} |"
-                f" {stats['distinct_runs']} |"
-            )
+            cells = [
+                stats.get(key, 0)
+                for key in (
+                    "attempted",
+                    "acquired",
+                    "scored",
+                    "permitted",
+                    "qualified",
+                    "two_sided",
+                    "one_sided",
+                    "spare",
+                    "distinct_dates",
+                    "distinct_runs",
+                )
+            ]
+            lines.append(f"| `{device}` | " + " | ".join(str(c) for c in cells) + " |")
         lines.append("")
     return lines
 
@@ -904,12 +1065,24 @@ def _is_acquired(r: Mapping[str, Any]) -> bool:
     ) != "failed"
 
 
+def _identified(factor: Any) -> bool:
+    """True for a factor that the fit identified: a mapping with a numeric ``factor``."""
+    if not isinstance(factor, Mapping) or "not_identified" in factor:
+        return False
+    value = factor.get("factor")
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
 def _is_hardware_scored(r: Mapping[str, Any]) -> bool:
+    """True for a hardware acquisition with a measured score.
+
+    A factor that the fit did not identify is no score.
+    """
     scored = (
         r.get("tvd_profile") is not None
-        or r.get("gates") is not None
-        or r.get("readout") is not None
         or r.get("held_out") is not None
+        or _identified(r.get("gates"))
+        or _identified(r.get("readout"))
     )
     return (
         _device_type(r) == "qpu"
@@ -920,12 +1093,35 @@ def _is_hardware_scored(r: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_permitted(r: Mapping[str, Any]) -> bool:
+    """True when ``publication_permitted`` is absent or true.
+
+    Open-license, bundled and early rows record no permission, so they are permitted. False,
+    ``"denied"``, ``"pending"`` and every other value block public credit.
+    """
+    value = r.get("publication_permitted")
+    return value is None or value is True
+
+
 def _is_qualified(r: Mapping[str, Any]) -> bool:
     return (
         _is_hardware_scored(r)
+        and _is_permitted(r)
         and r.get("interval_eligible") is True
         and r.get("scheduled_role") in _CREDIT_ROLES
     )
+
+
+def _interval_sides(r: Mapping[str, Any]) -> str | None:
+    """``two_sided`` when every identified factor has both bounds, ``one_sided`` when a factor
+    has only one bound, and None when the row has no interval."""
+    factors = [f for f in (r.get("gates"), r.get("readout")) if _identified(f)]
+    if not factors:
+        return None
+    sides = [(f.get("low") is not None) + (f.get("high") is not None) for f in factors]
+    if min(sides) == 0:
+        return None
+    return "two_sided" if min(sides) == 2 else "one_sided"
 
 
 def _is_class_c_hardware(r: Mapping[str, Any]) -> bool:
@@ -983,13 +1179,43 @@ def _tvd_cell(r: Mapping[str, Any]) -> str:
     return f"{prof:.4f} -> {fitted:.4f}"
 
 
+_BASELINES = {
+    "unchanged_calibration": "unchanged calibration",
+    "supplied_without_factors": "supplied profile without factors",
+}
+
+
 def _held_out_cell(r: Mapping[str, Any]) -> str:
+    """The held-out log gain, its baseline, the worst ideal-result error and the TVD.
+
+    A value that an older row did not record shows as unavailable. The cell never derives
+    a missing value from the TVD.
+    """
     if not _is_acquired(r):
         return "-"
     held = r.get("held_out")
     if not held:
-        return "not recorded" if r.get("fit_on") == "train" else "no held-out split"
-    return f"TVD {held['mean_tvd_profile']:.4f} -> {held['mean_tvd_fitted']:.4f}"
+        if r.get("fit_on") == "train":
+            return "unavailable (not recorded)"
+        return "unavailable (no held-out split)"
+    if "log_gain" not in held:
+        gain = "log gain unavailable (not recorded)"
+    elif held["log_gain"] is None:
+        gain = "log gain unavailable (a forecast gave a measured result probability 0)"
+    else:
+        gain = f"log gain {held['log_gain']:+.4f} nats/shot"
+    baseline = _BASELINES.get(str(held.get("baseline")), "an unrecorded baseline")
+    if "worst_ideal_error" not in held:
+        worst = "worst ideal-result error unavailable (not recorded)"
+    elif held["worst_ideal_error"] is None:
+        worst = "worst ideal-result error unavailable (no circuit with one ideal result)"
+    else:
+        worst = (
+            f"worst ideal-result error {held['worst_ideal_error']:.4f}"
+            f" on `{held.get('worst_ideal_circuit')}`"
+        )
+    tvd = f"TVD {held['mean_tvd_profile']:.4f} -> {held['mean_tvd_fitted']:.4f}"
+    return f"{gain} over {baseline}, {worst}, {tvd}"
 
 
 def _fit_cell(r: Mapping[str, Any]) -> str:

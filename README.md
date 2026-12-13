@@ -115,7 +115,7 @@ nv score ibm_fez@2025-02-26 run.counts.json
 
 [Counts format](docs/counts-format.md) describes the file.
 [Is my noise model any good?](docs/first-score.md) tests a fitted profile on held-out shots and circuits in five steps.
-The [offline workshop](docs/workshop.md) teaches the same test in two 15-minute exercises.
+The [offline workshop](docs/workshop.md) teaches the same test in 15 minutes, with two exercises.
 
 ## Coming from fake backends
 
@@ -223,7 +223,8 @@ NoiseVault pairs pinned multi-framework profiles with omission reports, evidence
 The [realism table](docs/realism/table.md) lists 8 early hardware runs on 3 IBM devices from 2026-11-09 to 2026-11-12.
 These rows are descriptive, because the runs have no recorded held-out score.
 The table tracks Count 1, the vendors with a hardware score, and Count 2, the vendors with an interval-qualified weekly row.
-Count 1 is 1 vendor and Count 2 is 0 vendors, and both grow as weekly rows qualify under [study/PLAN.md](study/PLAN.md).
+Count 1 is 1 vendor and Count 2 is 0 vendors.
+A weekly row enters Count 1 or Count 2 only when a hardware run meets the rules in [study/PLAN.md](study/PLAN.md).
 On 2026-11-12 on `ibm_fez`, the fitted gate factors were x0.94 and x1.04, yet both fits gave p below 0.01.
 A factor near 1 therefore does not prove that a calibration is accurate.
 Read [Limitations](docs/limitations.md#comparison-with-hardware) for cases a calibration model cannot forecast.
@@ -278,7 +279,7 @@ See [Measure a profile against hardware](docs/recipes.md#measure-a-profile-again
 | --- | --- |
 | [Find your question](docs/questions.md) | Common tasks and Qiskit 2.x migration examples |
 | [Is my noise model any good?](docs/first-score.md) | Held-out tests of a profile and of a fitted profile |
-| [Offline workshop](docs/workshop.md) | Two 15-minute exercises with a shot split and a circuit split |
+| [Offline workshop](docs/workshop.md) | A 15-minute workshop with two exercises, a shot split and a circuit split |
 | [Frameworks](docs/frameworks.md) | Qiskit, Cirq, PennyLane, and Stim exports and reports |
 | [Recipes](docs/recipes.md) | Pinning, drift, Mitiq, Stim QEC, custom devices, PennyLane, and hardware runs |
 | [History](docs/history.md) | Device calibration values over a date range as one table |

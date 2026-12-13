@@ -182,7 +182,11 @@ def test_ibm_sampler_v2_client_name_alone_proves_no_binding_or_layout() -> None:
     assert qual.split_valid is True
     assert qual.suppress_inference is False
     assert qual.interval_eligible is False
-    assert qual.ineligible_reasons == ("calibration_missing", "missing_executed_mapping")
+    assert qual.ineligible_reasons == (
+        "calibration_missing",
+        "unreconciled_attempt",
+        "missing_executed_mapping",
+    )
 
 
 @pytest.mark.parametrize(
@@ -207,7 +211,8 @@ def test_ibm_sampler_v2_with_explicit_binding_and_layout_evidence_qualifies(
     if layout == "executed_qubits":
         layout = {"executed_qubits": {c.name: list(c.qubits) for c in base.circuits}}
     assert isinstance(layout, dict)
-    counts = _hardware_counts(use_suite=True, client=IBM, options=evidence | layout)
+    options = evidence | layout | {"default_shots": 200}
+    counts = _hardware_counts(use_suite=True, client=IBM, options=options)
     qual = qualify_run(counts, factors_identified=True)
     assert qual.calibration_binding == "bound"
     assert qual.ineligible_reasons == ()
@@ -403,7 +408,11 @@ def test_independent_dimensions_do_not_conflate_evidence_class_with_binding_or_s
         use_suite=True,
         keep_held_out=1,
         client=IBM,
-        options={"calibration_check": {"recalibrated": True}, "executed_mapping_verified": True},
+        options={
+            "calibration_check": {"recalibrated": True},
+            "executed_mapping_verified": True,
+            "default_shots": 200,
+        },
     )
     qual = qualify_run(counts, min_held_out=2, factors_identified=False)
     assert qual.evidence_class == "A"
@@ -604,6 +613,8 @@ def test_generic_class_b_run_path_still_validates_off_braket() -> None:
         "result_schema": "braket.task_result.gate_model_task_result.1",
         "calibration_binding": "bound",
         "probabilities": {"by_circuit": by_circuit},
+        "requested_shots": 200,
+        "executed_qubits": {c.name: list(c.qubits) for c in base.circuits},
     }
     counts = _with_options(base, options)
     qual = qualify_run(counts, attestation=_valid_attestation(), factors_identified=True)
@@ -637,7 +648,11 @@ def test_entry_probabilities_that_contradict_the_run_copy_fail_validation() -> N
 
 
 def _eligible_ibm(**kwargs: Any) -> MeasuredCounts:
-    options = {"calibration_binding": "bound", "executed_mapping_verified": True}
+    options = {
+        "calibration_binding": "bound",
+        "executed_mapping_verified": True,
+        "default_shots": 200,
+    }
     return _hardware_counts(use_suite=True, client=IBM, options=options | kwargs)
 
 
@@ -737,9 +752,19 @@ def test_attempt_that_names_these_counts_reconciles() -> None:
         (189, {"shots": 200}, True),
         (190, {"shots": 200}, False),
         (190, {"requested_shots": 200, "shots": 190}, False),
-        (190, {"requested_shots": 190, "default_shots": 201}, True),
+        (190, {"requested_shots": 190, "default_shots": 201}, False),
+        (190, {"default_shots": 201}, True),
     ],
-    ids=["400_of_1250", "1187_of_1250", "1188_of_1250", "189_of_200", "190_of_200", "both", "any"],
+    ids=[
+        "400_of_1250",
+        "1187_of_1250",
+        "1188_of_1250",
+        "189_of_200",
+        "190_of_200",
+        "both",
+        "requested_shots_first",
+        "default_only",
+    ],
 )
 def test_shot_compliance_is_exact_over_every_recorded_request(
     shots: int, options: dict[str, Any], short: bool
@@ -881,3 +906,367 @@ def test_more_restrictive_never_lets_a_supplied_qualification_upgrade() -> None:
 
     simulated = replace(good, device_type="simulator")
     assert more_restrictive(simulated, good).device_type == "qpu"
+
+
+def _ibm_with(options: dict[str, Any], *, shots: int = 200) -> MeasuredCounts:
+    evidence = {"calibration_binding": "bound", "executed_mapping_verified": True}
+    return _hardware_counts(use_suite=True, client=IBM, shots=shots, options=evidence | options)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"default_shots": None},
+        {"default_shots": 0},
+        {"default_shots": -200},
+        {"default_shots": 200.0},
+        {"default_shots": "200"},
+        {"default_shots": True},
+        {"requested_shots": {"not_a_suite_circuit": 200}},
+    ],
+    ids=["missing", "null", "zero", "negative", "float", "string", "bool", "unrelated_map"],
+)
+def test_hardware_without_a_usable_positive_integer_request_is_unreconciled(
+    options: dict[str, Any],
+) -> None:
+    qual = qualify_run(_ibm_with(options), factors_identified=True)
+    assert "unreconciled_attempt" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+def test_a_request_for_some_circuits_only_leaves_the_others_unreconciled() -> None:
+    base = _ibm_with({"default_shots": 200})
+    first = base.circuits[0].name
+    qual = qualify_run(_ibm_with({"requested_shots": {first: 200}}), factors_identified=True)
+    assert "unreconciled_attempt" in qual.ineligible_reasons
+
+
+def test_unexplained_extra_shots_are_unreconciled_unless_a_note_explains_them() -> None:
+    qual = qualify_run(_ibm_with({"default_shots": 200}, shots=400), factors_identified=True)
+    assert "unreconciled_attempt" in qual.ineligible_reasons
+    assert "shot_shortfall" not in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+    note = {"default_shots": 200, "shot_reconciliation": "provider ran a second batch"}
+    qual = qualify_run(_ibm_with(note, shots=400), factors_identified=True)
+    assert qual.ineligible_reasons == ()
+
+
+def test_a_valid_per_circuit_override_replaces_the_default_request() -> None:
+    names = [c.name for c in _ibm_with({}).circuits]
+    override = {"default_shots": 1250, "requested_shots": dict.fromkeys(names, 400)}
+    qual = qualify_run(_ibm_with(override, shots=400), factors_identified=True)
+    assert qual.ineligible_reasons == ()
+    assert qual.interval_eligible is True
+
+    qual = qualify_run(_ibm_with({"default_shots": 1250}, shots=400), factors_identified=True)
+    assert "shot_shortfall" in qual.ineligible_reasons
+
+
+def test_an_entry_request_has_precedence_over_the_run_request() -> None:
+    base = _ibm_with({"default_shots": 200})
+    entries = [{"name": c.name, "requested_shots": 200} for c in base.circuits]
+    options = dict(base.execution.options) | {"default_shots": 1250, "entries": entries}
+    qual = qualify_run(_with_options(base, options), factors_identified=True)
+    assert "shot_shortfall" not in qual.ineligible_reasons
+    assert "unreconciled_attempt" not in qual.ineligible_reasons
+
+
+def _garnet_program_set(
+    options: dict[str, Any] | None = None,
+    entry: dict[str, Any] | None = None,
+) -> MeasuredCounts:
+    base = _hardware_counts(use_suite=True, shots=200)
+    entries = [
+        {
+            "name": c.name,
+            "count_origin": "per_shot",
+            "flags": {"measurements_from_device": True},
+            "executed_qubits": list(c.qubits),
+            "mitigation": "off",
+        }
+        | (entry or {})
+        for c in base.circuits
+    ]
+    data = base.to_dict()
+    data["execution"]["options"] = {
+        "device": "arn:aws:braket:eu-north-1::device/qpu/iqm/Garnet",
+        "program_set": True,
+        "mitigation": "off",
+        "pre_capture_sha256": "abc",
+        "post_capture_sha256": "abc",
+        "entries": entries,
+    } | (options or {})
+    return MeasuredCounts.model_validate(data)
+
+
+def test_the_provider_total_counts_when_it_is_below_the_histogram_total() -> None:
+    control = qualify_run(
+        _garnet_program_set({"shots": 200, "acquired_shots": 200}), factors_identified=True
+    )
+    assert control.ineligible_reasons == ()
+    assert control.interval_eligible is True
+
+    qual = qualify_run(
+        _garnet_program_set({"shots": 200, "acquired_shots": 100}), factors_identified=True
+    )
+    assert "shot_shortfall" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+@pytest.mark.parametrize("acquired", [None, -1, 200.0, "200"], ids=["null", "neg", "float", "str"])
+def test_a_malformed_provider_total_is_unreconciled(acquired: Any) -> None:
+    qual = qualify_run(
+        _garnet_program_set({"shots": 200, "acquired_shots": acquired}), factors_identified=True
+    )
+    assert "unreconciled_attempt" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+def test_a_provider_total_above_the_request_is_unreconciled() -> None:
+    qual = qualify_run(
+        _garnet_program_set({"shots": 200}, entry={"acquired_shots": 250}),
+        factors_identified=True,
+    )
+    assert "unreconciled_attempt" in qual.ineligible_reasons
+
+
+@pytest.mark.parametrize(
+    ("signals", "binding"),
+    [
+        ({"marked": True}, "inconclusive"),
+        ({"calibration_fallback": True}, "inconclusive"),
+        ({"marked": True, "calibration_fallback": True}, "inconclusive"),
+        ({"calibration_check": {"changed": True}}, "transition"),
+        ({"calibration_check": {"recalibrated": True}}, "transition"),
+        ({"calibration_check": {"status": "transition"}}, "transition"),
+        ({"pre_capture_sha256": "abc", "post_capture_sha256": "def"}, "transition"),
+        ({"pre_capture_sha256": "abc"}, "inconclusive"),
+        ({"pre_capture_sha256": ""}, "missing"),
+        ({"execution_calibration_bound": False}, "inconclusive"),
+    ],
+    ids=[
+        "marked",
+        "fallback",
+        "marked_fallback",
+        "changed",
+        "recalibrated",
+        "status_transition",
+        "captures_differ",
+        "pre_only",
+        "pre_empty",
+        "execution_unbound",
+    ],
+)
+def test_explicit_bound_never_hides_a_contradicting_calibration_signal(
+    signals: dict[str, Any], binding: str
+) -> None:
+    qual = qualify_run(_ibm_with({"default_shots": 200} | signals), factors_identified=True)
+    assert qual.calibration_binding == binding
+    assert f"calibration_{binding}" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+@pytest.mark.parametrize(
+    "signals",
+    [
+        {"unconfirmed": ["readout"]},
+        {"failed": ["readout"]},
+        {"entries": [{"status": "cancelled"}]},
+        {"entries": [{"status": "failed"}]},
+        {"entries": [{"status": "partial"}]},
+    ],
+    ids=["unconfirmed", "failed", "cancelled_entry", "failed_entry", "partial_entry"],
+)
+def test_explicit_complete_never_hides_a_contradicting_completion_signal(
+    signals: dict[str, Any],
+) -> None:
+    base = _ibm_with({"default_shots": 200, "completion": "complete"})
+    options = dict(base.execution.options) | signals
+    if "entries" in signals:
+        status = signals["entries"][0]["status"]
+        options["entries"] = [{"name": c.name} for c in base.circuits]
+        options["entries"][0]["status"] = status
+    qual = qualify_run(_with_options(base, options), factors_identified=True)
+    assert qual.completion == "partial"
+    assert "incomplete_run" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+def test_an_unknown_hardware_route_needs_verified_executed_qubits() -> None:
+    evidence = {"count_origin": "per_shot", "calibration_binding": "bound", "default_shots": 200}
+    base = _hardware_counts(use_suite=True, client="custom-runner 0.1", options=evidence)
+    qual = qualify_run(base, factors_identified=True)
+    assert qual.route == "unknown"
+    assert "missing_executed_mapping" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+    verified = _with_options(base, evidence | {"executed_mapping_verified": True})
+    assert "missing_executed_mapping" in qualify_run(verified).ineligible_reasons
+
+    executed = {c.name: list(c.qubits) for c in base.circuits}
+    mapped = _with_options(base, evidence | {"executed_qubits": executed})
+    qual = qualify_run(mapped, factors_identified=True)
+    assert qual.ineligible_reasons == ()
+    assert qual.interval_eligible is True
+
+
+@pytest.mark.parametrize(
+    ("attempt", "reason", "binding"),
+    [
+        ({"mapping_mismatches": ["readout"]}, "missing_executed_mapping", "bound"),
+        ({"mapping_mismatch": True}, "missing_executed_mapping", "bound"),
+        ({"executed_mapping_verified": False}, "missing_executed_mapping", "bound"),
+        ({"calibration_binding": "transition"}, "calibration_transition", "transition"),
+        ({"calibration_binding": "inconclusive"}, "calibration_inconclusive", "inconclusive"),
+        ({"calibration_binding": "missing"}, "calibration_missing", "missing"),
+        ({"calibration_transition": True}, "calibration_transition", "transition"),
+        ({"marked": True}, "calibration_inconclusive", "inconclusive"),
+        ({"manifest_sha256": "b" * 64}, "contradictory_attempt", "bound"),
+        ({"slot_id": "slot-b"}, "contradictory_attempt", "bound"),
+        ({"scheduled_role": "scheduled"}, "contradictory_attempt", "bound"),
+        ({"ineligible_reasons": ["contradictory_attempt"]}, "contradictory_attempt", "bound"),
+        ({"ineligible_reasons": ["shot_shortfall"]}, "shot_shortfall", "bound"),
+    ],
+    ids=[
+        "mapping_mismatches",
+        "mapping_mismatch",
+        "mapping_unverified",
+        "transition",
+        "inconclusive",
+        "missing",
+        "calibration_transition",
+        "marked",
+        "manifest",
+        "slot",
+        "role",
+        "carried_contradiction",
+        "carried_reason",
+    ],
+)
+def test_every_attempt_field_is_reconciled_with_the_counts(
+    attempt: dict[str, Any], reason: str, binding: str
+) -> None:
+    counts = _ibm_with(
+        {
+            "default_shots": 200,
+            "manifest_sha256": "a" * 64,
+            "slot_id": "slot-a",
+            "scheduled_role": "trial",
+        }
+    )
+    control = {"status": "collected", "manifest_sha256": "a" * 64, "slot_id": "slot-a"}
+    assert qualify_run(counts, factors_identified=True, attempt=control).interval_eligible
+    qual = qualify_run(counts, factors_identified=True, attempt=control | attempt)
+    assert reason in qual.ineligible_reasons
+    assert qual.calibration_binding == binding
+    assert qual.interval_eligible is False
+
+
+def test_reasons_from_before_the_counts_existed_do_not_carry_over() -> None:
+    counts = _ibm_with({"default_shots": 200})
+    attempt = {"status": "collected", "ineligible_reasons": ["no_counts", "fit_not_run", "x"]}
+    assert qualify_run(counts, factors_identified=True, attempt=attempt).ineligible_reasons == ()
+
+
+def _with_secondary_vectors(counts: MeasuredCounts, **entry: Any) -> MeasuredCounts:
+    options = dict(counts.execution.options)
+    by_name = {c.name: c for c in counts.circuits}
+    entries = []
+    for item in options["entries"]:
+        c = by_name[item["name"]]
+        entries.append(
+            dict(item) | {"probabilities": {k: v / c.shots for k, v in c.counts.items()}} | entry
+        )
+    return _with_options(counts, options | {"entries": entries, "shots": 200})
+
+
+@pytest.mark.parametrize(
+    ("program_set", "flags"),
+    [
+        (True, {"measurements_from_device": True}),
+        (False, {"measurements_copied_from_device": True}),
+        (False, {"measurement_counts_copied_from_device": True}),
+    ],
+    ids=["program_set", "single_task_measurements", "single_task_counts"],
+)
+def test_corroborated_per_shot_measurements_keep_class_a_beside_secondary_vectors(
+    program_set: bool, flags: dict[str, Any]
+) -> None:
+    base = _garnet_program_set({"program_set": program_set}, entry={"flags": flags})
+    counts = _with_secondary_vectors(base)
+    qual = qualify_run(counts, factors_identified=True)
+    assert qual.route == ("braket_program_set" if program_set else "braket_single_task")
+    assert qual.evidence_class == "A"
+    assert qual.ineligible_reasons == ()
+    assert qual.interval_eligible is True
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {},
+        {"measurements_from_device": None},
+        {"measurements_copied_from_device": True},
+    ],
+    ids=["no_flags", "null_flag", "single_task_flag_on_program_set"],
+)
+def test_a_bare_per_shot_label_beside_a_probability_vector_stays_class_c(
+    flags: dict[str, Any],
+) -> None:
+    counts = _with_secondary_vectors(_garnet_program_set(entry={"flags": flags}))
+    qual = qualify_run(counts, factors_identified=True)
+    assert qual.evidence_class == "C"
+    assert "class_b_unsupported_for_route" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+def test_any_reconstructed_entry_or_reconstruction_block_stays_class_c() -> None:
+    counts = _with_secondary_vectors(_garnet_program_set())
+    options = dict(counts.execution.options)
+    entries = [dict(e) for e in options["entries"]]
+    entries[0]["count_origin"] = "probabilities"
+    mixed = qualify_run(_with_options(counts, options | {"entries": entries}))
+    assert mixed.evidence_class == "C"
+    assert "class_b_unsupported_for_route" in mixed.ineligible_reasons
+
+    block = {"source": "the device gave probabilities, and Braket computed the counts from them"}
+    stated = qualify_run(_with_options(counts, options | {"probabilities": block}))
+    assert stated.evidence_class == "C"
+    assert "class_b_unsupported_for_route" in stated.ineligible_reasons
+
+    secondary = qualify_run(
+        _with_options(counts, options | {"probabilities": {"retained": True}}),
+        factors_identified=True,
+    )
+    assert secondary.evidence_class == "A"
+    assert secondary.interval_eligible is True
+
+
+def test_partial_corroborated_entries_with_run_level_probabilities_stay_class_c() -> None:
+    counts = _with_secondary_vectors(_garnet_program_set())
+    options = dict(counts.execution.options)
+    partial = _with_options(
+        counts,
+        options | {"entries": [options["entries"][0]], "probabilities": {"retained": True}},
+    )
+    qual = qualify_run(partial, factors_identified=True)
+    assert qual.evidence_class == "C"
+    assert "class_b_unsupported_for_route" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+def test_unexplained_deficit_between_provider_acquired_shots_and_histogram_is_unreconciled() -> (
+    None
+):
+    counts = _garnet_program_set()
+    options = dict(counts.execution.options)
+    # Histogram has 200 shots while provider reports 205 acquired shots (mismatched).
+    entries = [
+        dict(e) | {"requested_shots": 205, "acquired_shots": 205} for e in options["entries"]
+    ]
+    mismatched = _with_options(counts, options | {"entries": entries, "shots": 205})
+    qual = qualify_run(mismatched, factors_identified=True)
+    assert "unreconciled_attempt" in qual.ineligible_reasons
+    assert qual.interval_eligible is False

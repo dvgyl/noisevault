@@ -77,12 +77,19 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
 from itertools import product
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
 
 from . import check, wide
-from .counts import PlannedCircuit, _delay_disabled, _duration, plan
+from .counts import (
+    MeasuredCounts,
+    PlannedCircuit,
+    _delay_disabled,
+    _duration,
+    counts_lineage,
+    plan,
+)
 from .errors import LayoutError, NoiseVaultError
 from .layout import suggest_layout
 from .reference import Op, probabilities
@@ -272,6 +279,24 @@ def train_names(names: Sequence[str]) -> list[str] | None:
     if not any(name.startswith(_ONLY_IN_SUITE) for name in names):
         return None
     return [name for name in names if role(name) == "train"]
+
+
+def circuit_roles(counts: MeasuredCounts) -> dict[str, Role] | None:
+    """The role of each circuit of a run of ``suite``, by name, or None for a run of ``plan``.
+
+    A run is a suite run when its names hold a circuit that only ``suite`` makes, or when its
+    lineage records ``"suite": true`` or ``"circuit_roles"``. The lineage of
+    :meth:`MeasuredCounts.select` and :meth:`MeasuredCounts.split` records both, so a selection
+    of test circuits stays a suite run. A recorded role has priority over the role of the name.
+    """
+    lineage = counts_lineage(counts) or {}
+    recorded = lineage.get("circuit_roles")
+    recorded = recorded if isinstance(recorded, Mapping) else {}
+    names = [c.name for c in counts.circuits]
+    if not (recorded or lineage.get("suite") is True or train_names(names) is not None):
+        return None
+    roles = get_args(Role)
+    return {name: recorded[name] if recorded.get(name) in roles else role(name) for name in names}
 
 
 def ideal_result(circuit: PlannedCircuit) -> str:

@@ -18,7 +18,11 @@
    "ibm_fez": {
     "attempted": 4,
     "acquired": 4,
+    "scored": 4,
+    "permitted": 4,
     "qualified": 0,
+    "two_sided": 0,
+    "one_sided": 0,
     "spare": 0,
     "distinct_dates": 2,
     "distinct_runs": 4
@@ -26,7 +30,11 @@
    "ibm_kingston": {
     "attempted": 2,
     "acquired": 2,
+    "scored": 2,
+    "permitted": 2,
     "qualified": 0,
+    "two_sided": 0,
+    "one_sided": 0,
     "spare": 0,
     "distinct_dates": 1,
     "distinct_runs": 2
@@ -34,7 +42,11 @@
    "ibm_marrakesh": {
     "attempted": 2,
     "acquired": 2,
+    "scored": 2,
+    "permitted": 2,
     "qualified": 0,
+    "two_sided": 0,
+    "one_sided": 0,
     "spare": 0,
     "distinct_dates": 1,
     "distinct_runs": 2

@@ -12,7 +12,9 @@ name: IBM campaign
 # Repository variables:
 #   IBM_CAMPAIGN_DEVICES      the devices (default: ibm_kingston ibm_fez ibm_marrakesh)
 #   IBM_CAMPAIGN_REF          the revision of the campaign code: realism-study-v1 (default), or
-#                             the full 40-character SHA of a reviewed commit
+#                             the full 40-character SHA of a reviewed commit. Weeks 1 to 8 run
+#                             only realism-study-v1. Weeks 9 to 12 submit only with a reviewed
+#                             follow-up commit and only on FOLLOWUP_DEVICES
 #   IBM_CAMPAIGN_RESTORE_RUN  the id of the run whose archive to restore, when newer runs saved
 #                             no archive and the owner checked that they submitted no job
 #   IBM_CAMPAIGN_START_EMPTY  true to start an empty campaign folder when no archive exists
@@ -62,8 +64,15 @@ env:
   ARCHIVE: campaign.tar.gz.enc
   FROZEN_REF: realism-study-v1
   FROZEN_SHA: a15d6a1750a34fe7cb12f4aeed41157f5487a036
-  # The campaign submits no new job after the ISO week that starts on this day (week 12).
+  # The calendar of the study. Weeks 1 to 8 are the registered weeks: they run only the frozen
+  # revision on the registered devices. Weeks 9 to 12 are the follow-up weeks: they submit only
+  # with a reviewed follow-up revision on the follow-up devices. The campaign submits no new job
+  # after the ISO week that starts on LAST_SUBMISSION_WEEK (week 12).
+  FIRST_WEEK: "2026-11-16"
+  FOLLOWUP_START_WEEK: "2027-01-11"
   LAST_SUBMISSION_WEEK: "2027-02-01"
+  REGISTERED_DEVICES: ibm_kingston ibm_fez ibm_marrakesh
+  FOLLOWUP_DEVICES: ibm_kingston ibm_fez
 
 jobs:
   gate:
@@ -79,35 +88,78 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           CAMPAIGN_REF: ${{ vars.IBM_CAMPAIGN_REF || 'realism-study-v1' }}
         run: |
-          if [ "$CAMPAIGN_REF" = "$FROZEN_REF" ]; then
-            sha="$FROZEN_SHA"
-          elif [[ "$CAMPAIGN_REF" =~ ^[0-9a-f]{40}$ ]]; then
-            sha="$CAMPAIGN_REF"
-          else
-            echo "::error title=IBM campaign stopped::IBM_CAMPAIGN_REF must be $FROZEN_REF or the full 40-character SHA of a reviewed commit."
-            exit 1
-          fi
-          if [ -z "$IBM_QUANTUM_TOKEN" ]; then
-            message="The repository has no secret IBM_QUANTUM_TOKEN, so the IBM campaign did not run. To add the secret, follow \"Run the weekly IBM campaign\" in docs/recipes.md."
-          elif [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]; then
-            message="The IBM campaign runs only on $DEFAULT_BRANCH, so that every run continues the same campaign folder. Start it on $DEFAULT_BRANCH."
-          else
-            {
-              echo "run=true"
-              echo "ref=$CAMPAIGN_REF"
-              echo "sha=$sha"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "::notice title=IBM campaign skipped::$message"
-          echo "$message" >> "$GITHUB_STEP_SUMMARY"
-          echo "run=false" >> "$GITHUB_OUTPUT"
+          python3 -I - <<'PY'
+          import os
+          import re
+          import sys
+          from datetime import date, datetime, timedelta, timezone
+
+
+          def monday(day):
+              return day - timedelta(days=day.weekday())
+
+
+          def revision(ref, today, env):
+              """The commit that this run may check out, and the reason that stops the run, or None.
+
+              Weeks 1 to 8 run only the frozen revision. A follow-up commit is possible from week 9.
+              The check before submission decides whether week 9 to 12 may submit."""
+              if ref == env["FROZEN_REF"]:
+                  sha = env["FROZEN_SHA"]
+              elif re.fullmatch(r"[0-9a-f]{40}", ref):
+                  sha = ref
+              else:
+                  return None, (
+                      f"IBM_CAMPAIGN_REF must be {env['FROZEN_REF']} or the full 40-character SHA of"
+                      " a reviewed commit."
+                  )
+              if monday(today) < date.fromisoformat(env["FOLLOWUP_START_WEEK"]) and sha != env["FROZEN_SHA"]:
+                  return None, (
+                      f"Weeks 1 to 8 run only the registered revision {env['FROZEN_REF']}. Clear"
+                      " IBM_CAMPAIGN_REF, or set it to a follow-up commit from week 9."
+                  )
+              return sha, None
+
+
+          def main():
+              env = os.environ
+              sha, stop = revision(env["CAMPAIGN_REF"], datetime.now(timezone.utc).date(), env)
+              if stop is not None:
+                  print(f"::error title=IBM campaign stopped::{stop}")
+                  return 1
+              if not env.get("IBM_QUANTUM_TOKEN"):
+                  message = (
+                      "The repository has no secret IBM_QUANTUM_TOKEN, so the IBM campaign did not"
+                      ' run. To add the secret, follow "Run the weekly IBM campaign" in docs/recipes.md.'
+                  )
+              elif env.get("GITHUB_REF_NAME") != env["DEFAULT_BRANCH"]:
+                  branch = env["DEFAULT_BRANCH"]
+                  message = (
+                      f"The IBM campaign runs only on {branch}, so that every run continues the same"
+                      f" campaign folder. Start it on {branch}."
+                  )
+              else:
+                  with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                      out.write(f"run=true\nref={env['CAMPAIGN_REF']}\nsha={sha}\n")
+                  return 0
+              print(f"::notice title=IBM campaign skipped::{message}")
+              with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(message + "\n")
+              with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("run=false\n")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
 
   campaign:
     needs: gate
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    # 300 minutes to submit and 25 minutes to collect leave 20 minutes for the other steps.
+    timeout-minutes: 345
     # The IBM secrets are in the env of only the steps that use the account or the archive.
     env:
       DEVICES: ${{ inputs.devices || vars.IBM_CAMPAIGN_DEVICES || 'ibm_kingston ibm_fez ibm_marrakesh' }}
@@ -206,12 +258,16 @@ jobs:
 
 
           def may_have_submitted(jobs):
-              for job in jobs:
-                  if job.get("name") != "campaign" or job.get("conclusion") == "skipped":
+              """False only when the jobs prove that no campaign job reached the submission step.
+              A list with no campaign job, or a campaign job with no steps, proves nothing."""
+              campaign = [job for job in jobs or [] if job.get("name") == "campaign"]
+              if not campaign:
+                  return True
+              for job in campaign:
+                  if job.get("conclusion") == "skipped":
                       continue
-                  steps = job.get("steps") or []
-                  named = [s for s in steps if s.get("name") == SUBMIT_STEP]
-                  if any(s.get("conclusion") != "skipped" for s in named) or (steps and not named):
+                  named = [s for s in job.get("steps") or [] if s.get("name") == SUBMIT_STEP]
+                  if not named or any(s.get("conclusion") != "skipped" for s in named):
                       return True
               return False
 
@@ -307,9 +363,11 @@ jobs:
 
 
           def restore(api, artifact, target, archive_name):
-              data = api.download(artifact["id"])
               digest = artifact.get("digest")
-              if digest and digest != "sha256:" + hashlib.sha256(data).hexdigest():
+              if not isinstance(digest, str) or not digest.startswith("sha256:"):
+                  raise Blocked(f"artifact {artifact['id']} has no SHA-256 digest to verify")
+              data = api.download(artifact["id"])
+              if digest != "sha256:" + hashlib.sha256(data).hexdigest():
                   raise Blocked(f"artifact {artifact['id']} does not match its digest")
               try:
                   with zipfile.ZipFile(io.BytesIO(data)) as bundle:
@@ -377,11 +435,18 @@ jobs:
               except NoArchive as exc:
                   if os.environ.get("START_EMPTY") == "true":
                       print("No earlier campaign archive, so the campaign folder starts empty.")
-                      return 0
+                      return state("start_empty")
                   return blocked(f"{exc}. To start an empty campaign folder, set the repository variable IBM_CAMPAIGN_START_EMPTY to true")
               except Blocked as exc:
                   return blocked(str(exc))
               print(f"Restored the campaign folder that run {run_id} (attempt {attempt}) saved.")
+              return state("restored")
+
+
+          def state(found):
+              """Tell the check before submission how the campaign folder came to be."""
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"state={found}\n")
               return 0
 
 
@@ -394,12 +459,17 @@ jobs:
               sys.exit(main())
           PY
 
-      # A usage file with no counts and no job file is a submission with no known outcome: IBM
-      # may have accepted the job. The frozen code would submit that chain again. So this check,
-      # which is not in the frozen code, turns the run into collection only. It also does so after
-      # the last submission week. The check names no device, job or file in the public log.
+      # A submission with no known outcome blocks every new job of the run: IBM may have
+      # accepted the job, and the frozen code would submit that chain again. A known outcome is
+      # counts, a whole job file with a job id that IBM confirmed, or a terminal disposition in
+      # the usage file. So this check, which is not in the frozen code, turns the run into
+      # collection only. It also does so when the campaign folder has no proven origin, when the
+      # revision or the devices do not fit the week of the study, and after the last submission
+      # week. The check names no device, job or file in the public log.
       - name: Check the campaign folder before any submission
         id: preflight
+        env:
+          RESTORE_STATE: ${{ steps.restore.outputs.state }}
         run: |
           python -I - <<'PY'
           import json
@@ -410,10 +480,42 @@ jobs:
           from pathlib import Path
 
           DEVICE = re.compile(r"[a-z][a-z0-9_]*")
+          SHA = re.compile(r"[0-9a-f]{40}")
+          KINDS = ("best", "median", "best-deep", "median-deep", "best-trial", "median-trial")
+          # The terminal dispositions that scripts/ibm_campaign.py writes: the owner found no job
+          # in the IBM account, or IBM cannot have accepted the job. Any other value is unknown.
+          TERMINAL = ("no job in the IBM account", "not submitted")
+          # The states of the campaign folder that the restore step proves.
+          ORIGINS = ("restored", "start_empty")
+          MESSAGES = {
+              "unresolved": "An earlier submission has no known outcome, so this run submits"
+              " nothing and only collects known jobs. Reconcile the campaign folder before the"
+              " next submission.",
+              "restore_unverified": "The restore step did not prove the origin of the campaign"
+              " folder, so this run submits nothing.",
+              "unregistered_revision": "Weeks 1 to 8 submit only with the registered revision,"
+              " so this run submits nothing.",
+              "unregistered_device": "Weeks 1 to 8 submit only on the registered devices, so this"
+              " run submits nothing.",
+              "followup_transition_incomplete": "Weeks 9 to 12 submit only with a reviewed"
+              " follow-up revision and only on the follow-up devices, so this run only collects"
+              " known jobs. Set IBM_CAMPAIGN_REF and IBM_CAMPAIGN_DEVICES for the follow-up.",
+          }
 
 
           def monday(day):
               return day - timedelta(days=day.weekday())
+
+
+          def schedule(env):
+              """The calendar and the frozen revision of the study, from the workflow env."""
+              return {
+                  "frozen_sha": env["FROZEN_SHA"],
+                  "followup_start": date.fromisoformat(env["FOLLOWUP_START_WEEK"]),
+                  "last_week": date.fromisoformat(env["LAST_SUBMISSION_WEEK"]),
+                  "registered_devices": tuple(env["REGISTERED_DEVICES"].split()),
+                  "followup_devices": tuple(env["FOLLOWUP_DEVICES"].split()),
+              }
 
 
           def weeks(root):
@@ -434,48 +536,116 @@ jobs:
               return [p for p in week.glob(f"*{suffix}") if not p.name.startswith("._")]
 
 
+          def confirmed_id(path):
+              """The job id of a whole job file that IBM confirmed, or None.
+
+              A job file is JSON lines: the plan, then the job id, or a mark that IBM did not
+              confirm the job. A line that is not a JSON object, an empty or padded job id and a
+              mark of no confirmation all give None."""
+              try:
+                  lines = path.read_bytes().splitlines()
+              except OSError:
+                  return None
+              record = {}
+              for line in lines:
+                  try:
+                      entry = json.loads(line)
+                  except ValueError:
+                      return None
+                  if not isinstance(entry, dict):
+                      return None
+                  record.update(entry)
+              job_id = record.get("job_id")
+              if "unconfirmed" in record or not isinstance(job_id, str) or not job_id.strip():
+                  return None
+              return job_id if job_id == job_id.strip() else None
+
+
+          def known_job(path):
+              """True for a job file of a known chain whose name and content agree on a confirmed
+              job: <chain>.job.json, or the copy <chain>.<job id>.job.json."""
+              kind, _, copy = path.name.removesuffix(".job.json").partition(".")
+              job_id = confirmed_id(path)
+              return kind in KINDS and job_id is not None and copy in ("", job_id)
+
+
+          def chain_jobs(week, kind):
+              return [p for p in files(week, ".job.json") if p.name.removesuffix(".job.json").partition(".")[0] == kind]
+
+
           def unresolved(week, kind):
-              """A usage file with no counts, no job file and no recorded outcome."""
+              """True when the chain may have a job with no known outcome: a usage file with no
+              counts, no confirmed job file and no terminal disposition."""
               if any((week / f"{kind}{s}").exists() for s in (".counts.json", ".counts.json.gz")):
                   return False
-              if any(p.name.startswith(f"{kind}.") for p in files(week, ".job.json")):
+              if any(known_job(p) for p in chain_jobs(week, kind)):
                   return False
               try:
                   record = json.loads((week / f"{kind}.usage.json").read_text(encoding="utf-8"))
               except (OSError, ValueError):
                   return True
-              return not isinstance(record, dict) or "disposition" not in record
+              return not isinstance(record, dict) or record.get("disposition") not in TERMINAL
 
 
-          def check(root, devices, circuits, today, last_week):
+          def has_files(root):
+              return root.is_dir() and any(not p.name.startswith("._") for p in root.iterdir())
+
+
+          def check(root, devices, circuits, today, plan, sha, origin):
               """The mode of this run (submit or collect), the devices to collect without
-              submitting, and the reason that blocks submission, or None."""
+              submitting, and the reason that blocks submission, or None.
+
+              ``plan`` is the calendar of ``schedule``, ``sha`` the revision of the checkout and
+              ``origin`` the state that the restore step proved for the campaign folder."""
               waiting, blocked = set(), None
+              if origin not in ORIGINS or (origin == "restored" and not has_files(root)):
+                  blocked = "restore_unverified"
               for device, week in weeks(root):
-                  if files(week, ".job.json"):
+                  jobs = files(week, ".job.json")
+                  if jobs:
                       waiting.add(device)
+                  if not all(known_job(p) for p in jobs):
+                      blocked = blocked or "unresolved"
                   for usage in files(week, ".usage.json"):
                       if unresolved(week, usage.name.removesuffix(".usage.json")):
-                          blocked = "unresolved"
-              if blocked is None and circuits != "collect" and monday(today) <= monday(last_week):
+                          blocked = blocked or "unresolved"
+              week = monday(today)
+              registered = week < monday(plan["followup_start"])
+              if blocked is None and registered and sha != plan["frozen_sha"]:
+                  blocked = "unregistered_revision"
+              submitting = circuits != "collect" and week <= monday(plan["last_week"])
+              if blocked is None and submitting and registered:
+                  if not devices or not set(devices) <= set(plan["registered_devices"]):
+                      blocked = "unregistered_device"
+              elif blocked is None and submitting:
+                  if (
+                      sha == plan["frozen_sha"]
+                      or not SHA.fullmatch(sha or "")
+                      or not devices
+                      or not set(devices) <= set(plan["followup_devices"])
+                  ):
+                      blocked = "followup_transition_incomplete"
+              if blocked is None and submitting:
                   return "submit", sorted(waiting - set(devices)), None
               return "collect", sorted(waiting), blocked
 
 
           def main():
-              today = datetime.now(UTC).date()
-              last_week = date.fromisoformat(os.environ["LAST_SUBMISSION_WEEK"])
+              env = os.environ
+              plan = schedule(env)
               mode, collect, blocked = check(
-                  Path("campaign"), os.environ["DEVICES"].split(), os.environ["CIRCUITS"], today, last_week
+                  Path("campaign"),
+                  env["DEVICES"].split(),
+                  env["CIRCUITS"],
+                  datetime.now(UTC).date(),
+                  plan,
+                  env.get("EXPECTED_SHA", ""),
+                  env.get("RESTORE_STATE", ""),
               )
               if blocked:
-                  print(
-                      "::error title=IBM campaign blocked::An earlier submission has no known outcome,"
-                      " so this run submits nothing and only collects known jobs. Reconcile the"
-                      " campaign folder before the next submission."
-                  )
-              elif mode == "collect" and os.environ["CIRCUITS"] != "collect":
-                  print(f"::notice title=IBM campaign::No new jobs after the week of {monday(last_week)}. This run only collects known jobs.")
+                  print(f"::error title=IBM campaign blocked::{MESSAGES[blocked]}")
+              elif mode == "collect" and env["CIRCUITS"] != "collect":
+                  print(f"::notice title=IBM campaign::No new jobs after the week of {monday(plan['last_week'])}. This run only collects known jobs.")
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
                   out.write(f"mode={mode}\ncollect={' '.join(collect)}\nblocked={blocked or ''}\n")
               return 0

@@ -13,21 +13,23 @@ At the end you can do four things.
 
 ## Before the session
 
-Install the core package in a new virtual environment with Python 3.11 to 3.14.
+Install NoiseVault from a checkout of this repository, in a new virtual environment with Python 3.11 to 3.14.
 The install needs the network, so do it before the session.
 
 ```bash
-pip install noisevault
+git clone https://github.com/dvgyl/noisevault.git
+cd noisevault
+pip install .
+cd examples
 ```
 
-Download the kit into one folder.
-The kit holds two counts files and a check script.
+The check script uses features that came after the 0.5.0 release, such as `RuleTest.reason`.
+So the package from `pip install noisevault` does not match the kit.
+The checkout still reports version 0.5.0.
+From the next release, the package and the kit of that release will match.
 
-```bash
-curl -O https://raw.githubusercontent.com/dvgyl/noisevault/main/examples/workshop_check.py
-curl -O https://raw.githubusercontent.com/dvgyl/noisevault/main/examples/kingston-simulated.counts.json
-curl -O https://raw.githubusercontent.com/dvgyl/noisevault/main/examples/kingston-suite-simulated.counts.json
-```
+The kit is the `examples` folder of the checkout.
+It holds two counts files and a check script.
 
 Run the check script in that folder.
 It checks the profile fingerprint and the digest of each counts file, and then runs both exercises.
@@ -137,7 +139,15 @@ from noisevault.suite import role, suite
 
 base = nv.load("ibm_kingston@2026-04-15")
 # These lines make the counts of kingston-suite-simulated.counts.json offline.
-names = {"readout", "readout_1", "deep_d24_s0", "deep_d24_s2", "ghz_chain", "mirror", "single_qubit"}
+names = {
+    "readout",
+    "readout_1",
+    "deep_d24_s0",
+    "deep_d24_s2",
+    "ghz_chain",
+    "mirror",
+    "single_qubit",
+}
 truth = {"gates": {"factor": 1.8}, "readout": {"factor": 1.3}}
 device = base.model_copy(update={"unmodeled_error": truth})
 circuits = [c for c in suite(base) if c.name in names]

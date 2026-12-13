@@ -181,12 +181,13 @@ class Forecast:
         if not wanted:
             raise CountsError("select names no circuit", hint="give at least one circuit name")
         kept = [c for c in self.circuits if c.name in wanted]
+        scored = [c for c in self.counts.circuits if c.name in wanted]
         return _total(
             self.profile,
             self.counts,
             kept,
             qualification=self.qualification,
-            training_overlap=self.training_overlap,
+            training_overlap=training_overlap(self.profile, self.counts, circuits=scored),
         )
 
     def summary(self, *, width: int = _WIDTH) -> str:
@@ -228,6 +229,14 @@ class Forecast:
                     f"excess {_number(self.excess)}, descriptive only"
                     " (hardware class C, p-value suppressed)"
                 )
+        elif self.training_overlap == "reused":
+            if self.ruled_out:
+                fit = (
+                    f"ruled out, {plural(self.ruled_out, 'shot')} have probability 0"
+                    " (training reuse, no test)"
+                )
+            else:
+                fit = f"excess {_number(self.excess)}, descriptive only (training reuse, no test)"
         elif self.ruled_out:
             fit = f"ruled out (p = 0), {plural(self.ruled_out, 'shot')} have probability 0"
         else:
@@ -293,7 +302,8 @@ class RuleTest:
 
     ``difference`` is the mean score of model a minus the mean score of model b, per shot. A
     positive difference favors model a. It is None when it is not defined, for example when a
-    model gives probability 0 to a measured shot.
+    model gives probability 0 to a measured shot. A support conflict on an outcome that no shot
+    showed keeps the finite mean difference of the observed shots.
 
     ``standard_error``, ``z`` and ``p_value`` come from a normal approximation. They are
     approximate diagnostics, not a decision. They are None on hardware Class C counts and when
@@ -417,33 +427,52 @@ def score(
         forecasts,
         left_out,
         qualification=qual,
-        training_overlap=training_overlap(profile, counts),
+        training_overlap=training_overlap(profile, counts, circuits=chosen),
     )
 
 
-def training_overlap(profile: Profile, counts: MeasuredCounts) -> TrainingOverlap | None:
-    """How ``counts`` relate to the counts that fitted ``profile``.
+def training_overlap(
+    profile: Profile,
+    counts: MeasuredCounts,
+    *,
+    circuits: Sequence[MeasuredCircuit] | None = None,
+) -> TrainingOverlap | None:
+    """How the scored ``circuits`` of ``counts`` relate to the counts that fitted ``profile``.
 
-    "reused" when the scored counts can share shots with the fitted counts: the same
-    ``sha256``, or the same root run without the other part of the same split and with a
-    fitted program among the scored programs. Complementary parts of one split share no shot.
-    "unknown" when the fit records no lineage, and the counts ran on the same calibration or
-    device. None when the profile has no fit, or when the fit and the counts share no shot.
+    ``circuits`` are the circuits that the score uses. None means all circuits of ``counts``.
+    A fit that records its programs shares no shot with scored circuits of other programs, so
+    the held-out circuits of the fitted counts give the same result as a selection of them.
+
+    "reused" when the scored circuits can share shots with the fitted counts: the same
+    ``sha256``, or the same root run without the other part of the same split, and in both
+    cases a fitted program among the scored programs. Complementary parts of one split share
+    no shot. "unknown" when the fit records no lineage and the counts ran on the same
+    calibration or device. "unknown" also when the counts have another root but the same run
+    time, calibration and device as the fit, and a fitted program among the scored programs,
+    such as a copy of the fitted counts with one changed option. None when the profile has no
+    fit, or when the fit and the scored circuits share no shot.
     """
     fit = None if profile.unmodeled_error is None else profile.unmodeled_error.fit
     if fit is None:
         return None
+    scored = {program_hash(c) for c in (counts.circuits if circuits is None else circuits)}
+    shares_program = fit.fit_programs is None or not scored.isdisjoint(fit.fit_programs)
     if fit.counts == counts.sha256:
-        return "reused"
+        return "reused" if shares_program else None
     lineage = counts_lineage(counts)
     root = counts.sha256 if lineage is None else lineage["root_counts_sha256"]
     if fit.root_counts is None:
         if root == fit.counts:
-            return "reused"
+            return "reused" if shares_program else None
         same_run = fit.calibration == counts.profile.fingerprint
         return "unknown" if same_run or profile.device.name == counts.backend else None
     if fit.root_counts != root:
-        return None
+        same_run = (
+            fit.run_at == counts.run_at
+            and fit.calibration == counts.profile.fingerprint
+            and profile.device.name == counts.backend
+        )
+        return "unknown" if same_run and shares_program else None
     if (
         lineage is not None
         and lineage.get("op") in ("split", "select")
@@ -452,11 +481,7 @@ def training_overlap(profile: Profile, counts: MeasuredCounts) -> TrainingOverla
         and {fit.split_partition, lineage.get("partition")} == {"first", "second"}
     ):
         return None
-    if fit.fit_programs is not None:
-        scored = {program_hash(c) for c in counts.circuits}
-        if scored.isdisjoint(fit.fit_programs):
-            return None
-    return "reused"
+    return "reused" if shares_program else None
 
 
 def overlap_note(overlap: TrainingOverlap | None) -> str | None:
@@ -489,7 +514,7 @@ def _total(
     shots = sum(c.shots for c in forecasts)
     ruled_out = sum(c.ruled_out for c in forecasts)
     excess = _mean([c.excess for c in forecasts], forecasts, shots)
-    if qual.suppress_inference:
+    if qual.suppress_inference or training_overlap == "reused":
         excess_noise_mean: float | None = None
         excess_noise_95: float | None = None
         p_value: float | None = None
@@ -662,7 +687,8 @@ class Ranking:
         )
 
     def _table(self, width: int) -> list[str]:
-        suppressed = any(f.excess_noise_95 is None for _, f in self.models)
+        # Class C counts suppress the column. A model fitted on these shots shows "-".
+        suppressed = all(f.excess_noise_95 is None for _, f in self.models)
         cells: dict[str, Callable[[str, Forecast], str]] = {
             "model": lambda name, f: name,
             "fingerprint": lambda name, f: f.profile.short_fingerprint,
@@ -1011,10 +1037,7 @@ def rule_phrase(test: RuleTest, pair: PairedTest, a: str, b: str) -> str:
             f" {plural(pair.b.ruled_out, 'shot')}), so the difference is not defined"
         )
     if test.outcome == "unbounded":
-        return (
-            "no difference (one model gives probability 0 to an outcome that the other model"
-            " expects, a support conflict)"
-        )
+        return support_conflict_phrase(test)
     if test.outcome in ("descriptive", "training_reuse"):
         why = (
             "hardware class C, p-value suppressed"
@@ -1041,6 +1064,18 @@ def rule_phrase(test: RuleTest, pair: PairedTest, a: str, b: str) -> str:
     diagnostic = f". Approximate normal diagnostic ({', '.join(stats)})" if stats else ""
     why = _NO_WINNER.get(test.reason or "", "no winner")
     return f"mean difference {_number(test.difference)} per shot, {lead}; {why}{diagnostic}"
+
+
+def support_conflict_phrase(test: RuleTest) -> str:
+    """The words for a support conflict: the mean difference of the observed shots, and why no
+    normal diagnostic ran."""
+    why = (
+        "no normal diagnostic (one model gives probability 0 to an unobserved outcome that the"
+        " other model expects, a support conflict)"
+    )
+    if test.difference is None:
+        return why
+    return f"mean difference {_number(test.difference)} per shot; {why}"
 
 
 _NO_WINNER = {
@@ -1213,7 +1248,8 @@ def rule_test(
     The function first checks the original outcomes of each circuit. A measured outcome with a
     score that is not finite, such as log 0, rules out that model. An outcome that no shot
     showed, with a finite score under one model only, is a support conflict: the log difference
-    has no limit, so no normal value is given. With ``group_rare``, the normal values then take
+    has no limit, so no normal value is given. The difference is then the mean over the
+    observed shots, which all have finite scores. With ``group_rare``, the normal values then take
     the rare outcomes of a circuit together as one outcome, as :func:`paired` does for the log
     rule. The same values without the grouping check that the grouping does not change the
     result.
@@ -1238,7 +1274,18 @@ def rule_test(
         reason: TestReason = "a_ruled_out" if ruled_a else "b_ruled_out"
         return RuleTest(rule, "ruled_out", None, None, None, None, "neither", reason)
     if conflict:
-        return RuleTest(rule, "unbounded", None, None, None, None, "neither", "support_conflict")
+        # The conflict is on an outcome that no shot showed, so each observed shot has a finite
+        # score difference. The mean stays, and the normal diagnostic is withheld.
+        total, observed = 0.0, 0
+        for measured, probs_a, probs_b in circuits:
+            seen = measured > 0
+            n = measured[seen]
+            total += float(n @ (rule_score(probs_a[seen]) - rule_score(probs_b[seen])))
+            observed += int(n.sum())
+        difference = total / observed if observed else None
+        return RuleTest(
+            rule, "unbounded", difference, None, None, None, "neither", "support_conflict"
+        )
     pooled = _normal(circuits, rule_score, group_rare=group_rare)
     if pooled.identical:
         return RuleTest(rule, "identical", 0.0, 0.0, None, None, "neither", "identical_forecasts")

@@ -20,7 +20,7 @@ from .counts import (
     is_analytical_subset,
     program_hash,
 )
-from .suite import role, train_names
+from .suite import circuit_roles
 
 EvidenceClass = Literal["A", "B", "C"]
 CountOrigin = Literal[
@@ -258,7 +258,11 @@ def qualify_run(
     reasons: list[IneligibleReason] = list(origin_reasons)
     subset = is_analytical_subset(counts)
 
-    if device_type == "qpu" and route.startswith("braket_") and _relies_on_probabilities(options):
+    if (
+        device_type == "qpu"
+        and route.startswith("braket_")
+        and _relies_on_probabilities(counts, options)
+    ):
         evidence_class = "C"
         if count_origin not in ("filtered", "unknown"):
             count_origin = "probabilities_unattested"
@@ -266,6 +270,8 @@ def qualify_run(
         _add(reasons, "class_c_origin")
 
     binding = _calibration_binding(counts, device_type)
+    if attempt is not None:
+        binding = _worst(_BINDING_ORDER, binding, *_attempt_bindings(attempt))
     if binding == "transition":
         _add(reasons, "calibration_transition")
     elif binding == "inconclusive":
@@ -285,8 +291,9 @@ def qualify_run(
     if subset:
         if device_type == "qpu":
             _add(reasons, "analytical_subset")
-    elif _has_shot_shortfall(counts, min_shot_fraction):
-        _add(reasons, "shot_shortfall")
+    else:
+        for reason in _shot_issues(counts, min_shot_fraction, device_type=device_type):
+            _add(reasons, reason)
 
     if _missing_executed_mapping(counts, options, route=route, device_type=device_type):
         _add(reasons, "missing_executed_mapping")
@@ -506,21 +513,66 @@ def _is_count(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _relies_on_probabilities(options: Mapping[str, Any]) -> bool:
-    """True when any circuit's counts came from probabilities that the device reported."""
-    if options.get("probabilities") is not None:
-        return True
+def _relies_on_probabilities(counts: MeasuredCounts, options: Mapping[str, Any]) -> bool:
+    """True when the counts of a circuit possibly came from probabilities that the device reported.
+
+    A probability vector kept beside raw per-shot measurements is secondary data. It does not
+    make the counts a reconstruction when every circuit has a matched entry with corroborated
+    per-shot measurements. A per-shot label without the device flags that confirm it is not proof.
+    """
     explicit = options.get("count_origin")
     if isinstance(explicit, str) and explicit.strip().lower() in _PROBABILITY_ORIGINS:
         return True
-    entries = options.get("entries")
-    if not _is_list(entries):
-        return False
+    is_program_set = options.get("program_set") is True
+    raw = options.get("entries")
+    entries = [e for e in raw if isinstance(e, Mapping)] if _is_list(raw) else []
+    matched = _match_entries(counts.circuits, raw)
+    corroborated = (
+        matched is not None
+        and len(matched) == len(counts.circuits)
+        and all(_corroborated_per_shot(e, is_program_set) for _, e in matched)
+    )
+    block = options.get("probabilities")
+    if block is not None and (not corroborated or _states_reconstruction(block)):
+        return True
     return any(
-        isinstance(entry, Mapping)
-        and (_entry_raw_origin(entry) == "probabilities" or entry.get("probabilities") is not None)
+        _entry_raw_origin(entry) == "probabilities"
+        or (
+            entry.get("probabilities") is not None
+            and not _corroborated_per_shot(entry, is_program_set)
+        )
         for entry in entries
     )
+
+
+def _corroborated_per_shot(entry: Mapping[str, Any], is_program_set: bool) -> bool:
+    """True when the device flags of an entry confirm raw per-shot measurements.
+
+    The flags can be in the ``flags`` mapping of the entry or at the top level of the entry.
+    """
+    if _entry_raw_origin(entry) != "per_shot":
+        return False
+    nested = entry.get("flags")
+    flags = nested if isinstance(nested, Mapping) else {}
+
+    def confirmed(key: str) -> bool:
+        return flags.get(key) is True or entry.get(key) is True
+
+    if is_program_set:
+        return confirmed("measurements_from_device")
+    return confirmed("measurements_copied_from_device") or confirmed(
+        "measurement_counts_copied_from_device"
+    )
+
+
+def _states_reconstruction(block: Any) -> bool:
+    """True when a run-level probability block states that the counts came from probabilities."""
+    if not isinstance(block, Mapping):
+        return True
+    if block.get("reconstructed") is True:
+        return True
+    source = block.get("source")
+    return isinstance(source, str) and "computed the counts" in source.lower()
 
 
 def _planned_items(raw: Any) -> list[tuple[str, str | None]] | None:
@@ -588,12 +640,32 @@ def _attempt_status(attempt: Mapping[str, Any]) -> CompletionStatus | None:
     return _worst(_COMPLETION_ORDER, *found) if found else None
 
 
+def _attempt_bindings(attempt: Mapping[str, Any]) -> list[CalibrationBinding]:
+    """The calibration restrictions that an attempt record carries, for the counts it names."""
+    found: list[CalibrationBinding] = []
+    raw = attempt.get("calibration_binding")
+    if isinstance(raw, str) and raw in _VALID_BINDINGS and raw != "bound":
+        found.append(cast(CalibrationBinding, raw))
+    elif raw is not None and raw != "bound":
+        found.append("inconclusive")
+    if attempt.get("calibration_transition") is True:
+        found.append("transition")
+    if attempt.get("marked") is True or attempt.get("calibration_fallback") is True:
+        found.append("inconclusive")
+    return found
+
+
+# A reason that only describes the state before the counts or the fit existed.
+_PRE_COUNTS_REASONS = frozenset({"no_counts", "fit_not_run"})
+
+
 def _reconcile_attempt(
     counts: MeasuredCounts,
     attempt: Mapping[str, Any],
     completion: CompletionStatus,
     reasons: list[IneligibleReason],
 ) -> CompletionStatus:
+    """Reconcile every field of an attempt record with the counts that it names."""
     status = _attempt_status(attempt)
     if status is None:
         _add(reasons, "unreconciled_attempt")
@@ -608,6 +680,23 @@ def _reconcile_attempt(
         known = {counts.sha256} | ({lineage["root_counts_sha256"]} if lineage else set())
         if linked not in known:
             _add(reasons, "contradictory_attempt")
+    mismatches = attempt.get("mapping_mismatches")
+    if (
+        (_is_list(mismatches) and mismatches)
+        or attempt.get("mapping_mismatch") is True
+        or attempt.get("executed_mapping_verified") is False
+    ):
+        _add(reasons, "missing_executed_mapping")
+    options = counts.execution.options
+    for key in ("manifest_sha256", "slot_id", "scheduled_role"):
+        mine, theirs = options.get(key), attempt.get(key)
+        if mine is not None and theirs is not None and mine != theirs:
+            _add(reasons, "contradictory_attempt")
+    carried = attempt.get("ineligible_reasons")
+    if _is_list(carried):
+        for item in carried:
+            if isinstance(item, str) and item in _VALID_REASONS and item not in _PRE_COUNTS_REASONS:
+                _add(reasons, cast(IneligibleReason, item))
     return completion
 
 
@@ -933,81 +1022,166 @@ def _route(counts: MeasuredCounts, device_type: DeviceType) -> str:
 
 
 def _calibration_binding(counts: MeasuredCounts, device_type: DeviceType) -> CalibrationBinding:
+    """The most restrictive binding over every calibration signal of the counts.
+
+    An explicit ``bound`` never hides a signal that contradicts it, for example a marked
+    fallback, a changed calibration check or two different captures.
+    """
     options = counts.execution.options
+    found: list[CalibrationBinding] = []
     explicit = options.get("calibration_binding")
-    if isinstance(explicit, str) and explicit in _VALID_BINDINGS:
-        return cast(CalibrationBinding, explicit)
+    if explicit is not None:
+        valid = isinstance(explicit, str) and explicit in _VALID_BINDINGS
+        found.append(cast(CalibrationBinding, explicit) if valid else "inconclusive")
     check = options.get("calibration_check")
-    if isinstance(check, Mapping):
-        if check.get("changed") or check.get("recalibrated") or check.get("status") == "transition":
-            return "transition"
-        if check.get("missing") or check.get("status") == "missing":
-            return "missing"
-        if check.get("inconclusive") is True:
-            return "inconclusive"
-        if check.get("bound") is True or check.get("status") == "bound":
-            return "bound"
-        return "inconclusive"
+    if check is not None:
+        found.append(_check_binding(check))
     if "pre_capture_sha256" in options:
         pre = options.get("pre_capture_sha256")
-        if not pre:
-            return "missing"
         post = options.get("post_capture_sha256")
-        if not post:
-            return "inconclusive"
-        return "bound" if pre == post else "transition"
+        if not pre:
+            found.append("missing")
+        elif not post:
+            found.append("inconclusive")
+        else:
+            found.append("bound" if pre == post else "transition")
     if "execution_calibration_bound" in options:
-        fallback = options.get("calibration_fallback") or options.get("marked")
-        if options["execution_calibration_bound"] is True and not fallback:
-            return "bound"
+        found.append("bound" if options["execution_calibration_bound"] is True else "inconclusive")
+    if not found:
+        found.append("bound" if device_type == "simulator" else "missing")
+    if options.get("calibration_fallback") or options.get("marked"):
+        found.append("inconclusive")
+    return cast(CalibrationBinding, _worst(_BINDING_ORDER, *found))
+
+
+def _check_binding(check: Any) -> CalibrationBinding:
+    if not isinstance(check, Mapping):
         return "inconclusive"
-    if device_type == "simulator":
+    if check.get("changed") or check.get("recalibrated") or check.get("status") == "transition":
+        return "transition"
+    if check.get("missing") or check.get("status") == "missing":
+        return "missing"
+    if check.get("inconclusive") is True:
+        return "inconclusive"
+    if check.get("bound") is True or check.get("status") == "bound":
         return "bound"
-    return "missing"
+    return "inconclusive"
 
 
 def _completion(counts: MeasuredCounts) -> CompletionStatus:
+    """The most restrictive completion over every completion signal of the counts.
+
+    An explicit ``complete`` never hides a failed or unconfirmed circuit.
+    """
     options = counts.execution.options
+    found: list[CompletionStatus] = ["complete"]
     explicit = options.get("completion")
-    if isinstance(explicit, str) and explicit in _VALID_COMPLETIONS:
-        return cast(CompletionStatus, explicit)
+    if explicit is not None:
+        valid = isinstance(explicit, str) and explicit in _VALID_COMPLETIONS
+        found.append(cast(CompletionStatus, explicit) if valid else "partial")
     if options.get("failed") or options.get("unconfirmed"):
-        return "partial"
+        found.append("partial")
     entries = options.get("entries")
-    if isinstance(entries, Sequence) and not isinstance(entries, str | bytes):
+    if _is_list(entries):
         for entry in entries:
             if isinstance(entry, Mapping):
                 status = str(entry.get("status") or "").lower()
                 if status in ("failed", "cancelled", "partial"):
-                    return "partial"
-    return "complete"
+                    found.append("partial")
+    return cast(CompletionStatus, _worst(_COMPLETION_ORDER, *found))
 
 
-def _has_shot_shortfall(counts: MeasuredCounts, min_shot_fraction: float) -> bool:
-    """True when a circuit ran fewer than ``min_shot_fraction`` of its requested shots.
+_ABSENT: Any = object()
 
-    The test is exact in integers: ``100 * executed >= round(100 * min_shot_fraction) *
-    requested`` passes. Every recorded request counts: per entry, per circuit and per run.
+
+def _is_request(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _requested_shots(options: Mapping[str, Any], entry: Mapping[str, Any] | None, name: str) -> Any:
+    """The shot request of one circuit, by precedence, or None when no request is recorded.
+
+    The precedence is: the ``requested_shots`` of the matched entry, then a per-circuit mapping
+    in the options, then the first scalar request in the options. So a 400-shot override of
+    one circuit replaces a 1,250-shot default.
+    """
+    if entry is not None and "requested_shots" in entry:
+        return entry["requested_shots"]
+    for key in _SHOT_KEYS:
+        value = options.get(key)
+        if isinstance(value, Mapping) and name in value:
+            return value[name]
+    for key in _SHOT_KEYS:
+        if key in options and not isinstance(options[key], Mapping):
+            return options[key]
+    return None
+
+
+def _acquired_shots(options: Mapping[str, Any], entry: Mapping[str, Any] | None, name: str) -> Any:
+    """The shots that the provider reports for one circuit, or ``_ABSENT``."""
+    if entry is not None and "acquired_shots" in entry:
+        return entry["acquired_shots"]
+    if "acquired_shots" not in options:
+        return _ABSENT
+    value = options["acquired_shots"]
+    if isinstance(value, Mapping):
+        return value.get(name, _ABSENT)
+    return value
+
+
+def _has_reconciliation(mapping: Mapping[str, Any]) -> bool:
+    note = mapping.get("shot_reconciliation")
+    return (isinstance(note, str) and bool(note.strip())) or (
+        isinstance(note, Mapping) and bool(note)
+    )
+
+
+def _shot_issues(
+    counts: MeasuredCounts, min_shot_fraction: float, *, device_type: DeviceType
+) -> list[IneligibleReason]:
+    """Compare the executed shots of each circuit with its resolved request.
+
+    The shortfall test is exact in integers: ``100 * executed >= round(100 *
+    min_shot_fraction) * requested`` passes. The executed shots are the histogram total, or
+    the provider ``acquired_shots`` when that is smaller. On hardware, a circuit with no
+    usable positive integer request, a malformed provider total, or unexplained extra shots
+    fails closed with ``unreconciled_attempt``. A ``shot_reconciliation`` note explains extra
+    shots. Filtered counts are Class C, so their histogram total is not compared.
     """
     percent = round(100 * min_shot_fraction)
-
-    def short(executed: int, requested: Any) -> bool:
-        return _is_count(requested) and requested > 0 and 100 * executed < percent * requested
-
     options = counts.execution.options
-    matched = _match_entries(counts.circuits, options.get("entries"))
-    for circuit, entry in matched or ():
-        acquired = entry.get("acquired_shots")
-        executed = min(circuit.shots, acquired) if _is_count(acquired) else circuit.shots
-        if short(executed, entry.get("requested_shots")):
-            return True
-    for key in _SHOT_KEYS:
-        requested = options.get(key)
-        for circuit in counts.circuits:
-            wanted = requested.get(circuit.name) if isinstance(requested, Mapping) else requested
-            if short(circuit.shots, wanted):
-                return True
-    return False
+    qpu = device_type == "qpu"
+    matched = _match_entries(counts.circuits, options.get("entries")) or []
+    by_name = {circuit.name: entry for circuit, entry in matched}
+    found: list[IneligibleReason] = []
+    for circuit in counts.circuits:
+        entry = by_name.get(circuit.name)
+        requested = _requested_shots(options, entry, circuit.name)
+        if not _is_request(requested):
+            if qpu:
+                _add(found, "unreconciled_attempt")
+            continue
+        filtered = _is_filtered(options) or (entry is not None and _is_filtered(entry))
+        acquired = _acquired_shots(options, entry, circuit.name)
+        provided = acquired is not _ABSENT and _is_count(acquired)
+        if acquired is not _ABSENT and not provided and qpu:
+            _add(found, "unreconciled_attempt")
+        if provided:
+            executed: int | None = acquired if filtered else min(circuit.shots, acquired)
+        else:
+            executed = None if filtered else circuit.shots
+        if executed is not None and 100 * executed < percent * requested:
+            _add(found, "shot_shortfall")
+        if not qpu:
+            continue
+        excess = (not filtered and circuit.shots > requested) or (provided and acquired > requested)
+        mismatch = provided and not filtered and circuit.shots != acquired
+        explained = _has_reconciliation(options) or (
+            entry is not None and _has_reconciliation(entry)
+        )
+        if (excess or mismatch) and not explained:
+            _add(found, "unreconciled_attempt")
+    return found
 
 
 def _missing_executed_mapping(
@@ -1019,13 +1193,13 @@ def _missing_executed_mapping(
 ) -> bool:
     """True when the counts do not prove that each circuit ran on its planned qubits.
 
-    Braket hardware needs executed qubits for each circuit. IBM hardware needs executed qubits
-    or ``executed_mapping_verified`` true.
+    Every hardware route needs executed qubits for each circuit. Only an IBM route also
+    accepts ``executed_mapping_verified`` true in place of executed qubits.
     """
     if options.get("mapping_mismatch") is True or options.get("executed_mapping_verified") is False:
         return True
-    braket = device_type == "qpu" and route.startswith("braket_")
-    ibm = device_type == "qpu" and route.startswith("ibm")
+    qpu = device_type == "qpu"
+    ibm = qpu and route.startswith("ibm")
     by_name = options.get("executed_qubits")
     if by_name is not None:
         if not isinstance(by_name, Mapping):
@@ -1041,10 +1215,10 @@ def _missing_executed_mapping(
             if "executed_qubits" in entry:
                 if not _same_qubits(entry["executed_qubits"], circuit):
                     return True
-            elif (braket or ibm) and not covered:
+            elif qpu and not covered:
                 return True
         return False
-    return (braket or ibm) and not covered
+    return qpu and not covered
 
 
 def _same_qubits(executed: Any, circuit: MeasuredCircuit) -> bool:
@@ -1054,11 +1228,14 @@ def _same_qubits(executed: Any, circuit: MeasuredCircuit) -> bool:
 def _split_status(
     counts: MeasuredCounts, min_held_out: int
 ) -> tuple[bool, IneligibleReason | None]:
-    names = [c.name for c in counts.circuits]
-    train = train_names(names)
-    if train is None or not train:
+    roles = circuit_roles(counts)
+    if roles is None:
         return False, "no_held_out_split"
-    held_out = [name for name in names if role(name) in _HELD_OUT_ROLES]
+    names = [c.name for c in counts.circuits]
+    train = [name for name in names if roles[name] == "train"]
+    if not train:
+        return False, "no_held_out_split"
+    held_out = [name for name in names if roles[name] in _HELD_OUT_ROLES]
     if not held_out:
         return False, "no_held_out_split"
     if len(held_out) < min_held_out:

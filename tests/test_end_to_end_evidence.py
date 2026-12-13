@@ -359,7 +359,9 @@ def test_the_runner_saves_the_provider_response_and_the_series_before_any_score(
     assert raw["kind"] == "raw_provider_response"
     (task,) = raw["tasks"]
     assert task["provider_response"]["available"] is True
-    assert task["provider_response"]["body"]["entries"][0]["counts"]
+    response = task["provider_response"]
+    assert response["parsed"]["entries"][0]["counts"]
+    assert hashlib.sha256(response["raw_text"].encode("utf-8")).hexdigest() == response["sha256"]
     options = positive.run.counts.execution.options
     recorded = json.loads(json.dumps(options["series"]))
     assert recorded == {**plan.series, "execution_order": "unknown"}
@@ -522,14 +524,76 @@ def _with_options(counts: MeasuredCounts, **options: Any) -> MeasuredCounts:
     return MeasuredCounts.model_validate(data)
 
 
-@pytest.mark.parametrize(("default_shots", "short"), [(1894, False), (1895, True), (1250, False)])
+@pytest.mark.parametrize(("default_shots", "short"), [(1894, False), (1895, True), (1800, False)])
 def test_a_default_shots_request_counts_at_exactly_95_percent(
     positive: Positive, default_shots: int, short: bool
 ) -> None:
-    counts = _with_options(positive.run.counts, default_shots=default_shots)
-    reasons = qualify_run(counts, factors_identified=True).ineligible_reasons
+    data = positive.run.counts.to_dict()
+    options = data["execution"]["options"]
+    del options["shots"]
+    for entry in options["entries"]:
+        del entry["requested_shots"]
+    options["default_shots"] = default_shots
+    reasons = qualify_run(
+        MeasuredCounts.model_validate(data), factors_identified=True
+    ).ineligible_reasons
     assert ("shot_shortfall" in reasons) is short
     assert (100 * SHOTS < 95 * default_shots) is short
+    assert "unreconciled_attempt" not in reasons
+
+
+def test_an_entry_request_has_precedence_over_a_run_default(positive: Positive) -> None:
+    counts = _with_options(positive.run.counts, default_shots=1895)
+    reasons = qualify_run(counts, factors_identified=True).ineligible_reasons
+    assert "shot_shortfall" not in reasons
+    assert "unreconciled_attempt" not in reasons
+
+
+@pytest.mark.parametrize("acquired", [SHOTS // 2, "half", None])
+def test_a_provider_total_below_the_histogram_blocks_qualification(
+    positive: Positive, acquired: Any
+) -> None:
+    data = positive.run.counts.to_dict()
+    options = data["execution"]["options"]
+    for entry in options["entries"]:
+        del entry["requested_shots"], entry["acquired_shots"]
+    options["acquired_shots"] = acquired
+    reasons = qualify_run(
+        MeasuredCounts.model_validate(data), factors_identified=True
+    ).ineligible_reasons
+    if acquired == SHOTS // 2:
+        assert "shot_shortfall" in reasons
+    assert "unreconciled_attempt" in reasons
+
+
+def test_a_hardware_row_without_its_attempt_record_earns_no_count_2(
+    positive: Positive, tmp_path: Path
+) -> None:
+    positive.run.counts.save(tmp_path / "run.counts.json")
+    (tmp_path / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    table = table_script.build(tmp_path)
+    (row,) = table["rows"]
+    assert "unreconciled_attempt" in row["ineligible_reasons"]
+    assert _summary(table) == (1, 0)
+
+
+def test_corroborated_per_shot_entries_keep_class_a_beside_secondary_vectors(
+    positive: Positive,
+) -> None:
+    data = positive.run.counts.to_dict()
+    by_name = {c["name"]: c for c in data["circuits"]}
+    for entry in data["execution"]["options"]["entries"]:
+        circuit = by_name[entry["circuit"]]
+        entry["probabilities"] = {k: v / circuit["shots"] for k, v in circuit["counts"].items()}
+    counts = MeasuredCounts.model_validate(data)
+    qual = qualify_run(counts, factors_identified=True)
+    assert (qual.evidence_class, qual.interval_eligible) == ("A", True), qual.ineligible_reasons
+
+    for entry in data["execution"]["options"]["entries"]:
+        entry["flags"] = {}
+    bare = qualify_run(MeasuredCounts.model_validate(data), factors_identified=True)
+    assert bare.evidence_class == "C"
+    assert "class_b_unsupported_for_route" in bare.ineligible_reasons
 
 
 def test_a_shortfall_of_400_of_1250_default_shots_blocks_qualification(

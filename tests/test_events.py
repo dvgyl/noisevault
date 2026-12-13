@@ -726,12 +726,19 @@ def test_class_c_wide_counts_give_no_winner_p_value_or_interval(
     for m in report.models:
         assert m.rate_p == () and m.errors == ()
         assert m.events_error is None and m.events_shot_error is None
+        # No test ran, so no margin exists. An infinite margin would look like a measured one.
+        assert m.events_margin is None
         assert report.events_verdict(m) is None
     assert report.events_error is None
     assert _inference(report.to_dict()) == []
+    assert [m["events_margin"] for m in report.to_dict()["models"]] == [None, None]
+    assert "Infinity" not in json.dumps(report.to_dict())
     text = report.summary()
     assert "evidence class C, descriptive only" in text
     assert "hardware class C, no test" in text
+    flat = " ".join(text.split())
+    assert "no test ran (hardware class C)" in flat
+    assert "no proved difference" not in flat
     for shown in ("p =", "z =", "is better", "too few", "too many", "largest differences"):
         assert shown not in text
 

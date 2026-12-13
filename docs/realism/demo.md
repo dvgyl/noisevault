@@ -15,9 +15,9 @@ The status column gives the factors that the simulation used.
 
 | Device | Vendor | Technology | Date | Evidence | Split | Gate factor (95% interval) | Readout factor (95% interval) | Profile TVD -> fitted TVD | Held-out score | Fit | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `google_weber` | google | superconducting | 2021-11-04 | simulated | no held-out split | x1.14 (1.05 to 1.24) | x1.49 (1.39 to 1.58) | 0.0293 -> 0.0097 | no held-out split | within shot noise (p = 0.2) | simulated, x1.1 gates, x1.5 readout |
-| `ibm_kingston` | ibm | superconducting | 2026-04-16 | simulated | no held-out split | x1.95 (1.59 to 2.35) | x1.22 (1.05 to 1.39) | 0.0130 -> 0.0076 | no held-out split | within shot noise (p = 0.52) | simulated, x1.6 gates, x1.2 readout |
-| `ibm_kingston` | ibm | superconducting | 2026-04-23 | simulated | no held-out split | x2.27 (1.86 to 2.73) | x1.39 (1.2 to 1.58) | 0.0162 -> 0.0087 | no held-out split | within shot noise (p = 0.22) | simulated, x2.2 gates, x1.3 readout |
-| `quantinuum_h1-1` | quantinuum | trapped ion | 2025-05-03 | simulated | no held-out split | x1.26 (0.847 to 1.74) | x1.11 (0.874 to 1.38) | 0.0071 -> 0.0065 | no held-out split | within shot noise (p = 0.035) | simulated, x1.3 gates, x1 readout |
+| `google_weber` | google | superconducting | 2021-11-04 | simulated | no held-out split | x1.14 (1.05 to 1.24) | x1.49 (1.39 to 1.58) | 0.0293 -> 0.0097 | unavailable (no held-out split) | within shot noise (p = 0.2) | simulated, x1.1 gates, x1.5 readout |
+| `ibm_kingston` | ibm | superconducting | 2026-04-16 | simulated | no held-out split | x1.95 (1.59 to 2.35) | x1.22 (1.05 to 1.39) | 0.0130 -> 0.0076 | unavailable (no held-out split) | within shot noise (p = 0.52) | simulated, x1.6 gates, x1.2 readout |
+| `ibm_kingston` | ibm | superconducting | 2026-04-23 | simulated | no held-out split | x2.27 (1.86 to 2.73) | x1.39 (1.2 to 1.58) | 0.0162 -> 0.0087 | unavailable (no held-out split) | within shot noise (p = 0.22) | simulated, x2.2 gates, x1.3 readout |
+| `quantinuum_h1-1` | quantinuum | trapped ion | 2025-05-03 | simulated | no held-out split | x1.26 (0.847 to 1.74) | x1.11 (0.874 to 1.38) | 0.0071 -> 0.0065 | unavailable (no held-out split) | within shot noise (p = 0.035) | simulated, x1.3 gates, x1 readout |
 
 The JSON file beside this page holds each value with six significant digits.

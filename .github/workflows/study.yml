@@ -17,7 +17,7 @@ on:
         description: "The id of the IBM campaign run to analyze"
         required: true
       parent_attempt:
-        description: "The attempt of that run (default: its latest attempt)"
+        description: "The attempt of that run (default for a manual start: its latest attempt)"
         required: false
         default: ""
   workflow_run:
@@ -28,9 +28,11 @@ permissions:
   contents: read
   actions: read
 
+# A later run waits and never cancels a study build in progress: each build binds to one parent,
+# and a cancelled build is not replaced.
 concurrency:
   group: study-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -142,10 +144,17 @@ jobs:
               )
 
 
-          def parent_archive(api, ctx, run_id, attempt):
+          def parent_archive(api, ctx, run_id, attempt, require_attempt=True):
               """The public facts of the parent attempt, its archive and the reason that blocks it.
-              The archive is the newest valid one that the parent attempt saved, or None."""
+              The archive is the newest valid one that the parent attempt saved, or None.
+
+              An automatic start names its attempt. Only a manual start can leave it out, and then
+              the latest attempt is the parent. An archive counts only between the start of the
+              attempt and the start of the next attempt, or the last update of the latest
+              attempt. A rerun that starts while the archives are listed blocks the parent."""
               parent = {"run_id": run_id, "run_attempt": attempt, "conclusion": None, "event": None, "head_sha": None}
+              if not attempt and require_attempt:
+                  return parent, None, "missing_attempt"
               latest = api.run(run_id)
               attempt = attempt or latest.get("run_attempt")
               parent["run_attempt"] = attempt
@@ -156,18 +165,23 @@ jobs:
               reason = unverified(run, ctx)
               if reason is not None:
                   return parent, None, reason
-              start = when(run["run_started_at"])
-              end = None
+              start, end, last = when(run["run_started_at"]), None, None
               if attempt < latest["run_attempt"]:
                   end = when(api.attempt(run_id, attempt + 1)["run_started_at"])
+              elif run.get("updated_at"):
+                  last = when(run["updated_at"])
+
+              def inside(created):
+                  return start <= created and (end is None or created < end) and (last is None or created <= last)
+
+              listed = api.artifacts(run_id)
+              after = api.run(run_id)
+              if after.get("run_attempt") != latest.get("run_attempt") or (
+                  attempt == latest.get("run_attempt") and after.get("status") != "completed"
+              ):
+                  return parent, None, "parent_attempt_changed"
               found = sorted(
-                  (
-                      a
-                      for a in api.artifacts(run_id)
-                      if valid_artifact(a, run_id, ctx)
-                      and start <= when(a["created_at"])
-                      and (end is None or when(a["created_at"]) < end)
-                  ),
+                  (a for a in listed if valid_artifact(a, run_id, ctx) and inside(when(a["created_at"]))),
                   key=lambda a: when(a["created_at"]),
               )
               if not found:
@@ -178,7 +192,8 @@ jobs:
 
 
           def unpack(data, digest, archive_name, target):
-              """Check the artifact bytes, then decrypt and extract the campaign folder."""
+              """Check the artifact bytes against ``digest`` when GitHub gives one, then decrypt and
+              extract the campaign folder."""
               if digest and digest != "sha256:" + hashlib.sha256(data).hexdigest():
                   raise Blocked("archive_digest_mismatch")
               try:
@@ -238,18 +253,25 @@ jobs:
                   "artifact": os.environ["ARTIFACT"],
               }
               run_id, attempt = os.environ.get("PARENT_RUN_ID", ""), os.environ.get("PARENT_ATTEMPT", "")
+              # Only a manual start may leave out the attempt of its parent.
+              manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
               parent, archive, reason = {"run_id": None, "run_attempt": None}, None, "parent_missing"
               if run_id.isdigit() and (attempt == "" or attempt.isdigit()):
                   api = GitHub(os.environ["GITHUB_REPOSITORY"])
                   try:
-                      parent, artifact, reason = parent_archive(api, ctx, int(run_id), int(attempt or 0))
+                      parent, artifact, reason = parent_archive(
+                          api, ctx, int(run_id), int(attempt or 0), require_attempt=not manual
+                      )
                       if artifact is not None:
                           data = api.download(artifact["id"])
-                          unpack(data, artifact.get("digest"), os.environ["ARCHIVE"], Path("campaign"))
+                          digest = artifact.get("digest")
+                          unpack(data, digest, os.environ["ARCHIVE"], Path("campaign"))
                           archive = {
                               "artifact_id": artifact["id"],
                               "created_at": artifact["created_at"],
                               "sha256": "sha256:" + hashlib.sha256(data).hexdigest(),
+                              # False when GitHub gave no digest, so the bytes were not checked.
+                              "digest_verified": bool(digest),
                           }
                   except Blocked as exc:
                       reason = str(exc)
@@ -333,6 +355,8 @@ jobs:
           LATER_DEVICES = ("ibm_kingston", "ibm_fez")
           CHAINS = ("best", "median")
           WEEK = timedelta(days=7)
+          # The terminal dispositions of a usage file, as scripts/ibm_campaign.py writes them.
+          TERMINAL = ("no job in the IBM account", "not submitted")
 
 
           def monday(day):
@@ -369,22 +393,31 @@ jobs:
 
 
           def read_counts(path):
-              """The job start of a counts file, or None, and the hash of its bytes."""
+              """The job start of a counts file, or None, the hash of its bytes and the hash of
+              its counts, or None.
+
+              The analysis names a file that it could not read by the hash of its bytes. Its rows
+              give the hash of the counts: the SHA-256 of the canonical JSON (sorted keys, no
+              whitespace), as MeasuredCounts.sha256 gives it."""
               data = path.read_bytes()
               try:
                   text = gzip.decompress(data) if path.name.endswith(".gz") else data
-                  return when(json.loads(text)["run_at"]), sha256(data)
+                  parsed = json.loads(text)
+                  canonical = json.dumps(
+                      parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+                  )
+                  return when(parsed["run_at"]), sha256(data), sha256(canonical.encode("utf-8"))
               except (OSError, EOFError, ValueError, KeyError, TypeError):
-                  return None, sha256(data)
+                  return None, sha256(data), None
 
 
           def open_usage(path):
-              """True for a usage file with no recorded outcome."""
+              """True for a usage file with no terminal disposition."""
               try:
                   record = json.loads(path.read_text(encoding="utf-8"))
               except (OSError, ValueError):
                   return True
-              return not isinstance(record, dict) or "disposition" not in record
+              return not isinstance(record, dict) or record.get("disposition") not in TERMINAL
 
 
           def observe(root):
@@ -418,8 +451,8 @@ jobs:
 
 
           def analysis_index(analysis):
-              """The rows of the frozen analysis by device, chain and job start, and the hashes of
-              the files that it could not analyze."""
+              """The rows of the frozen analysis by device, chain and job start, each key with
+              every row that has it, and the hashes of the files that it could not analyze."""
               if not isinstance(analysis, dict):
                   return None
               rows = {}
@@ -427,7 +460,7 @@ jobs:
                   if row.get("trial"):
                       continue
                   try:
-                      rows[(row["device"], row.get("chain"), when(row["run_at"]))] = row
+                      rows.setdefault((row["device"], row.get("chain"), when(row["run_at"])), []).append(row)
                   except (KeyError, ValueError, TypeError):
                       continue
               failed = {f.get("file") for f in analysis.get("failures", []) if isinstance(f, dict)}
@@ -435,24 +468,36 @@ jobs:
 
 
           def slot_status(slot, entry, index, now):
-              """The state of a slot and the week in which its job started."""
+              """The state of a slot and the week in which its job started.
+
+              A job must start in the UTC week of its slot: an earlier start is early and a later
+              start is late. A row of the analysis counts for the slot only when it has the hash
+              of the counts of the file, and no row with the same device, chain and start has
+              another hash."""
               planned = date.fromisoformat(slot["planned_week"])
               counts = entry["counts"] if entry else []
               if len(counts) > 1:
                   return "duplicate", None
               if counts:
-                  start, digest = counts[0]
+                  start, digest, canonical = counts[0]
                   if start is None:
                       return "unscorable", None
                   started = monday(start.astimezone(UTC).date())
+                  if started < planned:
+                      return "early", started
                   if started > planned:
                       return "late", started
                   if index is None:
                       return "pending", started
                   rows, failed = index
-                  row = rows.get((slot["device"], slot["chain"], start))
-                  if row is None or digest in failed:
+                  if digest in failed:
                       return "unscorable", started
+                  found = rows.get((slot["device"], slot["chain"], start), [])
+                  if not found:
+                      return "unscorable", started
+                  if any(r.get("counts_sha256") != canonical for r in found):
+                      return "unmatched", started
+                  row = found[0]
                   if row.get("marked") is True:
                       return "marked", started
                   if row.get("pending"):
@@ -471,10 +516,15 @@ jobs:
 
 
           def ledger(root, analysis, now):
-              """The slots with their states, the latest week with a job start and the number of
-              deep runs outside every slot."""
+              """The slots with their states, the latest week with a job start, the deep runs
+              outside every slot and the number of rows of the analysis with no counts file.
+
+              The runs outside the slots are by device, planned week and chain, with the number of
+              counts files, the number that could not be read and the weeks in which their jobs
+              started."""
               observed = observe(root) if root.is_dir() else {}
-              starts = [s for e in observed.values() for s, _ in e["counts"] if s is not None]
+              starts = [c[0] for e in observed.values() for c in e["counts"] if c[0] is not None]
+              digests = {c[2] for e in observed.values() for c in e["counts"]}
               latest = max((monday(s.astimezone(UTC).date()) for s in starts), default=None)
               index = analysis_index(analysis)
               slots = []
@@ -482,8 +532,23 @@ jobs:
                   key = (slot["device"], date.fromisoformat(slot["planned_week"]), slot["chain"])
                   status, started = slot_status(slot, observed.pop(key, None), index, now)
                   slots.append({**slot, "start_week": started and started.isoformat(), "status": status})
-              outside = sum(len(e["counts"]) for e in observed.values())
-              return slots, None if latest is None else latest.isoformat(), outside
+              outside = [
+                  {
+                      "device": device,
+                      "planned_week": planned.isoformat(),
+                      "chain": chain,
+                      "counts": len(entry["counts"]),
+                      "unread": sum(1 for c in entry["counts"] if c[0] is None),
+                      "start_weeks": sorted(
+                          {monday(c[0].astimezone(UTC).date()).isoformat() for c in entry["counts"] if c[0] is not None}
+                      ),
+                      "waiting": entry["waiting"],
+                  }
+                  for (device, planned, chain), entry in sorted(observed.items())
+              ]
+              rows = [] if index is None else [r for found in index[0].values() for r in found]
+              without_file = sum(1 for r in rows if r.get("counts_sha256") not in digests)
+              return slots, None if latest is None else latest.isoformat(), outside, without_file
 
 
           def inventory(root):
@@ -520,7 +585,7 @@ jobs:
                   status = "incomplete"
               else:
                   status = "fresh"
-              slots, latest, outside = ledger(root, analysis, now) if not blocked else ([], None, 0)
+              slots, latest, outside, without_file = ledger(root, analysis, now) if not blocked else ([], None, [], 0)
               return {
                   "nv_study_receipt": FORMAT,
                   "status": status,
@@ -540,7 +605,9 @@ jobs:
                   "registered_window": ["2026-11-16T00:00Z", "2027-01-11T00:00Z"],
                   "latest_execution_week": latest,
                   "totals": {"registered": totals(slots, True), "later": totals(slots, False)},
-                  "outside_slots": outside,
+                  "outside_slots": sum(entry["counts"] for entry in outside),
+                  "outside": outside,
+                  "rows_without_file": without_file,
                   "slots": slots,
               }
 

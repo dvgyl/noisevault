@@ -164,3 +164,48 @@ def test_the_status_names_a_factor_near_1_only_with_a_resampled_poor_fit() -> No
     assert chosen is not None and 0 < chosen["p"] < SITE.POOR_FIT
     assert (chosen["device"], chosen["date"], chosen["gate"]) == ("ibm_fez", "2026-11-12", 0.936067)
     assert "x0.936 with a fit p-value of 0.0025" in SITE.status_html(status)
+
+
+def test_a_failed_trial_without_counts_adds_no_hardware_run_or_date() -> None:
+    failed = TABLES.attempt_row(
+        {
+            "device": "iqm_garnet",
+            "vendor": "iqm",
+            "date": "2026-12-12",
+            "status": "failed",
+            "scheduled_role": "trial",
+        }
+    )
+    status = SITE.hardware_status(table([failed], []))
+    assert status["weekly"] == 0
+    assert status["latest"] is None
+    assert status["devices"] == 0
+    html = SITE.status_html(status)
+    assert "holds no hardware run yet" in html
+    assert "12 December 2026" not in html
+    assert "1 hardware run" not in html
+    assert "Count 1, the vendors with a hardware score, is 0." in html
+    assert "Count 2, the vendors with an interval-qualified weekly row, is 0." in html
+
+
+def test_cohort_and_vendor_names_are_escaped() -> None:
+    row = weekly("x_dev", "<b>v</b>", "2027-01-04", "scheduled", True)
+    status = SITE.hardware_status(table([row], []))
+    status = status | {"cohorts": {"<i>c</i>": 1}, "count1": ["<b>v</b>"]}
+    html = SITE.status_html(status)
+    assert "<b>" not in html and "<i>" not in html
+    assert "&lt;b&gt;v&lt;/b&gt;" in html and "&lt;i&gt;c&lt;/i&gt;" in html
+
+
+def test_the_page_states_what_a_fingerprint_and_an_interval_prove(tmp_path: Path) -> None:
+    page = build(tmp_path)
+    assert "exactly your noise" not in page
+    assert "loads the same saved profile numbers or gets an error at once" in page
+    assert "It does not show that a simulator or a device gives the same noise." in page
+    assert "On a qualified run, each identified factor comes with a 95% interval" in page
+    assert "Hardware runs in evidence class C keep descriptive factors only" in page
+    assert "Each factor comes with a 95% interval" not in page
+    limits = page.split('id="h-limits"', 1)[1].split("</section>", 1)[0]
+    assert "The default noise model" in limits
+    assert "leakage and heralded erasure are not in the default calibration model" in limits
+    assert "optional effects can model them in Stim and Cirq" in limits

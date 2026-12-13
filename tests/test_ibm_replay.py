@@ -16,6 +16,7 @@ import pytest
 import noisevault as nv
 from noisevault.compare import compare
 from noisevault.counts import MeasuredCounts, PlannedCircuit, load_counts, simulate
+from noisevault.profile import iso_z as iso
 from noisevault.suite import role, suite
 from study import ibm_replay
 
@@ -240,6 +241,16 @@ def test_early_and_trial_runs_are_separate_from_the_scheduled_runs(campaign: Cam
     assert campaign.data["cohorts"] == {"scheduled": 9, "early": 1, "trial": 1, "unknown": 0}
     assert early["row"]["interval_eligible"] is False and trial["row"]["interval_eligible"] is False
     assert campaign.data["slot_ledger"]["runs_outside_slots"] == 0
+    eligible = campaign.data["interval_eligible"]
+    assert eligible > 0
+    assert campaign.data["coverage"] == {
+        "historical": {"early": 1, "trial": 1},
+        "main": {"runs": 9, "contradictory": 0, "interval_eligible": eligible},
+        "unknown": 0,
+    }
+    text = ibm_replay.markdown(campaign.data)
+    assert "Historical coverage, which never qualifies: 1 early and 1 trial runs." in text
+    assert f"Main qualification: {eligible} of 9 scheduled runs are eligible" in text
 
 
 def test_a_slot_with_no_file_is_missing_in_the_ledger(campaign: Campaign) -> None:
@@ -299,9 +310,14 @@ def test_the_join_with_the_frozen_analysis_gives_the_difference_of_the_fits(
     assert fez["cohort_agrees"] and fez["chain_agrees"]
     assert fez["ln_gates_difference"] == pytest.approx(-0.1)
     assert fez["ln_readout_difference"] == pytest.approx(-0.1)
-    kingston = by_sha[campaign.shas["ibm_kingston/best"]]["frozen"]
+    assert by_sha[campaign.shas["ibm_fez/best"]]["row"]["interval_eligible"] is True
+    kingston_run = by_sha[campaign.shas["ibm_kingston/best"]]
+    kingston = kingston_run["frozen"]
     assert kingston["chain_agrees"] is False
     assert kingston["ln_gates_difference"] == pytest.approx(0.0)
+    assert kingston_run["contradictory"] is True and kingston_run["conflicts"] == ["chain"]
+    assert kingston_run["row"]["interval_eligible"] is False
+    assert "contradictory_attempt" in kingston_run["row"]["ineligible_reasons"]
     assert by_sha[campaign.shas["early"]]["frozen"] is None
     assert data["frozen_only"] == ["sha256:" + "f" * 64]
     assert campaign.analysis["rows"][0]["fits"]["two_factor"]["p_value"] == 0.01
@@ -329,3 +345,119 @@ def test_main_writes_public_output_with_no_path_job_id_or_counts(
     for run in data["runs"]:
         assert set(run["row"]) == set(ibm_replay.ROW_FIELDS)
         assert "counts" not in run and "circuits" not in run["row"]
+
+
+def _one_run(root: Path, **options: Any) -> MeasuredCounts:
+    """Fez, best-deep in the folder of 2026-11-16, executed on 17 November."""
+    folder = root / "ibm_fez" / WEEK_1.isoformat()
+    when = datetime(2026, 11, 17, 3, tzinfo=UTC)
+    return _save_run(folder, "best-deep", "ibm_fez", when, seed=50, options=options or None)
+
+
+def _replayed(root: Path, analysis: dict[str, Any] | None = None) -> dict[str, Any]:
+    (run,) = ibm_replay.replay(root, analysis, as_of=datetime(2026, 12, 1, tzinfo=UTC))["runs"]
+    return run
+
+
+def test_a_role_in_the_counts_that_differs_from_the_file_name_disqualifies_the_run(
+    tmp_path: Path,
+) -> None:
+    _one_run(tmp_path / "control")
+    control = _replayed(tmp_path / "control")
+    assert control["cohort"] == "scheduled" and control["contradictory"] is False
+    assert control["row"]["interval_eligible"] is True, control["row"]["ineligible_reasons"]
+
+    _one_run(tmp_path / "trial", scheduled_role="trial")
+    run = _replayed(tmp_path / "trial")
+    assert (run["path_cohort"], run["stated_role"], run["cohort"]) == (
+        "scheduled",
+        "trial",
+        "trial",
+    )
+    assert run["contradictory"] is True
+    assert run["row"]["interval_eligible"] is False
+    assert "contradictory_attempt" in run["row"]["ineligible_reasons"]
+
+    _one_run(tmp_path / "agrees", scheduled_role="scheduled")
+    assert _replayed(tmp_path / "agrees")["row"]["interval_eligible"] is True
+    _one_run(tmp_path / "invalid", scheduled_role="main")
+    invalid = _replayed(tmp_path / "invalid")
+    assert invalid["cohort"] == "unknown" and invalid["row"]["interval_eligible"] is False
+
+
+def test_a_frozen_row_of_another_chain_marked_as_a_trial_disqualifies_the_run(
+    tmp_path: Path,
+) -> None:
+    # The run of the review: Fez 2026-11-16/best-deep, executed on 17 November with the role
+    # trial. The frozen row of the same counts says trial, marked and chain median.
+    counts = _one_run(tmp_path, scheduled_role="trial")
+    frozen = {
+        "counts_sha256": counts.sha256,
+        "device": "ibm_fez",
+        "chain": "median",
+        "trial": True,
+        "marked": True,
+        "run_at": iso(counts.run_at),
+    }
+    run = _replayed(tmp_path, {"rows": [frozen]})
+    assert run["cohort"] == "trial" and run["frozen"]["cohort_agrees"] is True
+    assert run["frozen"]["chain_agrees"] is False and run["frozen"]["marked"] is True
+    assert run["contradictory"] is True and run["conflicts"] == ["chain", "marked"]
+    row = run["row"]
+    assert row["interval_eligible"] is False
+    assert {"contradictory_attempt", "calibration_transition"} <= set(row["ineligible_reasons"])
+
+
+@pytest.mark.parametrize(
+    ("changes", "conflicts", "reason"),
+    [
+        ({"marked": True}, ["marked"], "calibration_transition"),
+        ({"trial": True}, ["cohort"], "contradictory_attempt"),
+        ({"run_at": "2026-11-12T04:00:00Z"}, ["cohort"], "contradictory_attempt"),
+        ({"chain": "median"}, ["chain"], "contradictory_attempt"),
+    ],
+    ids=["marked", "trial", "early", "chain"],
+)
+def test_each_conflict_with_the_frozen_row_disqualifies_the_run(
+    tmp_path: Path, changes: dict[str, Any], conflicts: list[str], reason: str
+) -> None:
+    counts = _one_run(tmp_path)
+    frozen = {
+        "counts_sha256": counts.sha256,
+        "device": "ibm_fez",
+        "chain": "best",
+        "trial": False,
+        "marked": False,
+        "run_at": iso(counts.run_at),
+    }
+    assert _replayed(tmp_path, {"rows": [frozen]})["row"]["interval_eligible"] is True
+    run = _replayed(tmp_path, {"rows": [frozen | changes]})
+    assert run["conflicts"] == conflicts and run["contradictory"] is True
+    assert run["row"]["interval_eligible"] is False
+    assert reason in run["row"]["ineligible_reasons"]
+
+
+def test_two_runs_that_claim_one_slot_are_both_disqualified(tmp_path: Path) -> None:
+    _one_run(tmp_path)
+    later = tmp_path / "ibm_fez" / "2026-11-18"
+    _save_run(later, "best-deep", "ibm_fez", datetime(2026, 11, 18, 3, tzinfo=UTC), seed=51)
+    data = ibm_replay.replay(tmp_path, as_of=datetime(2026, 12, 1, tzinfo=UTC))
+    assert len(data["runs"]) == 2
+    for run in data["runs"]:
+        assert run["planned_week"] == WEEK_1.isoformat() and run["chain"] == "best"
+        assert run["contradictory"] is True and run["conflicts"] == ["duplicate_identity"]
+        assert run["row"]["interval_eligible"] is False
+        assert "contradictory_attempt" in run["row"]["ineligible_reasons"]
+    assert data["coverage"]["main"] == {"runs": 2, "contradictory": 2, "interval_eligible": 0}
+    # A trial run in the same week is another kind of run, so it claims no scheduled slot.
+    trial = tmp_path / "trial"
+    _one_run(trial)
+    _save_run(
+        trial / "ibm_fez" / WEEK_1.isoformat(),
+        "best-trial",
+        "ibm_fez",
+        datetime(2026, 11, 19, 3, tzinfo=UTC),
+        seed=52,
+    )
+    runs = ibm_replay.replay(trial, as_of=datetime(2026, 12, 1, tzinfo=UTC))["runs"]
+    assert [r["conflicts"] for r in runs] == [[], []]

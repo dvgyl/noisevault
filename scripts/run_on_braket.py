@@ -45,6 +45,7 @@ pair, as the device would.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import json
@@ -1128,7 +1129,13 @@ def _serialize_result(
 
 
 def _provider_response(task: Any) -> dict[str, Any]:
-    """The results JSON that the provider wrote for ``task``, as Braket stored it."""
+    """The results file that the provider wrote for ``task``, exactly as Braket stored it.
+
+    ``raw_text`` holds the original UTF-8 text, or ``raw_base64`` the original bytes when they
+    are not UTF-8. ``sha256`` is the digest of those original bytes, so the saved record
+    reproduces it. ``parsed`` holds the decoded JSON for reading only. It is not the source of
+    the digest.
+    """
     session = getattr(task, "_aws_session", None)
     if session is None:
         return {"available": False, "reason": "the task has no AWS session"}
@@ -1139,47 +1146,46 @@ def _provider_response(task: Any) -> dict[str, Any]:
         )
     except Exception as exc:
         return {"available": False, "reason": _reason(exc)}
-    text = body.decode("utf-8") if isinstance(body, bytes) else str(body)
+    raw = bytes(body) if isinstance(body, bytes | bytearray) else str(body).encode("utf-8")
+    record: dict[str, Any] = {"available": True, "sha256": hashlib.sha256(raw).hexdigest()}
     try:
-        parsed: Any = json.loads(text)
-    except ValueError:
-        parsed = text
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        record["raw_base64"] = base64.b64encode(raw).decode("ascii")
+        return record
+    record["raw_text"] = text
+    with contextlib.suppress(ValueError):
+        record["parsed"] = json.loads(text)
+    return record
+
+
+def _raw_record(
+    task: Any, task_id: str, names: tuple[str, ...], result: Any, state: str | None, *, ps: bool
+) -> dict[str, Any]:
+    """The provider response and the SDK summary of one task, before any parsing."""
+    summary: Any = None
+    if result is not None:
+        try:
+            summary = _serialize_result(result, task_id=task_id, names=names, program_set=ps)
+        except Exception as exc:
+            summary = {"error": _reason(exc)}
     return {
-        "available": True,
-        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        "body": parsed,
+        "task": task_id,
+        "circuits": list(names),
+        "state": state,
+        "provider_response": _provider_response(task),
+        "sdk_summary": summary,
     }
 
 
-def _raw_response_bytes(
-    fetched: Sequence[tuple[Any, str, tuple[str, ...], Any, str | None]], submitted: Submitted
-) -> bytes:
-    """The provider responses and SDK summaries of every task, before any parsing."""
-    records = []
-    for task, task_id, names, result, state in fetched:
-        summary: Any = None
-        if result is not None:
-            try:
-                summary = _serialize_result(
-                    result, task_id=task_id, names=names, program_set=submitted.program_set
-                )
-            except Exception as exc:
-                summary = {"error": _reason(exc)}
-        records.append(
-            {
-                "task": task_id,
-                "circuits": list(names),
-                "state": state,
-                "provider_response": _provider_response(task),
-                "sdk_summary": summary,
-            }
-        )
+def _raw_response_bytes(records: Sequence[Mapping[str, Any]], submitted: Submitted) -> bytes:
+    """The raw records of the tasks that returned so far, as one file."""
     return _canonical_json(
         {
             "kind": "raw_provider_response",
             "device": submitted.arn,
             "route": _route(submitted.program_set),
-            "tasks": records,
+            "tasks": list(records),
         }
     )
 
@@ -1189,10 +1195,17 @@ def collect(
     submitted: Submitted,
     persist: Callable[[bytes], None] | None = None,
 ) -> Ran:
-    """Collect the counts of ``tasks``. ``persist`` receives the raw responses before parsing."""
+    """Collect the counts of ``tasks``.
+
+    ``persist`` receives the raw responses of every task that returned so far, each time
+    another task returns and before the script waits for the next task. So a later wait or
+    failure never loses a response that is already available. Parsing starts after the last
+    task returns.
+    """
     from braket.aws import AwsQuantumTask
 
     fetched: list[tuple[Any, str, tuple[str, ...], Any, str | None]] = []
+    records: list[dict[str, Any]] = []
     for task, (task_id, names) in zip(tasks, submitted.tasks, strict=True):
         result = task.result()
         state = None
@@ -1202,8 +1215,11 @@ def collect(
             if state not in NO_RESULT:
                 raise NoiseVaultError(f"task {task_id} has no result yet ({state})")
         fetched.append((task, task_id, names, result, state))
-    if persist is not None:
-        persist(_raw_response_bytes(fetched, submitted))
+        if persist is not None:
+            records.append(
+                _raw_record(task, task_id, names, result, state, ps=submitted.program_set)
+            )
+            persist(_raw_response_bytes(records, submitted))
 
     counts: dict[str, dict[str, int]] = {}
     times: list[dict[str, Any]] = []
@@ -1520,22 +1536,52 @@ def _update_attempt(path: Path | None, updates: Mapping[str, Any]) -> bool:
     return True
 
 
-def _attempt_beside(output: Path, recorded: Path | None) -> Path | None:
-    """The attempt record beside ``output``, when the job file names that record.
+_CREDIT_ROLES = ("scheduled", "spare")
 
-    A job file names its record by file name. The script never writes a record elsewhere.
+
+def _require_series(*, slot_id: str | None, tests: int, role: str) -> None:
+    """Refuse a paid main run that does not use the locked paired series design.
+
+    A scheduled or spare run on a device needs a ``slot_id`` and ``SERIES_TESTS`` tests. A
+    trial run keeps its own design, for example one test circuit.
     """
+    if slot_id is not None and tests == SERIES_TESTS:
+        return
+    raise NoiseVaultError(
+        f"a {role} run with --budget needs the locked series design with --slot-id and"
+        f" --tests {SERIES_TESTS}. The script submitted nothing",
+        hint=f"give --slot-id and --tests {SERIES_TESTS}, or --role trial for a trial run",
+    )
+
+
+def _resolve_attempt(pending: Path, submitted: Submitted) -> tuple[Path | None, str | None]:
+    """The attempt record of the submission that ``pending`` records, or why there is none.
+
+    A job file names its record by file name, and the record is in the folder of the job file,
+    whatever the output path of the collection is. The record must hold the attempt id and the
+    manifest hash of the job file. Returns the path and None, or None and the problem. A job
+    file that names no record gives None and None.
+    """
+    recorded = submitted.attempt_path
     if recorded is None:
-        return None
-    expected = beside(output, ".attempt.json")
-    if recorded.name != expected.name:
-        print(
-            f"warning: the job file names the attempt record {recorded.name}, not"
-            f" {expected.name}. The script leaves both unchanged",
-            file=sys.stderr,
+        return None, None
+    path = pending.parent / recorded.name
+    try:
+        current = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"could not read the attempt record {path} ({_reason(exc)})"
+    if not isinstance(current, dict):
+        return None, f"the attempt record {path} is not a JSON object"
+    want_id = submitted.identity.get("attempt_id")
+    if want_id is not None and current.get("attempt_id") != want_id:
+        return None, (
+            f"the attempt record {path} names attempt {current.get('attempt_id')!r}, not the"
+            f" {want_id!r} of {pending}"
         )
-        return None
-    return expected
+    want_manifest = submitted.manifest_sha256
+    if want_manifest is not None and current.get("manifest_sha256") != want_manifest:
+        return None, f"the attempt record {path} names another manifest than {pending}"
+    return path, None
 
 
 def _attempt_history(path: Path | None) -> list[Any]:
@@ -1584,10 +1630,19 @@ def counts_file(
 
     The circuits of a paid series run go in their design order. Braket reports no order of
     execution, so the series record gives ``execution_order`` "unknown".
+
+    ``planned_circuits`` always lists every planned circuit, also for an old job file with no
+    identity. A planned circuit that no accepted task holds, or that gave no counts, makes the
+    completion "partial". Raises ValueError when the identity lists other planned circuits
+    than the job file plans.
     """
     series = submitted.identity.get("series")
     logical = _logical_order(submitted.planned, series)
     circuits = [c for c in logical if c.name in ran.counts]
+    planned_circuits = [{"name": c.name, "program_hash": program_hash(c)} for c in logical]
+    given = submitted.identity.get("planned_circuits")
+    if given is not None and not _same_plan(given, planned_circuits):
+        raise ValueError("the identity lists other planned circuits than the job file plans")
     recorded: dict[str, Any] = {}
     if ran.times:
         recorded["tasks"] = list(ran.times)
@@ -1611,6 +1666,14 @@ def counts_file(
     if submitted.manifest_sha256 is not None:
         recorded["manifest_sha256"] = submitted.manifest_sha256
     recorded.update(submitted.identity)
+    if given is None:
+        recorded["planned_circuits"] = planned_circuits
+    accepted = {name for _, names in submitted.tasks for name in names}
+    if any(c.name not in ran.counts for c in logical):
+        recorded["completion"] = "partial"
+        not_submitted = [c.name for c in logical if c.name not in accepted]
+        if not_submitted:
+            recorded["not_submitted"] = not_submitted
     if series is not None:
         recorded["series"] = {**series, "execution_order": "unknown"}
     if raw_response is not None:
@@ -1665,6 +1728,17 @@ def counts_file(
             ],
         }
     )
+
+
+def _same_plan(given: Any, planned: Sequence[Mapping[str, Any]]) -> bool:
+    """True when ``given`` lists the same names and program hashes as ``planned``, in any order."""
+    if not isinstance(given, list | tuple) or not all(isinstance(g, Mapping) for g in given):
+        return False
+
+    def key(item: Mapping[str, Any]) -> tuple[str, str]:
+        return str(item.get("name")), str(item.get("program_hash"))
+
+    return sorted(map(key, given)) == sorted(map(key, planned))
 
 
 def recalibrated(target: Target, submitted: Submitted, ended_at: datetime | None) -> str | None:
@@ -1789,9 +1863,16 @@ def run(
     manifest_path = beside(output, ".manifest.json")
     pre_path = beside(output, ".device-pre.json")
     attempt_path = beside(output, ".attempt.json")
+    unresolved: str | None = None
     if collect_only or pending.exists():
         record, submitted = _resume(pending, partial)
-        submitted = replace(submitted, attempt_path=_attempt_beside(output, submitted.attempt_path))
+        attempt_found, unresolved = _resolve_attempt(pending, submitted)
+        submitted = replace(submitted, attempt_path=attempt_found)
+        if unresolved is not None:
+            print(
+                f"warning: {unresolved}. The script leaves every attempt record unchanged",
+                file=sys.stderr,
+            )
         if device_arn is not None and device_arn != submitted.arn:
             os.close(record.fd)
             raise NoiseVaultError(
@@ -1809,6 +1890,8 @@ def run(
         print(f"collecting {_tasks(submitted.tasks)} that {pending} records")
     else:
         target = open_target()
+        if budget is not None and scheduled_role in _CREDIT_ROLES and target.local is None:
+            _require_series(slot_id=slot_id, tests=tests, role=scheduled_role)
         if price is None:
             price = _price(target.arn)
         batch = prepare(
@@ -1825,12 +1908,14 @@ def run(
         _, manifest_bytes, manifest_sha256 = build_manifest(batch, target)
         hash12 = manifest_sha256[:12]
         _, pre_bytes, pre_meta = _capture_envelope(target)
+        if target.local is None and confirm_cost is None:
+            # A preview saves the design that a person reviews before it shows that design.
+            write_atomically(manifest_path, manifest_bytes)
+            write_atomically(pre_path, pre_bytes)
         print(summary(batch, target, output, manifest_hash=hash12))
         print()
         if target.local is None:
             if confirm_cost is None:
-                write_atomically(manifest_path, manifest_bytes)
-                write_atomically(pre_path, pre_bytes)
                 print(
                     f"nothing submitted. To submit, run the same command with --confirm-cost"
                     f" {_cents(batch.cost)} {hash12}"
@@ -2154,7 +2239,7 @@ def run(
                 "stopped before the script saved the counts", hint=again
             ) from None
         raise
-    _update_attempt(
+    updated = _update_attempt(
         submitted.attempt_path,
         {
             "status": "collected" if len(ran.counts) == len(submitted.planned) else "partial",
@@ -2178,14 +2263,25 @@ def run(
             ),
         },
     )
-    try:
-        record.drop()
-    except OSError as exc:
+    if unresolved is None and submitted.attempt_path is not None and not updated:
+        unresolved = f"could not record the counts in the attempt record {submitted.attempt_path}"
+    if unresolved is not None:
+        os.close(record.fd)
         print(
-            f"warning: could not delete {pending} ({_reason(exc)}). The script saved the counts,"
-            " so you can delete the job file",
+            f"error: {unresolved}. The script saved the counts in {output} and kept {pending},"
+            " so the attempt stays unresolved. Find the attempt record of these tasks and"
+            " record the counts in it before you delete the job file",
             file=sys.stderr,
         )
+    else:
+        try:
+            record.drop()
+        except OSError as exc:
+            print(
+                f"warning: could not delete {pending} ({_reason(exc)}). The script saved the"
+                " counts, so you can delete the job file",
+                file=sys.stderr,
+            )
     if check:
         print(
             f"warning: {check}. The counts file marks the calibration check inconclusive",
