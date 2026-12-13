@@ -18,6 +18,7 @@ import sys
 import tarfile
 import zipfile
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -160,6 +161,7 @@ study_yml = load(STUDY)
 gate = _module(campaign_yml, "gate", "check")
 restore = _module(campaign_yml, "campaign", "restore")
 preflight = _module(campaign_yml, "campaign", "preflight")
+submit = _module(campaign_yml, "campaign", "submit")
 study_restore = _module(study_yml, "results", "restore")
 receipt = _module(study_yml, "results", "receipt")
 
@@ -319,13 +321,22 @@ def test_the_submission_runs_only_after_the_check_and_the_check_needs_no_secret(
     assert names.index("Restore the campaign folder of the last run") < check
     assert check < names.index("Run this week's jobs and collect earlier jobs")
     run = _step(campaign_yml, "campaign", "Run this week's jobs and collect earlier jobs")
+    assert run["id"] == "submit"
     assert run["if"] == "steps.preflight.outputs.mode == 'submit'"
     assert _step(campaign_yml, "campaign", "preflight")["env"] == {
         "RESTORE_STATE": "${{ steps.restore.outputs.state }}"
     }
-    assert "python -I -" in _step(campaign_yml, "campaign", "preflight")["run"]
+    check_run = _step(campaign_yml, "campaign", "preflight")["run"]
+    assert "cat > \"$RUNNER_TEMP/campaign_check.py\" <<'PY'" in check_run
+    assert check_run.rstrip().endswith('python -I "$RUNNER_TEMP/campaign_check.py"')
+    # The submission step never calls the command line of the campaign with every chain at once.
+    assert "scripts/ibm_campaign.py" not in run["run"]
+    assert "python -I - > \"$log\" 2>&1 <<'PY'" in run["run"]
     blocked = _step(campaign_yml, "campaign", "Stop when submission is blocked")
-    assert blocked["if"] == "always() && steps.preflight.outputs.blocked != ''"
+    assert blocked["if"] == (
+        "always() && (steps.preflight.outputs.blocked != '' || steps.submit.outputs.blocked != '')"
+    )
+    assert blocked["env"] == {"STOPPED": "${{ steps.submit.outputs.blocked }}"}
     encrypt = _step(campaign_yml, "campaign", "encrypt")
     assert encrypt["if"] == "always() && steps.restore.outcome == 'success'"
 
@@ -360,6 +371,7 @@ def _run_record(run_id: int, day: int, **changes: Any) -> dict[str, Any]:
         "id": run_id,
         "run_attempt": 1,
         "run_started_at": _when(day),
+        "updated_at": _when(day, 10),
         "status": "completed",
         "conclusion": "success",
         "event": "schedule",
@@ -556,6 +568,34 @@ def test_a_rerun_attempt_is_ordered_by_its_own_start() -> None:
     assert _chosen(api) == (702, 1, 12)
 
 
+@pytest.mark.parametrize("status", ["queued", "pending", "waiting", "requested"])
+def test_a_queued_rerun_never_hides_the_archive_of_its_earlier_attempt(status: str) -> None:
+    # Run 800 saved artifact 100 on 10 December. Attempt 1 of run 801 saved artifact 101 on 11
+    # December. Attempt 2 of run 801 waits to start since 12 December.
+    queued = _run_record(801, 12, run_attempt=2, status=status, conclusion=None)
+    runs = [queued, _run_record(800, 10)]
+    attempts = {(801, 1): _run_record(801, 11)}
+    artifacts = [_artifact(100, 800, 10), _artifact(101, 801, 11)]
+    assert _chosen(FakeGitHub(runs, artifacts, attempts=attempts)) == (801, 1, 101)
+    # With no start time, or with the earlier attempt's start echoed, no upper bound hides it.
+    for start in (None, _when(11)):
+        unstarted = [{**queued, "run_started_at": start}, _run_record(800, 10)]
+        assert _chosen(FakeGitHub(unstarted, artifacts, attempts=attempts)) == (801, 1, 101)
+    # The earlier attempt saved no archive, so the older archive of run 800 is never taken.
+    lost = FakeGitHub(runs, [_artifact(100, 800, 10)], attempts=attempts)
+    with pytest.raises(restore.Blocked, match="run 801 .attempt 1. may have submitted jobs"):
+        restore.choose(lost, _ctx())
+    skipped = FakeGitHub(runs, [_artifact(100, 800, 10)], {(801, 1): _jobs("skipped")}, attempts)
+    assert _chosen(skipped) == (800, 1, 100)
+    # An earlier attempt that has not finished stops the restore.
+    running = {(801, 1): _run_record(801, 11, status="in_progress")}
+    with pytest.raises(restore.Blocked, match="run 801 .attempt 1. has not finished"):
+        restore.choose(FakeGitHub(runs, artifacts, attempts=running), _ctx())
+    # A first attempt that waits to start has no earlier attempt, so it is skipped.
+    first = [_run_record(801, 12, status=status, conclusion=None), _run_record(800, 10)]
+    assert _chosen(FakeGitHub(first, artifacts)) == (800, 1, 100)
+
+
 def test_two_archives_with_one_time_make_the_lineage_ambiguous() -> None:
     api = FakeGitHub([_run_record(701, 10)], [_artifact(11, 701, 10), _artifact(12, 701, 10)])
     with pytest.raises(restore.Blocked, match="same time"):
@@ -720,7 +760,7 @@ def test_a_submission_with_no_known_outcome_turns_the_run_into_collection(tmp_pa
 def test_a_chain_with_counts_a_job_or_a_recorded_outcome_blocks_nothing(tmp_path: Path) -> None:
     week = tmp_path / "ibm_fez" / "2026-12-07"
     _usage(week, "best-deep")
-    (week / "best-deep.counts.json").write_text("{}")
+    _counts(week, "best-deep", datetime(2026, 12, 8, 9, tzinfo=UTC))
     _usage(week, "median-deep")
     _job_file(week, "median-deep.abc.job.json", {"planned": []}, {"job_id": "abc"})
     _usage(week, "best", disposition="no job in the IBM account")
@@ -742,6 +782,69 @@ def test_a_damaged_usage_file_blocks_submission(tmp_path: Path) -> None:
     assert _check(tmp_path, date(2026, 12, 10))[2] == "unresolved"
 
 
+DAMAGED_COUNTS = {
+    "cut short": "{",
+    "empty object": "{}",
+    "not an object": "[]",
+    "no circuits": json.dumps({"run_at": "2026-12-15T09:00:00Z", "circuits": []}),
+    "circuits not a list": json.dumps({"run_at": "2026-12-15T09:00:00Z", "circuits": {}}),
+    "no start": json.dumps({"circuits": [{"name": "readout_1"}]}),
+    "empty start": json.dumps({"run_at": " ", "circuits": [{"name": "readout_1"}]}),
+}
+
+
+@pytest.mark.parametrize("text", DAMAGED_COUNTS.values(), ids=list(DAMAGED_COUNTS))
+def test_a_damaged_counts_file_is_no_known_outcome_and_blocks_every_chain(
+    tmp_path: Path, text: str
+) -> None:
+    from fake_ibm import load_script
+
+    script = load_script("ibm_campaign")
+    # A 14 s reservation with a null disposition, beside a counts file that holds only "{".
+    week = tmp_path / "ibm_fez" / DECEMBER_14.isoformat()
+    _usage(week, "best-deep", disposition=None)
+    (week / "best-deep.counts.json").write_text(text)
+    assert _check(tmp_path, DECEMBER_14) == ("collect", [], "unresolved")
+    assert preflight.unresolved(week, "best-deep") is script._unresolved(week, "best-deep") is True
+    # With no usage file, the damaged counts file still blocks a chain of another device.
+    (week / "best-deep.usage.json").unlink()
+    _usage(tmp_path / "ibm_kingston" / "2026-12-07", "median-deep", disposition="not submitted")
+    assert _check(tmp_path, DECEMBER_14) == ("collect", [], "unresolved")
+    assert preflight.exposure(tmp_path) == "unresolved"
+    assert script.Campaign(root=tmp_path, account=None, budget=None)._unknown() == [
+        ("ibm_fez", DECEMBER_14.isoformat(), "best-deep")
+    ]
+    _counts(week, "best-deep", datetime(2026, 12, 15, 9, tzinfo=UTC))
+    assert _check(tmp_path, DECEMBER_14) == ("submit", [], None)
+    assert script.Campaign(root=tmp_path, account=None, budget=None)._unknown() == []
+
+
+def test_compressed_counts_alone_are_no_known_outcome_in_either_check(tmp_path: Path) -> None:
+    # The frozen code reads only best-deep.counts.json. With the compressed file alone it would
+    # submit the chain again, so both checks block every new job.
+    from fake_ibm import load_script
+
+    script = load_script("ibm_campaign")
+    week = tmp_path / "ibm_fez" / DECEMBER_14.isoformat()
+    _usage(week, "best-deep")
+    _counts(week, "best-deep", datetime(2026, 12, 15, 9, tzinfo=UTC), gz=True)
+    assert _check(tmp_path, DECEMBER_14) == ("collect", [], "unresolved")
+    for unresolved in (preflight.unresolved, script._unresolved):
+        assert unresolved(week, "best-deep") is True
+    (week / "best-deep.usage.json").unlink()
+    assert _check(tmp_path, DECEMBER_14) == ("collect", [], "unresolved")
+    assert script.Campaign(root=tmp_path, account=None, budget=None)._unknown() == [
+        ("ibm_fez", DECEMBER_14.isoformat(), "best-deep")
+    ]
+    # A whole .counts.json beside the compressed file is a known outcome in both checks.
+    _usage(week, "best-deep")
+    _counts(week, "best-deep", datetime(2026, 12, 15, 9, tzinfo=UTC))
+    assert _check(tmp_path, DECEMBER_14) == ("submit", [], None)
+    for unresolved in (preflight.unresolved, script._unresolved):
+        assert unresolved(week, "best-deep") is False
+    assert script.Campaign(root=tmp_path, account=None, budget=None)._unknown() == []
+
+
 # A lone usage file of a 14 s job under ibm_fez/2026-12-14 blocks the run of 14 December. No file
 # beside it is a known outcome unless it holds a job id that IBM confirmed under a name that
 # agrees with it.
@@ -758,6 +861,18 @@ NOT_A_KNOWN_JOB = {
     "padded id": ("best-deep.job.json", [{"planned": []}, {"job_id": " job-1"}]),
     "not an object": ("best-deep.job.json", [["job_id", "job-1"]]),
     "blank line": ("best-deep.job.json", [{"job_id": "job-1"}, "\n"]),
+    "two different ids": (
+        "best-deep.job.json",
+        [{"planned": []}, {"job_id": "a"}, {"job_id": "b"}],
+    ),
+    "the same id twice": (
+        "best-deep.job.json",
+        [{"planned": []}, {"job_id": "a"}, {"job_id": "a"}],
+    ),
+    "an id in the plan and after it": (
+        "best-deep.job.json",
+        [{"planned": [], "job_id": "a"}, {"job_id": "a"}],
+    ),
     "suffix under another name": ("best-deep.other.job.json", [{"job_id": "job-1"}]),
     "junk under the chain name": ("best-deep.x.job.json", ["plan\n"]),
     "unknown chain": ("best-deeper.job.json", [{"job_id": "job-1"}]),
@@ -838,6 +953,13 @@ def test_a_campaign_folder_without_a_proven_origin_blocks_submission(tmp_path: P
     missing.mkdir()
     (missing / "._junk").write_text("")
     assert _check(missing, DECEMBER_14) == ("collect", [], "restore_unverified")
+    # Logs, or device and week folders with no file, are no campaign state.
+    (missing / "logs").mkdir()
+    (missing / "logs" / "2026-12-07T0741Z.log").write_text("log")
+    (missing / "logs" / "2026-12-07T0741Z.packages.txt").write_text("numpy==2")
+    (missing / "ibm_fez" / "2026-12-07").mkdir(parents=True)
+    assert _check(missing, DECEMBER_14) == ("collect", [], "restore_unverified")
+    assert _check(missing, DECEMBER_14, origin="start_empty") == ("submit", [], None)
     _usage(missing / "ibm_fez" / "2026-12-07", "best-deep", disposition="not submitted")
     assert _check(missing, DECEMBER_14) == ("submit", [], None)
     assert _check(missing, DECEMBER_14, origin="")[2] == "restore_unverified"
@@ -962,6 +1084,323 @@ def test_the_collection_step_submits_nothing_with_the_campaign_code() -> None:
     assert "def _submit(self, device: str, today: date)" in frozen.stdout
 
 
+# The submission step: one device and one chain at a time, with the check before and after each.
+
+
+@dataclass(frozen=True)
+class _Status:
+    device: str
+    week: str
+    chain: str
+    state: str
+    detail: str = ""
+
+
+def _fake_campaign(lost: set[str], calls: list[tuple[Any, ...]]) -> SimpleNamespace:
+    """A campaign module whose Campaign saves the files of a submission. A chain in ``lost``
+    keeps only its usage file, as after a reply that IBM never sent."""
+
+    @dataclass
+    class Campaign:
+        root: Path
+        account: Any
+        budget: Any
+        shots: int
+        wait: bool
+        kinds: tuple[str, ...]
+
+        def run(self, devices: list[str], today: date) -> list[_Status]:
+            calls.append((tuple(devices), self.kinds, self.wait, self.shots))
+            found = []
+            for device in devices:
+                week = self.root / device / today.isoformat()
+                for kind in self.kinds:
+                    _usage(week, kind)
+                    if kind in lost:
+                        found.append(_Status(device, week.name, kind, "error", "secret-job"))
+                        continue
+                    _job_file(week, f"{kind}.job.json")
+                    found.append(_Status(device, week.name, kind, "submitted", "now"))
+                for job in sorted(week.glob("*.job.json")) if self.kinds else ():
+                    found.append(_Status(device, week.name, job.name, "submitted", "earlier"))
+                if self.wait:
+                    found += [_Status(device, week.name, "-", "collected")]
+            return found
+
+    return SimpleNamespace(
+        Campaign=Campaign,
+        Budget=lambda remaining, reserve: ("budget", remaining, reserve),
+        DEFAULT_RESERVE_S=20.0,
+        Status=_Status,
+        SUITE_CHAINS=("best-deep", "median-deep"),
+        TRIAL_CHAINS=("best-trial", "median-trial"),
+        CHAINS=("best", "median"),
+    )
+
+
+def test_the_submission_step_submits_one_chain_at_a_time_and_stops_at_an_unknown_outcome(
+    tmp_path: Path,
+) -> None:
+    account = SimpleNamespace(remaining_s=lambda: 600.0)
+    devices = ["ibm_fez", "ibm_kingston"]
+    calls: list[tuple[Any, ...]] = []
+    module = _fake_campaign(set(), calls)
+    kinds = submit.kinds_of(module, "deep")
+    assert kinds == ("best-deep", "median-deep")
+    clean = tmp_path / "clean"
+    statuses, blocked = submit.submit_week(
+        module, account, clean, devices, kinds, 1250, DECEMBER_14, preflight.exposure
+    )
+    assert blocked is None
+    assert calls == [
+        (("ibm_fez",), ("best-deep",), False, 1250),
+        (("ibm_fez",), ("median-deep",), False, 1250),
+        (("ibm_kingston",), ("best-deep",), False, 1250),
+        (("ibm_kingston",), ("median-deep",), False, 1250),
+        (("ibm_fez", "ibm_kingston"), (), True, 1250),
+    ]
+    assert all(s.detail != "earlier" for s in statuses)
+    assert [s.state for s in statuses].count("submitted") == 4
+
+    # IBM accepts best-deep of Fez, and the reply is lost. No other chain gets a job.
+    calls.clear()
+    lost = tmp_path / "lost"
+    statuses, blocked = submit.submit_week(
+        _fake_campaign({"best-deep"}, calls),
+        account,
+        lost,
+        devices,
+        kinds,
+        1250,
+        DECEMBER_14,
+        preflight.exposure,
+    )
+    assert blocked == "unresolved"
+    assert calls == [
+        (("ibm_fez",), ("best-deep",), False, 1250),
+        (("ibm_fez", "ibm_kingston"), (), True, 1250),
+    ]
+    week = lost / "ibm_fez" / DECEMBER_14.isoformat()
+    assert sorted(p.name for p in week.iterdir()) == ["best-deep.usage.json"]
+    assert not (lost / "ibm_kingston").exists()
+    assert ("best-deep", "error") in [(s.chain, s.state) for s in statuses]
+
+    # A folder that already holds an unknown outcome submits nothing and only collects.
+    calls.clear()
+    statuses, blocked = submit.submit_week(
+        _fake_campaign(set(), calls),
+        account,
+        lost,
+        devices,
+        kinds,
+        1250,
+        DECEMBER_14,
+        preflight.exposure,
+    )
+    assert blocked == "unresolved"
+    assert calls == [(("ibm_fez", "ibm_kingston"), (), True, 1250)]
+
+
+def test_an_exception_of_the_campaign_code_stops_every_later_submission(tmp_path: Path) -> None:
+    calls: list[tuple[Any, ...]] = []
+    module = _fake_campaign(set(), calls)
+    real = module.Campaign.run
+
+    def broken(self: Any, devices: list[str], today: date) -> list[_Status]:
+        if self.kinds == ("best-deep",):
+            calls.append((tuple(devices), self.kinds, self.wait, self.shots))
+            raise RuntimeError("secret-job")
+        return real(self, devices, today)
+
+    module.Campaign.run = broken
+    statuses, blocked = submit.submit_week(
+        module,
+        SimpleNamespace(remaining_s=lambda: 600.0),
+        tmp_path,
+        ["ibm_fez"],
+        ("best-deep", "median-deep"),
+        1250,
+        DECEMBER_14,
+        preflight.exposure,
+    )
+    assert blocked == "unresolved"
+    assert [c[1] for c in calls] == [("best-deep",), ()]
+    assert (statuses[0].chain, statuses[0].state, statuses[0].detail) == (
+        "best-deep",
+        "error",
+        "RuntimeError",
+    )
+
+
+_FROZEN_DRIVER = """
+import json
+import contextlib
+import importlib.util
+import io
+import sys
+import warnings
+from datetime import date
+from pathlib import Path
+
+frozen, check_path, step_path, work = map(Path, sys.argv[1:5])
+sys.path[:0] = [str(frozen / "src"), str(frozen / "scripts")]
+
+import noisevault as nv
+import ibm_campaign as campaign
+import run_on_ibm
+from noisevault import compat
+
+assert Path(nv.__file__).is_relative_to(frozen), nv.__file__
+assert Path(campaign.__file__).parent == frozen / "scripts"
+assert Path(run_on_ibm.__file__).parent == frozen / "scripts"
+
+
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+check = load(check_path, "campaign_check")
+step = load(step_path, "submit_step")
+
+from qiskit_ibm_runtime.fake_provider import FakeFez
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")
+    fez = FakeFez()
+profile = nv.from_qiskit_backend(fez)
+base = compat.ibm_sampler()
+
+
+class _AcceptedJob:
+    def __init__(self, job_id):
+        self._id = job_id
+
+    def job_id(self):
+        return self._id
+
+
+def scenario(root, control):
+    accepted, jobs = [], {}
+
+    class LostReply(base):
+        def run(self, pubs, **options):
+            job_id = f"fake-job-{len(accepted) + 1}"
+            job = _AcceptedJob(job_id)
+            accepted.append(job_id)
+            jobs[job_id] = job
+            if len(accepted) == 1:
+                raise TimeoutError("read timed out")
+            return job
+
+    compat.ibm_sampler = lambda: LostReply
+    account = campaign.Account(
+        pull=lambda device, at: profile,
+        open_backend=lambda device, fractional: fez,
+        open_job=lambda job_id: jobs[job_id],
+        remaining_s=lambda: 600.0,
+    )
+    today = date(2026, 12, 14)
+    with contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if control:
+            statuses, blocked = step.submit_week(
+                campaign,
+                account,
+                root,
+                ["ibm_fez"],
+                campaign.CHAINS,
+                100,
+                today,
+                check.exposure,
+            )
+        else:
+            budget = campaign.Budget(account.remaining_s, campaign.DEFAULT_RESERVE_S)
+            statuses = campaign.Campaign(
+                root=root,
+                account=account,
+                budget=budget,
+                shots=100,
+                wait=False,
+                kinds=campaign.CHAINS,
+            ).run(["ibm_fez"], today)
+            blocked = None
+    week = root / "ibm_fez" / today.isoformat()
+    return {
+        "accepted": len(accepted),
+        "blocked": blocked,
+        "statuses": [[s.chain, s.state] for s in statuses],
+        "files": sorted(p.name for p in week.iterdir() if ".job." in p.name or ".usage." in p.name),
+        "after": check.exposure(root),
+    }
+
+
+print(
+    json.dumps(
+        {
+            "deep_kinds": list(step.kinds_of(campaign, "deep")),
+            "alone": scenario(work / "alone", False),
+            "step": scenario(work / "step", True),
+        }
+    )
+)
+"""
+
+
+def test_the_frozen_campaign_code_gets_one_job_after_a_lost_reply(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_ibm_runtime")
+    frozen = tmp_path / "frozen"
+    frozen.mkdir()
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", FROZEN_SHA, "src", "scripts"],
+        cwd=ROOT,
+        capture_output=True,
+    )
+    if archive.returncode != 0:
+        pytest.skip("this clone has no commit of realism-study-v1")
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        tar.extractall(frozen, filter="data")
+    check_path, step_path = tmp_path / "campaign_check.py", tmp_path / "submit_step.py"
+    check_path.write_text(_python(_step(campaign_yml, "campaign", "preflight")))
+    step_path.write_text(_python(_step(campaign_yml, "campaign", "submit")))
+    driver = tmp_path / "driver.py"
+    driver.write_text(_FROZEN_DRIVER)
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["NOISEVAULT_HOME"] = str(tmp_path / "nv_home")
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(driver),
+            str(frozen),
+            str(check_path),
+            str(step_path),
+            str(tmp_path),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=900,
+    )
+    assert done.returncode == 0, done.stderr[-4000:]
+    found = json.loads(done.stdout.strip().splitlines()[-1])
+    assert found["deep_kinds"] == ["best-deep", "median-deep"]
+    # The frozen code alone goes on after the lost reply: IBM accepts a second job.
+    alone = found["alone"]
+    assert alone["accepted"] == 2
+    assert alone["statuses"] == [["best", "error"], ["median", "submitted"]]
+    # The step stops at once: one job, the usage file of best, and no median file.
+    step = found["step"]
+    assert step["accepted"] == 1
+    assert step["blocked"] == "unresolved" and step["after"] == "unresolved"
+    assert step["files"] == ["best.usage.json"]
+    assert ["median", "submitted"] not in step["statuses"]
+    assert step["statuses"][0] == ["best", "error"]
+
+
 # The parent of a study run.
 
 
@@ -971,7 +1410,12 @@ def _study_ctx() -> dict[str, Any]:
 
 def test_the_study_takes_the_archive_of_its_exact_parent_attempt() -> None:
     run = _run_record(
-        48683059379, 11, conclusion="failure", run_attempt=2, run_started_at=_when(12)
+        48683059379,
+        11,
+        conclusion="failure",
+        run_attempt=2,
+        run_started_at=_when(12),
+        updated_at=_when(12, 10),
     )
     attempts = {(48683059379, 1): _run_record(48683059379, 11, conclusion="failure")}
     artifacts = [_artifact(16472253142, 48683059379, 11), _artifact(17000000000, 48683059379, 12)]
@@ -1035,6 +1479,28 @@ def test_an_archive_of_a_rerun_never_counts_for_an_earlier_attempt() -> None:
             None,
             "parent_attempt_changed",
         )
+
+
+@pytest.mark.parametrize(
+    "updated_at", [None, "", "not a time", 5], ids=["null", "empty", "text", "number"]
+)
+def test_a_latest_parent_attempt_with_no_verified_end_is_blocked(updated_at: Any) -> None:
+    # Run 801, attempt 1, gives no valid time of its last update. Without that upper bound the
+    # archive 102 of a later rerun could count for attempt 1.
+    artifacts = [_artifact(101, 801, 11, 9), _artifact(102, 801, 12, 9)]
+    missing = _run_record(801, 11)
+    del missing["updated_at"]
+    for run in (
+        missing,
+        _run_record(801, 11, updated_at=updated_at),
+        _run_record(801, 11, updated_at=_when(10, 10)),
+    ):
+        assert study_restore.parent_archive(FakeGitHub([run], artifacts), _study_ctx(), 801, 1)[
+            1:
+        ] == (None, "parent_window_unverified")
+    bounded = _run_record(801, 11, updated_at=_when(11, 10))
+    found = study_restore.parent_archive(FakeGitHub([bounded], artifacts), _study_ctx(), 801, 1)
+    assert (found[1]["id"], found[2]) == (101, None)
 
 
 def test_a_parent_without_its_own_archive_is_blocked_and_gets_no_other_one() -> None:
@@ -1346,6 +1812,27 @@ def test_a_slot_credits_only_a_run_of_its_own_week_with_its_own_counts(tmp_path:
     _counts(week_5, "best-deep", late)
     slots, _, _, _ = receipt.ledger(tmp_path, None, now)
     assert _status(slots, 5, "ibm_fez", "best") == ("late", "2026-12-21")
+
+
+def test_every_row_of_a_slot_counts_in_any_order(tmp_path: Path) -> None:
+    week = tmp_path / "ibm_fez" / _week_start(1).isoformat()
+    run_at = _start(1)
+    digest = _counts(week, "best-deep", run_at)
+    clean = _row("ibm_fez", "best", run_at, digest)
+    cases = [
+        ([clean, {**clean, "marked": True}], "marked"),
+        ([clean, {**clean, "pending": ["ages"]}], "pending"),
+        ([clean, {**clean, "scores": {}}], "unscorable"),
+        ([clean, {**clean, "scores": {"two_factor": {"test_far": {}}}}], "duplicate"),
+        ([clean, dict(clean)], "complete"),
+        ([clean, {**clean, "marked": True, "counts_sha256": "sha256:" + "0" * 64}], "unmatched"),
+        ([clean, {**clean, "trial": True}], "unmatched"),
+        ([clean, {**clean, "device": "ibm_kingston"}], "unmatched"),
+    ]
+    for rows, status in cases:
+        for ordered in (rows, rows[::-1]):
+            slots, _, _, _ = receipt.ledger(tmp_path, {"rows": ordered, "failures": []}, NOW)
+            assert _status(slots, 1, "ibm_fez", "best") == (status, "2026-11-16"), ordered
 
 
 def test_a_counts_file_that_the_analysis_could_not_read_is_unscorable(tmp_path: Path) -> None:

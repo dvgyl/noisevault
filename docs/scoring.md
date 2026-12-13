@@ -55,7 +55,8 @@ On hardware Class C runs (unattested probabilities, filtered results, enabled mi
 It keeps descriptive log and quadratic scores while suppressing the multinomial p-value (`null` in JSON).
 A profile fitted on the scored shots gets the same treatment.
 Its `excess_noise_mean`, `excess_noise_95`, and `p_value` are `null`, and its text shows `-` in the `noise 95%` column.
-Simulated files (`source: "simulated"`) always compute full p-values normally.
+In `nv score --wide`, such a model gives no rate p-values, no `events_margin` (`null` in JSON), and no verdict, and its text says `no test ran (training reuse)`.
+Simulated files (`source: "simulated"`) compute full p-values, except for a profile fitted on the scored shots.
 
 ## The paired test
 

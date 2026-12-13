@@ -87,7 +87,29 @@ _ATTEMPT_STATUS: Mapping[str, CompletionStatus] = {
     "partial": "partial",
     "failed": "failed",
     "cancelled": "failed",
+    # An attempt that never reached a final state proves no complete run.
+    "submitted": "partial",
+    "created": "partial",
+    "queued": "partial",
+    "running": "partial",
+    "pending": "partial",
 }
+# Entry states that prove no complete result for the circuit of the entry.
+_INCOMPLETE_ENTRY_STATES = frozenset(
+    {
+        "failed",
+        "cancelled",
+        "partial",
+        "unconfirmed",
+        "unknown",
+        "incomplete",
+        "running",
+        "queued",
+        "created",
+        "submitted",
+    }
+)
+_MITIGATION_KEYS = ("mitigation", "mitigation_status", "error_mitigation")
 
 
 @dataclass(frozen=True)
@@ -254,19 +276,26 @@ def qualify_run(
     count_origin, evidence_class, origin_reasons = classify_counts(counts, attestation=attestation)
     device_type: DeviceType = "simulator" if counts.source == "simulated" else "qpu"
     options = counts.execution.options
-    route = _route(counts, device_type)
+    route, route_conflict = _route_and_conflict(counts, device_type)
     reasons: list[IneligibleReason] = list(origin_reasons)
     subset = is_analytical_subset(counts)
+    if route_conflict:
+        _add(reasons, "contradictory_attempt")
 
-    if (
-        device_type == "qpu"
-        and route.startswith("braket_")
-        and _relies_on_probabilities(counts, options)
+    qpu = device_type == "qpu"
+    if qpu and (
+        (route.startswith("braket_") and _relies_on_probabilities(counts, options))
+        or _flags_contradict_per_shot(options)
     ):
         evidence_class = "C"
         if count_origin not in ("filtered", "unknown"):
             count_origin = "probabilities_unattested"
         _add(reasons, "class_b_unsupported_for_route")
+        _add(reasons, "class_c_origin")
+
+    if qpu and not _mitigation_proved_off(counts, options, route=route):
+        evidence_class = "C"
+        _add(reasons, "missing_entry_provenance")
         _add(reasons, "class_c_origin")
 
     binding = _calibration_binding(counts, device_type)
@@ -284,7 +313,7 @@ def qualify_run(
         _add(reasons, reason)
         completion = _worst(_COMPLETION_ORDER, completion, "partial")
     if attempt is not None:
-        completion = _reconcile_attempt(counts, attempt, completion, reasons)
+        completion = _reconcile_attempt(counts, attempt, completion, reasons, route=route)
     if completion != "complete":
         _add(reasons, "incomplete_run")
 
@@ -565,6 +594,83 @@ def _corroborated_per_shot(entry: Mapping[str, Any], is_program_set: bool) -> bo
     )
 
 
+def _flags_contradict_per_shot(options: Mapping[str, Any]) -> bool:
+    """True when the device flags of an entry say that its counts did not come from shots.
+
+    Flags that deny measurements from the device, or that report probabilities that no
+    measurement flag corroborates, mark the counts as computed from probabilities. A saved
+    probability vector is not needed. The flags can be in the ``flags`` mapping of the entry or
+    at its top level, and a denial in either place counts.
+    """
+    raw = options.get("entries")
+    if not _is_list(raw):
+        return False
+    is_program_set = options.get("program_set") is True
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        corroborated = _corroborated_per_shot(entry, is_program_set)
+        nested = entry.get("flags")
+        for flags in (nested if isinstance(nested, Mapping) else {}, entry):
+            if flags.get("measurements_from_device") is False:
+                return True
+            if (
+                flags.get("measurements_copied_from_device") is False
+                and flags.get("measurement_counts_copied_from_device") is False
+            ):
+                return True
+            if not corroborated and (
+                flags.get("probabilities_from_device") is True
+                or flags.get("measurement_probabilities_copied_from_device") is True
+            ):
+                return True
+    return False
+
+
+def _off(value: Any) -> bool | None:
+    """True for a recorded mitigation state that is off, False for any other state, and None
+    when nothing is recorded."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, str):
+        return value.strip().lower() in _MITIGATION_OFF
+    return False
+
+
+def _recorded_mitigation(mapping: Mapping[str, Any]) -> bool | None:
+    states = [_off(mapping.get(key)) for key in _MITIGATION_KEYS]
+    found = [state for state in states if state is not None]
+    return None if not found else all(found)
+
+
+def _mitigation_proved_off(
+    counts: MeasuredCounts, options: Mapping[str, Any], *, route: str
+) -> bool:
+    """True unless a Braket run, or a hardware run with entries, fails to record mitigation off.
+
+    Each circuit needs an explicit off state in its entry or in the run options. A missing or
+    null state on both proves nothing.
+    """
+    entries = options.get("entries")
+    if not route.startswith("braket_") and entries is None:
+        return True
+    run_level = _recorded_mitigation(options)
+    if run_level is False:
+        return False
+    matched = _match_entries(counts.circuits, entries) or []
+    by_name = {circuit.name: entry for circuit, entry in matched}
+    for circuit in counts.circuits:
+        entry = by_name.get(circuit.name)
+        state = None if entry is None else _recorded_mitigation(entry)
+        if state is None:
+            state = run_level
+        if state is not True:
+            return False
+    return True
+
+
 def _states_reconstruction(block: Any) -> bool:
     """True when a run-level probability block states that the counts came from probabilities."""
     if not isinstance(block, Mapping):
@@ -664,6 +770,8 @@ def _reconcile_attempt(
     attempt: Mapping[str, Any],
     completion: CompletionStatus,
     reasons: list[IneligibleReason],
+    *,
+    route: str,
 ) -> CompletionStatus:
     """Reconcile every field of an attempt record with the counts that it names."""
     status = _attempt_status(attempt)
@@ -688,16 +796,130 @@ def _reconcile_attempt(
     ):
         _add(reasons, "missing_executed_mapping")
     options = counts.execution.options
-    for key in ("manifest_sha256", "slot_id", "scheduled_role"):
+    for key in ("attempt_id", "manifest_sha256", "slot_id", "scheduled_role"):
         mine, theirs = options.get(key), attempt.get(key)
         if mine is not None and theirs is not None and mine != theirs:
             _add(reasons, "contradictory_attempt")
+    if _execution_conflicts(counts, attempt, route=route):
+        _add(reasons, "contradictory_attempt")
     carried = attempt.get("ineligible_reasons")
     if _is_list(carried):
         for item in carried:
             if isinstance(item, str) and item in _VALID_REASONS and item not in _PRE_COUNTS_REASONS:
                 _add(reasons, cast(IneligibleReason, item))
     return completion
+
+
+def attempt_contradicts(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bool:
+    """True when an attempt record and the counts that it names disagree on an execution field.
+
+    The fields are the device and its ARN, the profile fingerprint, the device capture before
+    the run, the route and the requested shots. A field that only one side records is no
+    contradiction.
+    """
+    device_type: DeviceType = "simulator" if counts.source == "simulated" else "qpu"
+    route, _ = _route_and_conflict(counts, device_type)
+    return _execution_conflicts(counts, attempt, route=route)
+
+
+def _device_key(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _hex_digest(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip().lower().removeprefix("sha256:")
+
+
+def _capture_digests(options: Mapping[str, Any]) -> set[str]:
+    """The digests of the device capture before the run that the counts record."""
+    found = {_hex_digest(options.get(key)) for key in ("pre_capture_sha256", "raw_device_sha256")}
+    capture = options.get("device_capture")
+    pre = capture.get("pre") if isinstance(capture, Mapping) else None
+    if isinstance(pre, Mapping):
+        found.add(_hex_digest(pre.get("sha256")))
+    return {digest for digest in found if digest is not None}
+
+
+def _execution_conflicts(counts: MeasuredCounts, attempt: Mapping[str, Any], *, route: str) -> bool:
+    options = counts.execution.options
+    raw_device = attempt.get("device")
+    if raw_device is not None:
+        device = _device_key(raw_device)
+        if device is None or device not in {
+            _device_key(counts.profile.id),
+            _device_key(counts.backend),
+        }:
+            return True
+    arn, recorded_arn = attempt.get("device_arn"), options.get("device")
+    if arn is not None and recorded_arn is not None and arn != recorded_arn:
+        return True
+    fingerprint = attempt.get("profile_fingerprint")
+    if fingerprint is not None and _hex_digest(fingerprint) != _hex_digest(
+        counts.profile.fingerprint
+    ):
+        return True
+    recorded = _capture_digests(options)
+    claimed_digests: set[str] = set()
+    for key in ("raw_device_sha256", "pre_capture_sha256"):
+        raw_digest = attempt.get(key)
+        if raw_digest is None:
+            continue
+        claimed = _hex_digest(raw_digest)
+        if claimed is None:
+            return True
+        claimed_digests.add(claimed)
+    if len(claimed_digests) > 1 or (claimed_digests and recorded and recorded != claimed_digests):
+        return True
+    claimed_route = attempt.get("route")
+    if claimed_route is not None and (
+        not isinstance(claimed_route, str) or claimed_route.strip() != route
+    ):
+        return True
+    return _requests_conflict(counts, attempt)
+
+
+def _requests_conflict(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bool:
+    """True when the shot request of the attempt differs from a request that the counts record."""
+    claimed = attempt.get("requested_shots")
+    if claimed is None and _is_request(attempt.get("shots")):
+        claimed = attempt["shots"]
+    if claimed is None:
+        return False
+    options = counts.execution.options
+    matched = _match_entries(counts.circuits, options.get("entries")) or []
+    by_name = {circuit.name: entry for circuit, entry in matched}
+    for circuit in counts.circuits:
+        if isinstance(claimed, Mapping):
+            if circuit.name not in claimed:
+                continue
+            want = claimed[circuit.name]
+        else:
+            want = claimed
+        if not _is_request(want):
+            return True
+        recorded = _requested_shots(options, by_name.get(circuit.name), circuit.name)
+        if recorded is not None and recorded != want:
+            return True
+    return False
+
+
+def publication_permitted(row: Mapping[str, Any]) -> bool:
+    """True when a table row may appear in public output and earn public credit.
+
+    A row with ``publication_permitted`` true is permitted. Any other recorded value blocks
+    it. Without a recorded value, only a simulated row and a historical early IBM row are
+    permitted. Every other hardware row needs explicit permission.
+    """
+    value = row.get("publication_permitted")
+    if value is not None:
+        return value is True
+    if row.get("source") == "simulated" or row.get("device_type") == "simulator":
+        return True
+    return row.get("scheduled_role") == "early" and row.get("route") == "ibm_open"
 
 
 def _is_ibm_sampler_v2(client: str) -> bool:
@@ -1000,15 +1222,9 @@ def _classify_explicit_origin(
     return "unknown", "C", tuple(reasons)
 
 
-def _route(counts: MeasuredCounts, device_type: DeviceType) -> str:
+def _structural_route(counts: MeasuredCounts) -> str | None:
+    """The hardware route that the device ARN, the program set flag and the client prove."""
     options = counts.execution.options
-    explicit = options.get("route")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    if device_type == "simulator":
-        if options.get("emulator"):
-            return "braket_local_emulator"
-        return "local_simulator"
     if options.get("program_set") is True:
         return "braket_program_set"
     device = options.get("device")
@@ -1018,7 +1234,26 @@ def _route(counts: MeasuredCounts, device_type: DeviceType) -> str:
         return "braket_single_task"
     if _is_ibm_sampler_v2(counts.execution.client):
         return "ibm_open"
-    return "unknown"
+    return None
+
+
+def _route_and_conflict(counts: MeasuredCounts, device_type: DeviceType) -> tuple[str, bool]:
+    """The route of the counts, and whether a recorded route contradicts the structural route.
+
+    On hardware the structural route wins over a recorded ``route``, so a recorded route can
+    never hide a Braket ARN, a program set or a Braket client.
+    """
+    options = counts.execution.options
+    raw = options.get("route")
+    explicit = raw.strip() if isinstance(raw, str) and raw.strip() else None
+    if device_type == "simulator":
+        if explicit is not None:
+            return explicit, False
+        return ("braket_local_emulator" if options.get("emulator") else "local_simulator"), False
+    structural = _structural_route(counts)
+    if structural is None:
+        return explicit or "unknown", False
+    return structural, explicit is not None and explicit != structural
 
 
 def _calibration_binding(counts: MeasuredCounts, device_type: DeviceType) -> CalibrationBinding:
@@ -1085,8 +1320,8 @@ def _completion(counts: MeasuredCounts) -> CompletionStatus:
     if _is_list(entries):
         for entry in entries:
             if isinstance(entry, Mapping):
-                status = str(entry.get("status") or "").lower()
-                if status in ("failed", "cancelled", "partial"):
+                status = str(entry.get("status") or "").strip().lower()
+                if status in _INCOMPLETE_ENTRY_STATES:
                     found.append("partial")
     return cast(CompletionStatus, _worst(_COMPLETION_ORDER, *found))
 
@@ -1117,16 +1352,20 @@ def _requested_shots(options: Mapping[str, Any], entry: Mapping[str, Any] | None
     return None
 
 
-def _acquired_shots(options: Mapping[str, Any], entry: Mapping[str, Any] | None, name: str) -> Any:
-    """The shots that the provider reports for one circuit, or ``_ABSENT``."""
+def _acquired_reports(
+    options: Mapping[str, Any], entry: Mapping[str, Any] | None, name: str
+) -> list[Any]:
+    """Every provider report of the shots of one circuit: the entry first, then the run."""
+    found: list[Any] = []
     if entry is not None and "acquired_shots" in entry:
-        return entry["acquired_shots"]
-    if "acquired_shots" not in options:
-        return _ABSENT
-    value = options["acquired_shots"]
-    if isinstance(value, Mapping):
-        return value.get(name, _ABSENT)
-    return value
+        found.append(entry["acquired_shots"])
+    if "acquired_shots" in options:
+        value = options["acquired_shots"]
+        if not isinstance(value, Mapping):
+            found.append(value)
+        elif name in value:
+            found.append(value[name])
+    return found
 
 
 def _has_reconciliation(mapping: Mapping[str, Any]) -> bool:
@@ -1143,9 +1382,10 @@ def _shot_issues(
 
     The shortfall test is exact in integers: ``100 * executed >= round(100 *
     min_shot_fraction) * requested`` passes. The executed shots are the histogram total, or
-    the provider ``acquired_shots`` when that is smaller. On hardware, a circuit with no
-    usable positive integer request, a malformed provider total, or unexplained extra shots
-    fails closed with ``unreconciled_attempt``. A ``shot_reconciliation`` note explains extra
+    the smallest provider ``acquired_shots`` when that is smaller. On hardware, a circuit with
+    no usable positive integer request, a malformed provider total, or unexplained extra shots
+    fails closed with ``unreconciled_attempt``. An entry and a run total that disagree add
+    ``contradictory_attempt``. A ``shot_reconciliation`` note explains extra
     shots. Filtered counts are Class C, so their histogram total is not compared.
     """
     percent = round(100 * min_shot_fraction)
@@ -1162,10 +1402,14 @@ def _shot_issues(
                 _add(found, "unreconciled_attempt")
             continue
         filtered = _is_filtered(options) or (entry is not None and _is_filtered(entry))
-        acquired = _acquired_shots(options, entry, circuit.name)
-        provided = acquired is not _ABSENT and _is_count(acquired)
-        if acquired is not _ABSENT and not provided and qpu:
+        reports = _acquired_reports(options, entry, circuit.name)
+        valid = [value for value in reports if _is_count(value)]
+        if len(valid) != len(reports) and qpu:
             _add(found, "unreconciled_attempt")
+        if len(set(valid)) > 1:
+            _add(found, "contradictory_attempt")
+        acquired = min(valid) if valid else _ABSENT
+        provided = acquired is not _ABSENT
         if provided:
             executed: int | None = acquired if filtered else min(circuit.shots, acquired)
         else:

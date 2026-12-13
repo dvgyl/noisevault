@@ -413,10 +413,11 @@ def test_a_frozen_row_of_another_chain_marked_as_a_trial_disqualifies_the_run(
     [
         ({"marked": True}, ["marked"], "calibration_transition"),
         ({"trial": True}, ["cohort"], "contradictory_attempt"),
-        ({"run_at": "2026-11-12T04:00:00Z"}, ["cohort"], "contradictory_attempt"),
+        ({"run_at": "2026-11-12T04:00:00Z"}, ["cohort", "time"], "contradictory_attempt"),
+        ({"run_at": "2026-11-23T04:00:00Z"}, ["time"], "contradictory_attempt"),
         ({"chain": "median"}, ["chain"], "contradictory_attempt"),
     ],
-    ids=["marked", "trial", "early", "chain"],
+    ids=["marked", "trial", "early", "other_week", "chain"],
 )
 def test_each_conflict_with_the_frozen_row_disqualifies_the_run(
     tmp_path: Path, changes: dict[str, Any], conflicts: list[str], reason: str
@@ -461,3 +462,134 @@ def test_two_runs_that_claim_one_slot_are_both_disqualified(tmp_path: Path) -> N
     )
     runs = ibm_replay.replay(trial, as_of=datetime(2026, 12, 1, tzinfo=UTC))["runs"]
     assert [r["conflicts"] for r in runs] == [[], []]
+
+
+def _clean_frozen(counts: MeasuredCounts, **changes: Any) -> dict[str, Any]:
+    row = {
+        "counts_sha256": counts.sha256,
+        "device": "ibm_fez",
+        "chain": "best",
+        "trial": False,
+        "marked": False,
+        "run_at": iso(counts.run_at),
+    }
+    return row | changes
+
+
+def _verdict(run: dict[str, Any]) -> tuple[Any, ...]:
+    row = run["row"]
+    return (
+        row["interval_eligible"],
+        run["contradictory"],
+        run["conflicts"],
+        row["ineligible_reasons"],
+        run["frozen"],
+        run["marked"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "conflicts", "reasons"),
+    [
+        (
+            {"chain": "median", "trial": True, "marked": True},
+            ["cohort", "chain", "frozen_rows", "marked"],
+            {"contradictory_attempt", "calibration_transition"},
+        ),
+        ({"marked": True}, ["frozen_rows", "marked"], {"calibration_transition"}),
+        ({"chain": "median"}, ["chain", "frozen_rows"], {"contradictory_attempt"}),
+        ({"trial": True}, ["cohort", "frozen_rows"], {"contradictory_attempt"}),
+        ({"device": "ibm_kingston"}, ["device", "frozen_rows"], {"contradictory_attempt"}),
+    ],
+    ids=["chain, trial and marked", "marked", "chain", "trial", "device"],
+)
+def test_two_frozen_rows_of_one_run_give_the_same_result_in_either_order(
+    tmp_path: Path, changes: dict[str, Any], conflicts: list[str], reasons: set[str]
+) -> None:
+    counts = _one_run(tmp_path)
+    clean = _clean_frozen(counts)
+    other = clean | changes
+    first = _replayed(tmp_path, {"rows": [clean, other]})
+    second = _replayed(tmp_path, {"rows": [other, clean]})
+    assert _verdict(first) == _verdict(second)
+    assert first["row"]["interval_eligible"] is False and first["contradictory"] is True
+    assert first["conflicts"] == conflicts
+    assert reasons <= set(first["row"]["ineligible_reasons"])
+    assert first["frozen"]["rows"] == 2 and first["frozen"]["rows_agree"] is False
+
+
+def test_two_equal_frozen_rows_of_one_run_are_one_row(tmp_path: Path) -> None:
+    counts = _one_run(tmp_path)
+    clean = _clean_frozen(counts)
+    run = _replayed(tmp_path, {"rows": [clean, dict(clean)]})
+    assert run["row"]["interval_eligible"] is True, run["row"]["ineligible_reasons"]
+    assert run["conflicts"] == [] and run["frozen"]["rows_agree"] is True
+
+
+def test_a_frozen_row_of_another_device_disqualifies_the_run(tmp_path: Path) -> None:
+    counts = _one_run(tmp_path)
+    run = _replayed(tmp_path, {"rows": [_clean_frozen(counts, device="ibm_kingston")]})
+    assert run["frozen"]["device_agrees"] is False
+    assert run["conflicts"] == ["device"] and run["contradictory"] is True
+    assert run["row"]["interval_eligible"] is False
+    assert "contradictory_attempt" in run["row"]["ineligible_reasons"]
+
+
+def _slot(data: dict[str, Any], week: str, device: str, chain: str) -> dict[str, Any]:
+    (found,) = [
+        s
+        for s in data["slot_ledger"]["slots"]
+        if (s["week"], s["device"], s["chain"]) == (week, device, chain)
+    ]
+    return found
+
+
+def test_a_marked_run_is_marked_in_the_slot_ledger(tmp_path: Path) -> None:
+    counts = _one_run(tmp_path)
+    as_of = datetime(2026, 12, 1, tzinfo=UTC)
+    clean = ibm_replay.replay(tmp_path, {"rows": [_clean_frozen(counts)]}, as_of=as_of)
+    assert _slot(clean, WEEK_1.isoformat(), "ibm_fez", "best")["state"] == "complete"
+    assert clean["runs"][0]["marked"] is False
+    marked = ibm_replay.replay(
+        tmp_path, {"rows": [_clean_frozen(counts, marked=True)]}, as_of=as_of
+    )
+    assert marked["runs"][0]["marked"] is True
+    assert _slot(marked, WEEK_1.isoformat(), "ibm_fez", "best")["state"] == "marked"
+    assert marked["slot_ledger"]["states"]["registered"]["marked"] == 1
+    assert marked["slot_ledger"]["states"]["registered"]["complete"] == 0
+
+
+@pytest.mark.parametrize(
+    ("started", "status"),
+    [
+        (datetime(2026, 12, 7, 9, tzinfo=UTC), "early"),
+        (datetime(2026, 12, 21, 9, tzinfo=UTC), "late"),
+    ],
+    ids=["7 December", "21 December"],
+)
+def test_a_run_of_another_week_in_a_week_folder_is_disqualified_and_credits_no_slot(
+    tmp_path: Path, started: datetime, status: str
+) -> None:
+    planned = "2026-12-14"
+    _save_run(tmp_path / "ibm_fez" / planned, "best-deep", "ibm_fez", started, seed=50)
+    data = ibm_replay.replay(tmp_path, as_of=datetime(2026, 12, 28, tzinfo=UTC))
+    (run,) = data["runs"]
+    assert (run["planned_week"], run["week_status"]) == (planned, status)
+    assert run["row"]["interval_eligible"] is False and run["contradictory"] is True
+    assert run["conflicts"] == [f"{status}_execution"]
+    assert "contradictory_attempt" in run["row"]["ineligible_reasons"]
+    assert data["interval_eligible"] == 0
+    slot = _slot(data, planned, "ibm_fez", "best")
+    assert slot["state"] == status
+    assert slot["runs"] == [
+        {
+            "counts_sha256": run["counts_sha256"],
+            "run_at": run["run_at"],
+            "start_week": run["week"],
+        }
+    ]
+    # The week in which the job started gets no credit.
+    assert _slot(data, run["week"], "ibm_fez", "best")["state"] == "missing"
+    assert data["slot_ledger"]["states"]["registered"][status] == 1
+    assert data["slot_ledger"]["states"]["registered"]["complete"] == 0
+    assert data["slot_ledger"]["runs_outside_slots"] == 0

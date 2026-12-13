@@ -8,8 +8,12 @@ and fit result. The script writes JSON and Markdown output:
     python scripts/build_realism_table.py --early-rows docs/realism/table.json -o docs/realism/table
     python scripts/build_realism_table.py --demo          # rebuild docs/realism/demo.*
     python scripts/build_realism_table.py --demo --check  # exit 1 if the demo is out of date
+    python scripts/build_realism_table.py COUNTS_FOLDER --include-unpermitted -o private/table
 
 ``-o docs/realism/table`` writes ``docs/realism/table.json`` and ``docs/realism/table.md``.
+The public table holds only rows with publication permission. A new hardware row needs
+``publication_permitted`` true in its attempt record or counts. ``--include-unpermitted``
+writes the private inventory, and its Markdown still leaves out every row without permission.
 The script loads ``<stem>.profile.json`` beside each counts file, or falls back to
 the matching catalog calibration fingerprint.
 
@@ -52,7 +56,9 @@ from noisevault.errors import NoiseVaultError  # noqa: E402
 from noisevault.profile import POOR_FIT_P_VALUE, ErrorFactor, Profile, iso_z  # noqa: E402
 from noisevault.qualification import (  # noqa: E402
     Qualification,
+    attempt_contradicts,
     more_restrictive,
+    publication_permitted,
     qualify_attempt,
     qualify_run,
 )
@@ -66,7 +72,20 @@ _ROLE_ORDER: tuple[ScheduledRole, ...] = ("scheduled", "spare", "early", "trial"
 _COMPLETION_ORDER = ("complete", "partial", "failed")
 _BINDING_ORDER = ("bound", "transition", "inconclusive", "missing")
 # Fields that must agree between copies of one attempt record.
-_IDENTITY_FIELDS = ("scheduled_role", "manifest_sha256", "slot_id", "device", "replaces_date")
+_IDENTITY_FIELDS = (
+    "scheduled_role",
+    "manifest_sha256",
+    "slot_id",
+    "device",
+    "replaces_date",
+    "device_arn",
+    "profile_fingerprint",
+    "raw_device_sha256",
+    "route",
+    "requested_shots",
+)
+# Calibration flags that must agree between copies of one attempt record. A missing flag is false.
+_FLAG_FIELDS = ("calibration_fallback", "marked", "calibration_transition")
 _ATTEMPT_STATUS = {
     "complete": "complete",
     "completed": "complete",
@@ -74,7 +93,15 @@ _ATTEMPT_STATUS = {
     "partial": "partial",
     "failed": "failed",
     "cancelled": "failed",
+    # An attempt that never reached a final state proves no complete run.
+    "submitted": "partial",
+    "created": "partial",
+    "queued": "partial",
+    "running": "partial",
+    "pending": "partial",
 }
+# The design record of a paid series run, without which a Braket main run earns no Count 2.
+_SERIES_KEYS = ("fixed_test", "fresh_test", "permutation", "inverse_permutation")
 
 TABLE_FORMAT = "1"
 DEMO = ROOT / "docs" / "realism" / "demo"
@@ -152,9 +179,15 @@ def row(
     comparison, and of a supplied ``qualification``. A supplied qualification can only add
     restrictions. A row with role "unknown" never qualifies. ``unreconciled`` marks a
     hardware run that no attempt record supports.
+
+    The role of the counts and ``scheduled_role`` reconcile: the most restrictive role wins, and
+    a difference marks the row contradictory. A scheduled or spare hardware run without an
+    attempt record is unreconciled on every hardware route. A Braket main run also needs the
+    locked series record of its slot.
     """
     profile = result.profile
     device = profile.device
+    options = counts.execution.options
     factors_identified = isinstance(result.gates, ErrorFactor) and isinstance(
         result.readout, ErrorFactor
     )
@@ -165,6 +198,23 @@ def row(
         planned_circuits=None if attempt is None else _legacy_planned(attempt),
     )
     qual = more_restrictive(more_restrictive(derived, result.qualification), qualification)
+
+    recorded_role = options.get("scheduled_role")
+    if recorded_role is not None:
+        resolved, _ = _resolve_role(recorded_role, scheduled_role)
+        if scheduled_role != "unknown" and _canonical(recorded_role) != _canonical(scheduled_role):
+            contradictory = True
+        scheduled_role = resolved
+    hardware_credit = counts.source != "simulated" and scheduled_role in _CREDIT_ROLES
+    if hardware_credit and attempt is None:
+        unreconciled = True
+    if (
+        hardware_credit
+        and qual.device_type == "qpu"
+        and qual.route.startswith("braket_")
+        and not _series_locked(counts)
+    ):
+        unreconciled = True
 
     suppress = qual.suppress_inference
     ineligible = list(qual.ineligible_reasons)
@@ -187,7 +237,6 @@ def row(
     p_value = None if suppress else _rounded(result.p_value)
 
     simulated_with = None
-    options = counts.execution.options
     if counts.source == "simulated" and "unmodeled_error" in options:
         # noisevault.counts.simulate records the factors it used, or null for none.
         block = options["unmodeled_error"] or {}
@@ -341,7 +390,11 @@ def summary_counts(
     rows: Sequence[Mapping[str, Any]],
     early_rows: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """Compute deduplicated Count 1, Count 2, and per-device tallies."""
+    """Compute deduplicated Count 1, Count 2, and per-device tallies.
+
+    ``attempted`` counts every attempt, also a failed attempt without counts. The dates and runs
+    count acquisitions only, so a failed attempt adds no run and no run date.
+    """
     main_dedup = _dedupe_rows(rows)
     early_dedup = _dedupe_rows(early_rows)
     all_rows = _dedupe_rows([*main_dedup, *early_dedup])
@@ -377,10 +430,8 @@ def summary_counts(
             "two_sided": sum(1 for r in qualified if _interval_sides(r) == "two_sided"),
             "one_sided": sum(1 for r in qualified if _interval_sides(r) == "one_sided"),
             "spare": sum(1 for r in group if r.get("scheduled_role") == "spare"),
-            "distinct_dates": len(
-                {r["date"] for r in group if r.get("date") and r["date"] != "unknown"}
-            ),
-            "distinct_runs": len(group),
+            "distinct_dates": len(_run_dates(group)),
+            "distinct_runs": sum(1 for r in group if _is_acquired(r)),
         }
 
     return {
@@ -390,10 +441,8 @@ def summary_counts(
         "count_2_vendor_names": count_2_vendors,
         "count_2_devices": len(count_2_devices),
         "count_2_technologies": len(count_2_technologies),
-        "distinct_dates": len(
-            {r["date"] for r in all_rows if r.get("date") and r["date"] != "unknown"}
-        ),
-        "distinct_runs": len(all_rows),
+        "distinct_dates": len(_run_dates(all_rows)),
+        "distinct_runs": sum(1 for r in all_rows if _is_acquired(r)),
         "distinct_devices": len(by_device),
         "distinct_vendors": len({str(r["vendor"]) for r in all_rows if r.get("vendor")}),
         "per_device": per_device,
@@ -405,12 +454,17 @@ def build(
     *,
     attempts: Sequence[Mapping[str, Any]] | None = None,
     early_rows: Sequence[Mapping[str, Any]] = (),
+    include_unpermitted: bool = False,
 ) -> dict[str, Any]:
     """Fit ``nv compare`` on counts files and merge attempt records in ``folder``.
 
     Exact copies of a counts file, ``.gz`` or renamed, give one row. Counts that ``select`` or
     ``split`` made give no row when their original is in ``folder``. Without the original,
     only the attempt record of the original gives a row, and that row holds no counts.
+
+    The public output builds ``rows``, ``early_rows`` and ``summary`` from the permitted set
+    alone. Pass ``include_unpermitted=True`` to keep the full private inventory in the JSON
+    output and its summary.
     """
     present = folder is not None and folder.is_dir()
     paths = counts_files(folder) if present else []
@@ -438,12 +492,16 @@ def build(
         if lineage is not None:
             roots[sha] = lineage["root_counts_sha256"]
 
-    linked, contradictory, unlinked = _link_attempts(all_attempts, loaded, roots)
+    linked, contradictory, unlinked, design_only = _link_attempts(all_attempts, loaded, roots)
     rows: list[dict[str, Any]] = []
     for sha in sorted(originals):
         counts = originals[sha]
         found = linked.get(sha, [])
         attempt = found[0] if len(found) == 1 else None
+        # Each other attempt that claims these counts stays in the inventory as an attempt.
+        for extra in found[1:]:
+            _flag(extra, "contradictory_attempt")
+            rows.append(attempt_row(extra))
         options = counts.execution.options
         role, role_conflict = _resolve_role(
             options.get("scheduled_role"),
@@ -478,7 +536,8 @@ def build(
                 ),
                 attempt=attempt,
                 contradictory=conflict,
-                unreconciled=attempt is None and counts.source != "simulated",
+                unreconciled=(attempt is None or sha in design_only)
+                and counts.source != "simulated",
             )
         )
     for root, found in sorted(linked.items()):
@@ -487,12 +546,27 @@ def build(
     rows.extend(attempt_row(item) for item in unlinked)
 
     early_list = sorted((dict(r) for r in early_rows), key=_sort_key)
+    later = {_row_key(r): r for r in rows}
+    for early in early_list:
+        # A saved early row never outlives a later restriction of the same run.
+        newer = later.get(_row_key(early))
+        if newer is None:
+            continue
+        permission = _resolve_permission(
+            early.get("publication_permitted"), newer.get("publication_permitted")
+        )
+        if permission is not None and permission is not True:
+            early["publication_permitted"] = permission
     early_keys = {_row_key(r) for r in early_list}
     rows = sorted((r for r in rows if _row_key(r) not in early_keys), key=_sort_key)
+    if not include_unpermitted:
+        rows = [r for r in rows if _is_permitted(r)]
+        early_list = [r for r in early_list if _is_permitted(r)]
+    summary = summary_counts(rows, early_list)
     table: dict[str, Any] = {
         "realism_table": TABLE_FORMAT,
         "note": " ".join(NOTE),
-        "summary": summary_counts(rows, early_list),
+        "summary": summary,
         "rows": rows,
     }
     if early_list:
@@ -563,7 +637,40 @@ def _conflicts(counts: MeasuredCounts, root: str, attempt: Mapping[str, Any]) ->
             mine, theirs = _digest(mine), _digest(theirs)
         if mine != theirs:
             return True
-    return False
+    return attempt_contradicts(counts, attempt)
+
+
+def _series_locked(counts: MeasuredCounts) -> bool:
+    """True when the counts record the slot and the locked paired-test design of a series run.
+
+    The record names a fixed and a fresh test circuit of the counts, and a permutation of the
+    planned circuits with its inverse.
+    """
+    options = counts.execution.options
+    series = options.get("series")
+    slot = options.get("slot_id")
+    if not isinstance(slot, str) or not slot or not isinstance(series, Mapping):
+        return False
+    if any(series.get(key) is None for key in _SERIES_KEYS):
+        return False
+    names = {c.name for c in counts.circuits}
+    tests = (series["fixed_test"], series["fresh_test"])
+    if not all(isinstance(t, str) and t in names for t in tests) or tests[0] == tests[1]:
+        return False
+    permutation, inverse = series["permutation"], series["inverse_permutation"]
+    if not isinstance(permutation, list | tuple) or not isinstance(inverse, list | tuple):
+        return False
+    count = len(permutation)
+    if (
+        count < len(counts.circuits)
+        or count == 0
+        or len(inverse) != count
+        or not all(type(x) is int for x in permutation)
+        or not all(type(x) is int for x in inverse)
+        or sorted(permutation) != list(range(count))
+    ):
+        return False
+    return all(0 <= j < count and permutation[j] == i for i, j in enumerate(inverse))
 
 
 def _legacy_planned(attempt: Mapping[str, Any]) -> list[str] | None:
@@ -651,6 +758,9 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
         values = {_canonical(item[key]) for item in group if item.get(key) is not None}
         if len(values) > 1:
             _flag(base, "contradictory_attempt")
+    for key in _FLAG_FIELDS:
+        if len({item.get(key) is True for item in group}) > 1:
+            _flag(base, "contradictory_attempt")
     role, _ = _resolve_role(*(item.get("scheduled_role") for item in group))
     if any(item.get("scheduled_role") is not None for item in group):
         base["scheduled_role"] = role
@@ -670,7 +780,7 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
                     union.append(value)
         if union:
             base[key] = union
-    for key in ("marked", "calibration_transition", "mapping_mismatch"):
+    for key in (*_FLAG_FIELDS, "mapping_mismatch"):
         if any(item.get(key) is True for item in group):
             base[key] = True
     if any(item.get("executed_mapping_verified") is False for item in group):
@@ -695,13 +805,15 @@ def _link_attempts(
     attempts: Sequence[dict[str, Any]],
     loaded: Mapping[str, MeasuredCounts],
     roots: Mapping[str, str],
-) -> tuple[dict[str, list[dict[str, Any]]], set[str], list[dict[str, Any]]]:
+) -> tuple[dict[str, list[dict[str, Any]]], set[str], list[dict[str, Any]], set[str]]:
     """Link each attempt to the root counts that it produced, without consuming either side.
 
     An attempt links by its counts SHA-256, by the attempt id that the counts record, or by a
-    manifest hash that exactly one attempt and one root share. Links that disagree mark the
-    attempt and the counts contradictory. Returns the attempts of each root, the contradictory
-    roots, and the attempts that link to no counts.
+    manifest hash that exactly one attempt and one root share. A manifest hash names a design,
+    and several submissions can share one design, so a link by the manifest alone proves no
+    physical submission. Links that disagree mark the attempt and the counts contradictory.
+    Returns the attempts of each root, the contradictory roots, the attempts that link to no
+    counts, and the roots that only a manifest hash links.
     """
     recorded: dict[str, str] = {}
     manifests: dict[str, set[str]] = {}
@@ -739,6 +851,7 @@ def _link_attempts(
         for root in sorted(targets):
             linked.setdefault(root, []).append(attempt)
 
+    design_only: set[str] = set()
     per_manifest: dict[str, list[dict[str, Any]]] = {}
     for attempt in pending:
         manifest = _digest(attempt.get("manifest_sha256"))
@@ -752,6 +865,7 @@ def _link_attempts(
             (root,) = candidates
             if root not in linked:
                 linked[root] = [attempt]
+                design_only.add(root)
                 other = recorded.get(root)
                 unique = _unique_attempt_id(attempt)
                 if other is not None and unique is not None and other != unique:
@@ -759,15 +873,19 @@ def _link_attempts(
                     _flag(attempt, "contradictory_attempt")
                 continue
         unlinked.append(attempt)
-    return linked, contradictory, unlinked
+    return linked, contradictory, unlinked, design_only
 
 
 def markdown(table: Mapping[str, Any], title: str) -> str:
-    """Render ``table`` as public Markdown with Count 1/Count 2 headers and framing columns."""
-    rows = list(table.get("rows", ()))
-    early_rows = list(table.get("early_rows", ()))
-    counts_summary = table.get("summary") or summary_counts(rows, early_rows)
+    """Render ``table`` as public Markdown with Count 1/Count 2 headers and framing columns.
+
+    The page builds its rows and totals from permitted rows alone, so unpermitted rows never
+    appear in the page or its totals.
+    """
+    rows = [r for r in table.get("rows", ()) if _is_permitted(r)]
+    early_rows = [r for r in table.get("early_rows", ()) if _is_permitted(r)]
     all_rows = [*rows, *early_rows]
+    counts_summary = summary_counts(rows, early_rows)
     only_simulated = bool(all_rows) and all(r.get("source") == "simulated" for r in all_rows)
 
     lines = [
@@ -931,7 +1049,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             files = write(table, args.output or DEMO, "Realism table demo")
         else:
             early = () if args.early_rows is None else load_early_rows(args.early_rows)
-            table = build(args.folder, early_rows=early)
+            table = build(
+                args.folder, early_rows=early, include_unpermitted=args.include_unpermitted
+            )
             output = args.output or args.folder / "realism"
             files = write(table, output, "Realism table")
     except NoiseVaultError as exc:
@@ -986,6 +1106,11 @@ def _parser() -> argparse.ArgumentParser:
         metavar="JSON",
         type=Path,
         help="add the early rows of JSON, a table file or a list of rows",
+    )
+    parser.add_argument(
+        "--include-unpermitted",
+        action="store_true",
+        help="keep rows without publication permission in the JSON (private inventory only)",
     )
     parser.add_argument("--demo", action="store_true", help="build the table of simulated runs")
     parser.add_argument("--check", action="store_true", help="exit 1 if the demo is out of date")
@@ -1074,15 +1199,15 @@ def _identified(factor: Any) -> bool:
 
 
 def _is_hardware_scored(r: Mapping[str, Any]) -> bool:
-    """True for a hardware acquisition with a measured score.
+    """True for a hardware acquisition with a computed score.
 
-    A factor that the fit did not identify is no score.
+    A score is a TVD, a held-out score, or a fit deviance with its degrees of freedom. A factor
+    alone proves no computed score.
     """
     scored = (
         r.get("tvd_profile") is not None
         or r.get("held_out") is not None
-        or _identified(r.get("gates"))
-        or _identified(r.get("readout"))
+        or (r.get("deviance") is not None and r.get("dof") is not None)
     )
     return (
         _device_type(r) == "qpu"
@@ -1094,13 +1219,20 @@ def _is_hardware_scored(r: Mapping[str, Any]) -> bool:
 
 
 def _is_permitted(r: Mapping[str, Any]) -> bool:
-    """True when ``publication_permitted`` is absent or true.
+    """True when the row may appear in public output and earn public credit.
 
-    Open-license, bundled and early rows record no permission, so they are permitted. False,
-    ``"denied"``, ``"pending"`` and every other value block public credit.
+    See ``noisevault.qualification.publication_permitted``. A new hardware row needs
+    ``publication_permitted`` true. Simulated rows and historical early IBM rows need no
+    record, and any recorded value other than true blocks them.
     """
-    value = r.get("publication_permitted")
-    return value is None or value is True
+    return publication_permitted(r)
+
+
+def _run_dates(rows: Sequence[Mapping[str, Any]]) -> set[str]:
+    """The dates of the acquisitions in ``rows``. A failed attempt adds no run date."""
+    return {
+        str(r["date"]) for r in rows if _is_acquired(r) and r.get("date") and r["date"] != "unknown"
+    }
 
 
 def _is_qualified(r: Mapping[str, Any]) -> bool:

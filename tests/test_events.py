@@ -788,3 +788,64 @@ def test_a_profile_fitted_on_the_wide_counts_gives_the_training_improvement_only
         assert rule.standard_error is rule.z is rule.p_value is None
     assert "training improvement only" in " ".join(report.summary().split())
     assert report.to_dict()["paired"][0]["bit"]["reason"] == "training_reuse"
+
+
+@pytest.mark.parametrize(
+    ("shots", "samples", "gates"),
+    [
+        (500, 20_000, {"factor": 2.0, "low": 1.5, "high": 2.5}),
+        (4_000, 30_000, {"factor": 0.2, "low": 0.1, "high": 2.5}),
+    ],
+)
+def test_a_reused_wide_model_shows_no_diagnostic_of_its_own(
+    line_14: Profile, shots: int, samples: int, gates: dict[str, float]
+) -> None:
+    truth = _factor(line_14, 2.0)
+    counts = events.simulate_wide(truth, [_mirror(12, 3)], shots=shots, seed=6, run_at=RUN_AT)
+    block = {
+        "gates": gates,
+        "fit": {
+            "counts": counts.sha256,
+            "source": "simulated",
+            "qubits": list(range(12)),
+            "run_at": RUN_AT.isoformat(),
+            "calibration": line_14.fingerprint,
+            "p_value": 0.5,
+            "impossible_shots": 0,
+        },
+    }
+    fitted = line_14.model_copy(update={"unmodeled_error": block})
+
+    report = events.score_wide(
+        {"fit": fitted, "calibration": line_14}, counts, samples=samples, seed=0
+    )
+
+    by_name = {m.name: m for m in report.models}
+    reused, control = by_name["fit"], by_name["calibration"]
+    assert reused.training_overlap == "reused" and control.training_overlap is None
+    assert reused.errors == reused.rate_p == ()
+    assert reused.events_error is reused.events_shot_error is reused.events_margin is None
+    assert report.events_verdict(reused) is None
+    assert len(control.rate_p) == len(report.bits) == len(control.errors)
+    assert control.events_margin is not None and control.events_error is not None
+    assert reused.rates and reused.scores.bit_log is not None
+
+    lines = report.summary(width=200).splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("fit: "))
+    end = next(
+        (i for i in range(start + 1, len(lines)) if not lines[i].startswith("  ")), len(lines)
+    )
+    own = " ".join(lines[start:end])
+    assert "no test ran (training reuse)" in own
+    for shown in ("z =", "p =", "too few", "too many", "no proved difference", "largest"):
+        assert shown not in own
+    control_line = next(line for line in lines if line.startswith("calibration: "))
+    assert "no test ran" not in control_line
+
+    payload = json.loads(json.dumps(report.to_dict()))
+    models = {m["name"]: m for m in payload["models"]}
+    assert models["fit"]["events_margin"] is None and models["fit"]["events_verdict"] is None
+    assert models["fit"]["events_error"] is None
+    assert models["calibration"]["events_margin"] is not None
+    assert all(bit["error"]["fit"] is None for bit in payload["bits"])
+    assert all(bit["error"]["calibration"] is not None for bit in payload["bits"])

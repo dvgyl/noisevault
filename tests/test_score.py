@@ -1381,3 +1381,76 @@ def test_a_support_conflict_on_an_unseen_outcome_keeps_the_finite_mean_differenc
     assert "mean difference 0.05129 per shot" in phrase and "support conflict" in phrase
     assert "no difference" not in test.summary(("exact", "noisy"))
     assert test.to_dict()["log"]["difference"] == pytest.approx(math.log(1 / 0.95))
+
+
+TRAIN = ["readout", "readout_1", "deep_d24_s0"]
+
+
+def test_a_fit_on_a_selection_of_one_split_part_keeps_the_split_for_the_other_part() -> None:
+    from noisevault.score import training_overlap
+
+    kingston = nv.load(KINGSTON)
+    first, second = load_counts(SUITE_EXAMPLE).split(0.5, seed=3)
+    fit = kingston.compare(first.select(TRAIN)).fitted_profile()
+
+    assert fit.unmodeled_error is not None and fit.unmodeled_error.fit is not None
+    recorded = fit.unmodeled_error.fit
+    assert recorded.split_id == counts_lineage(first)["split_id"]
+    assert recorded.split_partition == "first"
+    held = score(fit, second)
+    assert held.training_overlap is None and held.p_value is not None
+    assert training_overlap(fit, second.select(TRAIN)) is None
+    assert score(fit, first).training_overlap == "reused"
+
+
+def test_a_fit_on_a_split_part_of_a_selection_keeps_the_split_for_the_other_part() -> None:
+    kingston = nv.load(KINGSTON)
+    picked = load_counts(SUITE_EXAMPLE).select([*TRAIN, *HELD_FAR])
+    first, second = picked.split(0.5, seed=3)
+    fit = kingston.compare(first.select(TRAIN)).fitted_profile()
+
+    assert score(fit, second).training_overlap is None
+    assert score(fit, second.select(HELD_FAR)).training_overlap is None
+    assert score(fit, first).training_overlap == "reused"
+    # Another split of the same selection is not the other part of the fitted split.
+    assert score(fit, picked.split(0.5, seed=4)[1]).training_overlap == "reused"
+
+
+def test_fit_programs_that_contradict_the_fitted_counts_withhold_the_test() -> None:
+    counts, fit = _suite_fit()
+    data = fit.to_dict()
+    recorded = data["unmodeled_error"]["fit"]
+    assert recorded["counts"] == counts.sha256 and recorded["fit_circuits"] == TRAIN
+    recorded["fit_programs"] = ["sha256:" + "0" * 64 for _ in recorded["fit_programs"]]
+    edited = Profile.model_validate(data)
+
+    found = score(edited, counts)
+
+    assert found.training_overlap == "reused"
+    assert found.p_value is None and found.excess_noise_95 is None
+    # The genuine fit keeps its test on the held-out circuits of the same counts.
+    held = score(fit, counts, circuits=HELD_FAR)
+    assert held.training_overlap is None and held.p_value is not None
+
+
+def test_fitted_names_that_contradict_their_programs_withhold_the_held_out_test() -> None:
+    counts, fit = _suite_fit()
+    data = fit.to_dict()
+    # The true train programs, under the names of the held-out circuits.
+    data["unmodeled_error"]["fit"]["fit_circuits"] = HELD_FAR
+    edited = Profile.model_validate(data)
+
+    found = score(edited, counts, circuits=HELD_FAR)
+
+    assert found.training_overlap == "reused" and found.p_value is None
+
+    # Tampered fit_programs also withhold the test on the complementary split half.
+    kingston = nv.load(KINGSTON)
+    first, second = load_counts(SUITE_EXAMPLE).split(0.5, seed=3)
+    split_fit = kingston.compare(first.select(TRAIN)).fitted_profile().to_dict()
+    split_fit["unmodeled_error"]["fit"]["fit_programs"] = [
+        "sha256:" + "0" * 64 for _ in split_fit["unmodeled_error"]["fit"]["fit_programs"]
+    ]
+    tampered = Profile.model_validate(split_fit)
+    assert score(tampered, second).training_overlap == "reused"
+    assert score(tampered, second).p_value is None

@@ -22,10 +22,13 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-import noisevault as nv
-from noisevault.profile import gate_stats, qubit_medians
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+import noisevault as nv  # noqa: E402
+from noisevault.profile import gate_stats, qubit_medians  # noqa: E402
+from noisevault.qualification import publication_permitted  # noqa: E402
+
 INDEX = json.loads((Path(nv.__file__).parent / "data" / "profiles" / "index.json").read_text())
 NAMES = {"qiskit": "Qiskit", "cirq": "Cirq", "pennylane": "PennyLane", "stim": "Stim"}
 TABLE = ROOT / "docs" / "realism" / "table.json"
@@ -215,14 +218,16 @@ def _vendors(names: Sequence[str]) -> str:
 
 
 def _hardware(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """The hardware acquisitions: rows with counts that did not fail.
+    """The permitted hardware acquisitions: rows with counts that did not fail.
 
-    A failed attempt without counts adds no hardware run and no run date.
+    A failed attempt without counts adds no hardware run and no run date. A row without
+    publication permission adds nothing, so the page never shows its device, date or values.
     """
     return [
         r
         for r in rows
         if r.get("source") != "simulated"
+        and publication_permitted(r)
         and (r.get("run_counts") is not None or r.get("counts") is not None)
         and r.get("completion") != "failed"
     ]

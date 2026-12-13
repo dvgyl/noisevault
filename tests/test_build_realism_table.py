@@ -209,6 +209,7 @@ def _row(**changes: Any) -> dict[str, Any]:
         "split_valid": True,
         "interval_eligible": True,
         "ineligible_reasons": [],
+        "publication_permitted": True,
     }
     return base | changes
 
@@ -475,7 +476,10 @@ def test_attempt_records_without_counts_emit_descriptive_rows_without_task_ids(
     }
     (tmp_path / "cepheus-20261214.attempt.json").write_text(json.dumps(attempt), encoding="utf-8")
 
-    table = script.build(tmp_path)
+    public = script.build(tmp_path)
+    assert public["rows"] == []
+    assert public["summary"]["per_device"] == {}
+    table = script.build(tmp_path, include_unpermitted=True)
     (row,) = table["rows"]
     assert row["counts"] is None and row["run_counts"] is None
     assert row["completion"] == "failed"
@@ -496,11 +500,12 @@ def test_attempt_records_without_counts_emit_descriptive_rows_without_task_ids(
         "two_sided": 0,
         "one_sided": 0,
         "spare": 0,
-        "distinct_dates": 1,
-        "distinct_runs": 1,
+        "distinct_dates": 0,
+        "distinct_runs": 0,
     }
 
     page = script.markdown(table, "Realism table")
+    assert "rigetti_cepheus" not in page
     combined = json.dumps(table) + page
     assert "quantum-task" not in combined
     assert "secret-task-uuid" not in combined
@@ -583,8 +588,9 @@ def test_summary_counts_separates_count_1_count_2_spares_early_and_deduplicates(
     assert summary["count_2_vendor_names"] == ["rigetti"]
     assert summary["count_2_devices"] == 1
     assert summary["count_2_technologies"] == 1
-    assert summary["distinct_runs"] == 6
-    assert summary["distinct_dates"] == 6
+    # The failed attempt adds no run and no run date.
+    assert summary["distinct_runs"] == 5
+    assert summary["distinct_dates"] == 5
     assert summary["per_device"]["rigetti_cepheus"] == {
         "attempted": 2,
         "acquired": 2,
@@ -651,6 +657,7 @@ QUALIFIED_OPTIONS = {
     "calibration_binding": "bound",
     "executed_mapping_verified": True,
     "default_shots": 400,
+    "publication_permitted": True,
 }
 
 
@@ -772,7 +779,14 @@ def test_any_attempt_order_gives_the_same_table(
     forward = script.build(tmp_path, attempts=attempts)
     backward = script.build(tmp_path, attempts=list(reversed(attempts)))
     assert forward == backward
-    assert _device(forward) == {"attempted": 2, "acquired": 1, "qualified": 1}
+    # The unpermitted failed spare attempt stays out of the public table and summary.
+    assert _device(forward) == {"attempted": 1, "acquired": 1, "qualified": 1}
+    private_forward = script.build(tmp_path, attempts=attempts, include_unpermitted=True)
+    private_backward = script.build(
+        tmp_path, attempts=list(reversed(attempts)), include_unpermitted=True
+    )
+    assert private_forward == private_backward
+    assert _device(private_forward) == {"attempted": 2, "acquired": 1, "qualified": 1}
 
 
 def test_halves_without_their_original_keep_the_attempt_and_award_nothing(
@@ -792,7 +806,7 @@ def test_halves_without_their_original_keep_the_attempt_and_award_nothing(
         "completion": "complete",
     }
     (tmp_path / "run.attempt.json").write_text(json.dumps(attempt), encoding="utf-8")
-    table = script.build(tmp_path)
+    table = script.build(tmp_path, include_unpermitted=True)
     (row,) = table["rows"]
     assert row["counts"] is None and row["run_counts"] is None
     assert row["attempt_id"] == attempt["attempt_id"]
@@ -815,7 +829,7 @@ def test_two_failed_attempts_with_the_same_manifest_stay_two_attempts(tmp_path: 
             "status": "failed",
         }
         (tmp_path / f"try{i}.attempt.json").write_text(json.dumps(attempt), encoding="utf-8")
-    table = script.build(tmp_path)
+    table = script.build(tmp_path, include_unpermitted=True)
     assert len(table["rows"]) == 2
     assert len({r["attempt_id"] for r in table["rows"]}) == 2
     assert table["summary"]["per_device"]["rigetti_cepheus"]["attempted"] == 2
@@ -825,7 +839,7 @@ def test_an_exact_copy_of_one_attempt_record_counts_once(tmp_path: Path) -> None
     attempt = {"attempt_id": "att_" + "4" * 16, "device": "aqt_ibex", "status": "failed"}
     for name in ("a.attempt.json", "b.attempt.json"):
         (tmp_path / name).write_text(json.dumps(attempt), encoding="utf-8")
-    assert len(script.build(tmp_path)["rows"]) == 1
+    assert len(script.build(tmp_path, include_unpermitted=True)["rows"]) == 1
 
 
 def test_a_copied_early_counts_file_adds_no_main_row(tmp_path: Path) -> None:
@@ -952,9 +966,12 @@ def test_an_unambiguous_manifest_links_an_attempt_without_counts_sha(tmp_path: P
     (row,) = table["rows"]
     assert row["scheduled_role"] == "spare"
     assert row["replaces_date"] == "2025-04-24"
+    # A manifest hash names a design, so it proves no physical submission.
+    assert "unreconciled_attempt" in row["ineligible_reasons"]
+    assert row["interval_eligible"] is False
 
     twice = [attempt, attempt | {"planned_at": "2025-05-01T13:00:00Z"}]
-    table = script.build(tmp_path, attempts=twice)
+    table = script.build(tmp_path, attempts=twice, include_unpermitted=True)
     assert len(table["rows"]) == 3
     scored = next(r for r in table["rows"] if r["run_counts"])
     assert scored["scheduled_role"] == "unknown"
@@ -1188,6 +1205,8 @@ def test_an_unidentified_factor_is_no_hardware_score() -> None:
         readout={"not_identified": "the counts do not move it"},
         tvd_profile=None,
         held_out=None,
+        deviance=31.5,
+        dof=29,
     )
     assert script.summary_counts([one_factor])["count_1_vendors"] == 1
 
@@ -1195,7 +1214,7 @@ def test_an_unidentified_factor_is_no_hardware_score() -> None:
 @pytest.mark.parametrize(
     ("permission", "credited"),
     [
-        (None, True),
+        (None, False),
         (True, True),
         ("yes", False),
         (False, False),
@@ -1204,8 +1223,7 @@ def test_an_unidentified_factor_is_no_hardware_score() -> None:
     ],
 )
 def test_publication_permission_gates_public_credit(permission: Any, credited: bool) -> None:
-    changes = {} if permission is None else {"publication_permitted": permission}
-    summary = script.summary_counts([_row(**changes)])
+    summary = script.summary_counts([_row(publication_permitted=permission)])
     assert summary["count_1_vendors"] == int(credited)
     assert summary["count_2_vendors"] == int(credited)
     stats = summary["per_device"]["iqm_garnet"]
@@ -1240,7 +1258,7 @@ def test_the_totals_keep_one_sided_and_two_sided_intervals_apart() -> None:
         "one_sided": 1,
         "spare": 0,
         "distinct_dates": 1,
-        "distinct_runs": 4,
+        "distinct_runs": 3,
     }
 
 
@@ -1251,7 +1269,9 @@ def test_publication_permission_flows_from_counts_and_attempt_through_build(
     denied_attempt.mkdir()
     _save(denied_attempt, bound_run, "run.counts.json")
     t1 = script.build(
-        denied_attempt, attempts=[_collected(bound_run, publication_permitted="pending")]
+        denied_attempt,
+        attempts=[_collected(bound_run, publication_permitted="pending")],
+        include_unpermitted=True,
     )
     assert t1["rows"][0]["publication_permitted"] == "pending"
     assert _counts_of(t1) == (0, 0)
@@ -1261,7 +1281,11 @@ def test_publication_permission_flows_from_counts_and_attempt_through_build(
     blocked = _with_options(bound_run, publication_permitted=False)
     _save(denied_counts, blocked, "run.counts.json")
     # Restrictive counts permission beats permissive attempt permission.
-    t2 = script.build(denied_counts, attempts=[_collected(blocked, publication_permitted=True)])
+    t2 = script.build(
+        denied_counts,
+        attempts=[_collected(blocked, publication_permitted=True)],
+        include_unpermitted=True,
+    )
     assert t2["rows"][0]["publication_permitted"] is False
     assert _counts_of(t2) == (0, 0)
 
@@ -1281,3 +1305,226 @@ def test_a_contradictory_attempt_never_supplies_a_scheduled_role_to_unlabelled_c
     assert built_row["scheduled_role"] == "unknown"
     assert "contradictory_attempt" in built_row["ineligible_reasons"]
     assert _counts_of(table) == (0, 0)
+
+
+# Round 2: physical links, execution fields, permission and computed scores ---------------------
+
+
+def test_a_manifest_hash_alone_never_proves_a_physical_submission(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    design = {"manifest_sha256": MANIFEST, "status": "collected", "publication_permitted": True}
+    table = script.build(tmp_path, attempts=[design])
+    (row,) = table["rows"]
+    assert "unreconciled_attempt" in row["ineligible_reasons"]
+    assert row["interval_eligible"] is False
+    assert _counts_of(table) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"device": "other_device"},
+        {"profile_fingerprint": "0" * 64},
+        {"route": "braket_single_task"},
+        {"requested_shots": 4000},
+    ],
+    ids=["device", "fingerprint", "route", "requested_shots"],
+)
+def test_an_attempt_with_other_execution_fields_is_contradictory(
+    tmp_path: Path, bound_run: MeasuredCounts, change: dict[str, Any]
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    table = script.build(tmp_path, attempts=[_collected(bound_run, **change)])
+    (row,) = table["rows"]
+    assert "contradictory_attempt" in row["ineligible_reasons"]
+    assert row["interval_eligible"] is False
+    assert _counts_of(table) == (1, 0)
+
+
+def test_an_attempt_with_another_device_capture_is_contradictory(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    captured = _with_options(bound_run, raw_device_sha256="a1" * 32)
+    _save(tmp_path, captured, "run.counts.json")
+    control = script.build(tmp_path, attempts=[_collected(captured, raw_device_sha256="a1" * 32)])
+    assert _counts_of(control) == (1, 1)
+    table = script.build(tmp_path, attempts=[_collected(captured, raw_device_sha256="0" * 64)])
+    (row,) = table["rows"]
+    assert "contradictory_attempt" in row["ineligible_reasons"]
+    assert _counts_of(table) == (1, 0)
+
+
+@pytest.mark.parametrize("status", ["submitted", "queued", "running", "created", "pending"])
+def test_a_complete_result_never_hides_an_unfinished_attempt_status(
+    tmp_path: Path, bound_run: MeasuredCounts, status: str
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    table = script.build(tmp_path, attempts=[_collected(bound_run, status=status)])
+    (row,) = table["rows"]
+    assert row["completion"] == "partial"
+    assert "incomplete_run" in row["ineligible_reasons"]
+    assert _counts_of(table) == (1, 0)
+
+
+def test_two_attempts_that_claim_one_counts_file_stay_two_attempts(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    claims = [
+        _collected(bound_run, attempt_id=AID),
+        _collected(bound_run, attempt_id="att_" + "c" * 16),
+    ]
+    table = script.build(tmp_path, attempts=claims, include_unpermitted=True)
+    stats = table["summary"]["per_device"]["line"]
+    assert (stats["attempted"], stats["acquired"], stats["qualified"]) == (2, 1, 0)
+    assert len(table["rows"]) == 2
+    assert all("contradictory_attempt" in r["ineligible_reasons"] for r in table["rows"])
+
+
+def test_copies_of_one_attempt_with_another_calibration_flag_are_contradictory(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, bound_run, "run.counts.json")
+    copies = [_collected(bound_run), _collected(bound_run, calibration_fallback=True)]
+    for attempts in (copies, list(reversed(copies))):
+        table = script.build(tmp_path, attempts=attempts)
+        (row,) = table["rows"]
+        assert "contradictory_attempt" in row["ineligible_reasons"]
+        assert row["calibration_binding"] == "inconclusive"
+        assert _counts_of(table) == (1, 0)
+
+
+def test_a_direct_row_reconciles_the_role_of_the_counts(bound_run: MeasuredCounts) -> None:
+    trial = _with_options(bound_run, scheduled_role="trial")
+    built = script.row(
+        trial,
+        _line_profile().compare(trial),
+        scheduled_role="scheduled",
+        attempt=_collected(trial, scheduled_role="scheduled"),
+    )
+    assert built["scheduled_role"] == "trial"
+    assert "contradictory_attempt" in built["ineligible_reasons"]
+    assert built["interval_eligible"] is False
+    plain = script.row(trial, _line_profile().compare(trial), scheduled_role="scheduled")
+    assert plain["scheduled_role"] == "trial" and plain["interval_eligible"] is False
+
+
+def test_a_direct_main_row_without_an_attempt_is_unreconciled(bound_run: MeasuredCounts) -> None:
+    for counts in (_with_options(bound_run, route="custom_route"), bound_run):
+        built = script.row(counts, _line_profile().compare(counts), scheduled_role="scheduled")
+        assert "unreconciled_attempt" in built["ineligible_reasons"]
+        assert built["interval_eligible"] is False
+    reconciled = script.row(
+        bound_run,
+        _line_profile().compare(bound_run),
+        scheduled_role="scheduled",
+        attempt=_collected(bound_run),
+    )
+    assert reconciled["interval_eligible"] is True, reconciled["ineligible_reasons"]
+
+
+@pytest.mark.parametrize("permission", [None, False, "pending", "denied", "yes"])
+def test_a_main_row_without_explicit_permission_stays_out_of_every_public_output(
+    tmp_path: Path, bound_run: MeasuredCounts, permission: Any
+) -> None:
+    counts = _with_options(bound_run, publication_permitted=None)
+    _save(tmp_path, counts, "run.counts.json")
+    attempt = _collected(counts, publication_permitted=permission)
+    public = script.build(tmp_path, attempts=[attempt])
+    assert public["rows"] == []
+    assert public["summary"]["count_1_vendors"] == public["summary"]["count_2_vendors"] == 0
+    assert (
+        public["summary"]["distinct_runs"]
+        == public["summary"]["distinct_dates"]
+        == public["summary"]["distinct_devices"]
+        == public["summary"]["distinct_vendors"]
+        == 0
+    )
+    assert public["summary"]["per_device"] == {}
+    page = script.markdown(public, "Realism table")
+    assert "0 dates, 0 runs" in page
+    assert "`line`" not in page and counts.sha256 not in json.dumps(public)
+
+    private = script.build(tmp_path, attempts=[attempt], include_unpermitted=True)
+    (row,) = private["rows"]
+    assert _counts_of(private) == (0, 0)
+    leaked = script.markdown(private, "Realism table")
+    assert "0 dates, 0 runs" in leaked
+    assert "`line`" not in leaked and "2025-05-01" not in leaked
+
+    permitted = script.build(tmp_path, attempts=[_collected(counts, publication_permitted=True)])
+    assert _counts_of(permitted) == (1, 1)
+
+
+def test_markdown_never_shows_a_denied_row() -> None:
+    denied = _row(publication_permitted=False, p_value=0.005, date="2027-01-04")
+    page = script.markdown(
+        {"rows": [denied], "summary": script.summary_counts([denied])}, "Realism table"
+    )
+    assert "iqm_garnet" not in page and "2027-01-04" not in page
+    assert "x1.84" not in page and "0.005" not in page and "| qualified |" not in page
+
+
+def test_a_saved_early_row_never_outlives_a_later_denial(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    early_counts = _with_options(bound_run, scheduled_role="early")
+    _save(tmp_path, early_counts, "run.counts.json")
+    first = script.build(tmp_path, attempts=[_collected(early_counts, scheduled_role="early")])
+    (old,) = first["rows"]
+    assert old["publication_permitted"] is True
+    assert _counts_of(first) == (1, 0)
+
+    denied = _collected(early_counts, scheduled_role="early", publication_permitted=False)
+    table = script.build(tmp_path, attempts=[denied], early_rows=[old], include_unpermitted=True)
+    (kept,) = table["early_rows"]
+    assert kept["publication_permitted"] is False
+    assert _counts_of(table) == (0, 0)
+    public = script.build(tmp_path, attempts=[denied], early_rows=[old])
+    assert public["rows"] == [] and "early_rows" not in public
+    assert public["summary"]["count_1_vendors"] == 0
+
+
+def test_a_factor_without_a_computed_score_is_no_hardware_score() -> None:
+    bare = _row(
+        gates={"factor": 1.2},
+        readout={"factor": 1.2},
+        tvd_profile=None,
+        tvd_fitted=None,
+        held_out=None,
+        deviance=None,
+        dof=None,
+    )
+    summary = script.summary_counts([bare])
+    assert summary["count_1_vendors"] == 0
+    assert summary["per_device"]["iqm_garnet"]["scored"] == 0
+
+
+def test_the_committed_early_rows_hold_a_computed_score() -> None:
+    table = json.loads((ROOT / "docs" / "realism" / "table.json").read_text(encoding="utf-8"))
+    for early in table["early_rows"]:
+        assert early["deviance"] is not None and early["dof"] is not None
+        assert script._is_hardware_scored(early) and script._is_permitted(early)
+
+
+def test_a_failed_trial_adds_an_attempt_but_no_run_or_run_date() -> None:
+    for permitted in (None, True):
+        record = {
+            "device": "iqm_garnet",
+            "vendor": "iqm",
+            "date": "2026-12-12",
+            "status": "failed",
+            "scheduled_role": "trial",
+        }
+        if permitted is not None:
+            record["publication_permitted"] = permitted
+        failed = script.attempt_row(record)
+        summary = script.summary_counts([failed])
+        assert (summary["distinct_dates"], summary["distinct_runs"]) == (0, 0)
+        stats = summary["per_device"]["iqm_garnet"]
+        assert (stats["attempted"], stats["acquired"]) == (1, 0)
+        assert (stats["distinct_dates"], stats["distinct_runs"]) == (0, 0)
+        page = script.markdown({"rows": [failed], "summary": summary}, "Realism table")
+        assert "0 dates, 0 runs" in page

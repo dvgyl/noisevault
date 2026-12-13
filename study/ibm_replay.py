@@ -18,11 +18,16 @@ counts, so a copy of a file is one run. For each run, it does these steps:
 3. It makes the row of ``scripts/build_realism_table.py`` with the cohort. A run with no
    execution profile has no fit. Its row gives the reasons from the counts alone.
 
-With ``--analysis``, the script joins each run to the row of the frozen study analysis with the
-same counts SHA-256, and gives the difference between the two fits. The frozen analysis does not
-change. A frozen row that gives another cohort or chain, or marks the run, makes the run
-ineligible. Two runs with different counts for one device, planned week, chain and kind of run
-are both ineligible.
+With ``--analysis``, the script joins each run to every row of the frozen study analysis with
+the same counts SHA-256, and gives the difference between the two fits. The frozen analysis does
+not change. The join uses all those rows, so their order changes nothing. A frozen row that
+gives another device, cohort or chain, or marks the run, makes the run ineligible, and so do two
+frozen rows of one run that differ. Two runs with different counts for one device, planned week,
+chain and kind of run are both ineligible.
+
+A run whose job started in another UTC week than its planned week is ``early`` or ``late``. It
+is ineligible, and the slot ledger gives that state to the slot of its planned week. A marked
+run, from its counts or from the frozen analysis, is ``marked`` in the ledger.
 
 The summary keeps the historical coverage (early and trial runs) apart from the scheduled runs
 that can qualify.
@@ -53,7 +58,7 @@ from noisevault.errors import NoiseVaultError
 from noisevault.profile import iso_z
 from noisevault.qualification import qualify_run
 from noisevault.suite import role
-from study.summarize import FIRST_WEEK, expected_slots, slot_ledger
+from study.summarize import FIRST_WEEK, SLOT_STATES, expected_slots, slot_ledger
 
 FORMAT = "1"
 COUNTS_NAME = re.compile(r"^(best|median)-(deep|trial)\.counts\.json(?:\.gz)?$")
@@ -135,11 +140,7 @@ def replay(
     runs.sort(key=lambda r: (r["device"] or "", r["run_at"], r["chain"] or ""))
     _reject_duplicate_identities(runs)
     replayed = {r["counts_sha256"] for r in runs}
-    ledger = slot_ledger(
-        [_ledger_row(r) for r in runs if r["cohort"] == "scheduled"],
-        as_of,
-        can_score=lambda row: bool(row["scorable"]),
-    )
+    ledger = _ledger(runs, as_of)
     return {
         "nv_ibm_replay": FORMAT,
         "noisevault": nv.__version__,
@@ -161,7 +162,8 @@ def replay(
 
 
 def _replay_run(
-    found: Sequence[tuple[Path, MeasuredCounts]], frozen: Mapping[str, Mapping[str, Any]]
+    found: Sequence[tuple[Path, MeasuredCounts]],
+    frozen: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> dict[str, Any]:
     counts = found[0][1]
     names = {_name(path) for path, _ in found}
@@ -200,6 +202,11 @@ def _replay_run(
         "stated_role": stated if stated is None or isinstance(stated, str) else "invalid",
         "planned_week": planned_week.isoformat(),
         "week": week.isoformat(),
+        "week_status": "on_time"
+        if week == planned_week
+        else "early"
+        if week < planned_week
+        else "late",
         "run_at": iso_z(counts.run_at),
         "contradictory": contradictory,
         "execution_profile": "contradictory"
@@ -225,31 +232,40 @@ def _replay_run(
         else "verified",
     }
     run["row"] = row
-    run["frozen"] = _sensitivity(frozen.get(counts.sha256), run)
+    run["frozen"] = _sensitivity(frozen.get(counts.sha256, ()), run)
     run["conflicts"] = []
+    if run["week_status"] != "on_time":
+        _disqualify(run, [f"{run['week_status']}_execution"], ["contradictory_attempt"])
     _reconcile(run)
+    run["marked"] = row.get("calibration_binding") == "transition" or (
+        run["frozen"] is not None and run["frozen"]["marked"] is True
+    )
     return run
 
 
 def _reconcile(run: dict[str, Any]) -> None:
-    """Make a run ineligible when the frozen analysis gives another cohort or chain, or marks
-    the run. The reasons say which."""
+    """Make a run ineligible when a frozen row of it gives another device, cohort, chain or
+    start time, when its frozen rows differ, or when one of them marks the run. The reasons
+    say which."""
     found = run["frozen"]
     if found is None:
         return
     conflicts = [
         name
         for name, conflict in (
+            ("device", not found["device_agrees"]),
             ("cohort", not found["cohort_agrees"]),
             ("chain", not found["chain_agrees"]),
-            ("marked", found.get("marked") is True),
+            ("time", not found["time_agrees"]),
+            ("frozen_rows", not found["rows_agree"]),
+            ("marked", found["marked"] is True),
         )
         if conflict
     ]
     if not conflicts:
         return
     reasons = []
-    if "cohort" in conflicts or "chain" in conflicts:
+    if set(conflicts) - {"marked"}:
         reasons.append("contradictory_attempt")
     if "marked" in conflicts:
         reasons.append("calibration_transition")
@@ -312,8 +328,23 @@ def _fit(
         except NoiseVaultError as exc:
             error = type(exc).__name__
         else:
+            attempt: dict[str, Any] = {
+                "attempt_id": counts.execution.options.get("attempt_id")
+                or f"ibm_campaign:{counts.sha256}",
+                "status": "collected",
+                "counts_sha256": counts.sha256,
+                "device": counts.backend,
+                "profile_fingerprint": profile.calibration_fingerprint,
+                "scheduled_role": cohort,
+            }
+            if counts.source != "simulated":
+                attempt["route"] = "ibm_open"
             table = _table_script().row(
-                counts, result, scheduled_role=cohort, contradictory=contradictory
+                counts,
+                result,
+                scheduled_role=cohort,
+                attempt=attempt,
+                contradictory=contradictory,
             )
             return result, {key: table[key] for key in ROW_FIELDS}, None
     qual = qualify_run(counts)
@@ -360,23 +391,42 @@ def _cohort(
     return "scheduled" if (planned_week, device, chain) in slots else "unknown"
 
 
-def _sensitivity(frozen: Mapping[str, Any] | None, run: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The frozen fit of the run, and the ln of the current factor over the frozen factor."""
-    if frozen is None:
+def _sensitivity(
+    frozen: Sequence[Mapping[str, Any]], run: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """The frozen fit of the run, and the ln of the current factor over the frozen factor.
+
+    The run can have more than one frozen row. Each check holds only when it holds for every
+    row, and a value is given only when every row gives it, so the order of the rows changes
+    nothing."""
+    if not frozen:
         return None
-    two = (frozen.get("fits") or {}).get("two_factor") or {}
     row = run["row"]
+
+    def one(values: Sequence[Any]) -> Any:
+        distinct = {json.dumps(v, sort_keys=True, default=str) for v in values}
+        return values[0] if len(distinct) == 1 else None
+
+    twos = [(f.get("fits") or {}).get("two_factor") or {} for f in frozen]
+    cohorts = [_frozen_cohort(f) for f in frozen]
+    marks = [f.get("marked") for f in frozen]
     found: dict[str, Any] = {
-        "chain": frozen.get("chain"),
-        "trial": bool(frozen.get("trial")),
-        "marked": frozen.get("marked"),
-        "cohort": _frozen_cohort(frozen),
-        "cohort_agrees": _frozen_cohort(frozen) == run["cohort"],
-        "chain_agrees": frozen.get("chain") == run["chain"],
-        "p_value": two.get("p_value"),
+        "rows": len(frozen),
+        "rows_agree": one(list(frozen)) is not None,
+        "device": one([f.get("device") for f in frozen]),
+        "chain": one([f.get("chain") for f in frozen]),
+        "run_at": one([f.get("run_at") for f in frozen]),
+        "trial": any(bool(f.get("trial")) for f in frozen),
+        "marked": True if any(m is True for m in marks) else one(marks),
+        "cohort": one(cohorts),
+        "device_agrees": all(f.get("device") == run["device"] for f in frozen),
+        "cohort_agrees": all(c == run["cohort"] for c in cohorts),
+        "chain_agrees": all(f.get("chain") == run["chain"] for f in frozen),
+        "time_agrees": all(_same_time(f.get("run_at"), run["run_at"]) for f in frozen),
+        "p_value": one([t.get("p_value") for t in twos]),
     }
     for axis in ("gates", "readout"):
-        old = (two.get(axis) or {}).get("factor")
+        old = one([(t.get(axis) or {}).get("factor") for t in twos])
         new = (row.get(axis) or {}).get("factor")
         found[axis] = old
         found[f"ln_{axis}_difference"] = (
@@ -385,18 +435,72 @@ def _sensitivity(frozen: Mapping[str, Any] | None, run: Mapping[str, Any]) -> di
     return found
 
 
+def _parse_time(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo is not None else None
+
+
+def _same_time(recorded: Any, expected: str) -> bool:
+    left, right = _parse_time(recorded), _parse_time(expected)
+    return left is not None and right is not None and left == right
+
+
 def _frozen_cohort(row: Mapping[str, Any]) -> str:
     if row.get("trial"):
         return "trial"
-    when = datetime.fromisoformat(str(row["run_at"]).replace("Z", "+00:00"))
+    when = _parse_time(row.get("run_at"))
+    if when is None:
+        return "unknown"
     return "early" if when < FIRST_WEEK else "scheduled"
 
 
-def _frozen_rows(analysis: Mapping[str, Any] | None) -> dict[str, Mapping[str, Any]]:
-    found: dict[str, Mapping[str, Any]] = {}
+def _frozen_rows(analysis: Mapping[str, Any] | None) -> dict[str, list[Mapping[str, Any]]]:
+    """Every row of the frozen analysis by the SHA-256 of its counts."""
+    found: dict[str, list[Mapping[str, Any]]] = {}
     for row in (analysis or {}).get("rows", ()):
-        found.setdefault(row["counts_sha256"], row)
+        found.setdefault(row["counts_sha256"], []).append(row)
     return found
+
+
+def _ledger(runs: Sequence[Mapping[str, Any]], as_of: datetime | None) -> dict[str, Any]:
+    """The slot ledger of the scheduled runs. A run whose job started in its planned week is in
+    the slot of that week. A run that started in another week gives the slot of its planned week
+    the state ``early`` or ``late``, as the receipt of the study workflow does, and gives no
+    credit to the slot of the week in which it started."""
+    scheduled = [r for r in runs if r["cohort"] == "scheduled"]
+    ledger = slot_ledger(
+        [_ledger_row(r) for r in scheduled if r["week_status"] == "on_time"],
+        as_of,
+        can_score=lambda row: bool(row["scorable"]),
+    )
+    by_slot = {(s["week"], s["device"], s["chain"]): s for s in ledger["slots"]}
+    for run in scheduled:
+        slot = by_slot.get((run["planned_week"], run["device"], run["chain"]))
+        if run["week_status"] == "on_time" or slot is None:
+            continue
+        entry = {
+            "counts_sha256": run["counts_sha256"],
+            "run_at": run["run_at"],
+            "start_week": run["week"],
+        }
+        claimed = slot["state"] in ("early", "late") or slot["runs"]
+        slot["state"] = "duplicate" if claimed else run["week_status"]
+        slot["runs"] = [*slot["runs"], entry]
+    ledger["states"] = {
+        name: {
+            state: sum(
+                1 for s in ledger["slots"] if s["registered"] is registered and s["state"] == state
+            )
+            for state in (*SLOT_STATES, "early")
+        }
+        for name, registered in (("registered", True), ("follow_up", False))
+    }
+    return ledger
 
 
 def _ledger_row(run: Mapping[str, Any]) -> dict[str, Any]:
@@ -408,6 +512,7 @@ def _ledger_row(run: Mapping[str, Any]) -> dict[str, Any]:
         "counts_sha256": run["counts_sha256"],
         "vendor": "ibm",
         "scorable": row["held_out"] is not None,
+        "marked": run["marked"],
     }
 
 

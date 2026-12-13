@@ -483,10 +483,11 @@ class ModelScore:
     no event. ``few_samples`` is True when a bit or a measured count cell has fewer than
     ``MIN_SAMPLES`` samples. Then a test with this model can give no verdict.
 
-    On hardware Class C counts the score holds no inferential value: ``rate_p`` and ``errors``
-    are empty, and ``events_error``, ``events_shot_error`` and ``events_margin`` are None: no
-    test ran. ``training_overlap`` is "reused" when the profile was fitted on shots of the
-    scored counts, and "unknown" when its fit records no lineage.
+    On hardware Class C counts, and for a model with ``training_overlap`` "reused", the score
+    holds no inferential value: ``rate_p`` and ``errors`` are empty, and ``events_error``,
+    ``events_shot_error`` and ``events_margin`` are None: no test ran. ``training_overlap`` is
+    "reused" when the profile was fitted on shots of the scored counts, and "unknown" when its
+    fit records no lineage.
     """
 
     name: str
@@ -675,7 +676,10 @@ class EventScore:
                     "error": (
                         None
                         if self._suppressed
-                        else {n: m.errors[i] for n, m in zip(names, self.models, strict=True)}
+                        else {
+                            n: m.errors[i] if m.errors else None
+                            for n, m in zip(names, self.models, strict=True)
+                        }
                     ),
                 }
                 for i, bit in enumerate(self.bits)
@@ -696,7 +700,8 @@ class EventScore:
     def events_verdict(self, m: ModelScore) -> Literal["too few", "too many"] | None:
         """``too few`` or ``too many`` when the number of events of the samples of ``m`` differs
         from the measured number by more than ``m.events_margin``. Else None: no proved
-        difference, or no test when ``m.events_margin`` is None (hardware Class C).
+        difference, or no test when ``m.events_margin`` is None (hardware Class C, or a model
+        fitted on these shots).
 
         The empirical Bernstein bound holds for each distribution of the number of events. A
         normal test does not: it gives false verdicts when few shots or samples have an event.
@@ -712,9 +717,15 @@ class EventScore:
         ratio = _ratio(m.events_sampled, self.events)
         times = "" if ratio == "-" else f", {ratio} times the measured number"
         if m.events_margin is None:
+            if self._suppressed:
+                why = " (hardware class C)"
+            elif m.training_overlap == "reused":
+                why = " (training reuse)"
+            else:
+                why = ""
             if ratio == "-":
-                return "no test ran (hardware class C)"
-            return f"{ratio} times the measured number of events, no test ran (hardware class C)"
+                return f"no test ran{why}"
+            return f"{ratio} times the measured number of events, no test ran{why}"
         side = self.events_verdict(m)
         if side is None:
             if ratio == "-":
@@ -1024,6 +1035,8 @@ def _report(
         few = any(few_rate_samples(f) for f in found) or any(
             few_count_samples(f, m, f, f) for m, f in zip(measured, found, strict=True)
         )
+        # A model fitted on these shots gives no test of its own: its scores are descriptive.
+        withheld = suppress or overlaps.get(name) == "reused"
         models.append(
             ModelScore(
                 name=name,
@@ -1031,21 +1044,21 @@ def _report(
                 samples=max(f.samples for f in found),
                 rates=tuple(map(float, rates)),
                 errors=(
-                    () if suppress else tuple(map(float, np.sqrt(rates * (1 - rates) / samples)))
+                    () if withheld else tuple(map(float, np.sqrt(rates * (1 - rates) / samples)))
                 ),
                 rate_p=(
                     ()
-                    if suppress
+                    if withheld
                     else tuple(
                         two_sample_p_value(round(b.measured * b.shots), b.shots, int(k), int(n))
                         for b, k, n in zip(bits, sampled, samples, strict=True)
                     )
                 ),
                 events=forecast_events / shots,
-                events_error=None if suppress else math.sqrt(forecast_spread) / shots,
-                events_shot_error=None if suppress else math.sqrt(shot_spread) / shots,
+                events_error=None if withheld else math.sqrt(forecast_spread) / shots,
+                events_shot_error=None if withheld else math.sqrt(shot_spread) / shots,
                 events_sampled=sampled_events / shots,
-                events_margin=None if suppress else margin / shots,
+                events_margin=None if withheld else margin / shots,
                 none=sum(m.shots * f.none for m, f in zip(measured, found, strict=True)) / shots,
                 scores=scores(measured, found),
                 few_samples=few,

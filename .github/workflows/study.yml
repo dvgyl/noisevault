@@ -151,7 +151,9 @@ jobs:
               An automatic start names its attempt. Only a manual start can leave it out, and then
               the latest attempt is the parent. An archive counts only between the start of the
               attempt and the start of the next attempt, or the last update of the latest
-              attempt. A rerun that starts while the archives are listed blocks the parent."""
+              attempt. A latest attempt with no time of its last update has no upper bound, so it
+              blocks the parent. A rerun that starts while the archives are listed blocks the
+              parent too."""
               parent = {"run_id": run_id, "run_attempt": attempt, "conclusion": None, "event": None, "head_sha": None}
               if not attempt and require_attempt:
                   return parent, None, "missing_attempt"
@@ -165,11 +167,17 @@ jobs:
               reason = unverified(run, ctx)
               if reason is not None:
                   return parent, None, reason
-              start, end, last = when(run["run_started_at"]), None, None
-              if attempt < latest["run_attempt"]:
-                  end = when(api.attempt(run_id, attempt + 1)["run_started_at"])
-              elif run.get("updated_at"):
-                  last = when(run["updated_at"])
+              try:
+                  start = when(run["run_started_at"])
+                  end, last = None, None
+                  if attempt < latest["run_attempt"]:
+                      end = when(api.attempt(run_id, attempt + 1)["run_started_at"])
+                  else:
+                      last = when(run["updated_at"])
+              except (KeyError, TypeError, AttributeError, ValueError):
+                  return parent, None, "parent_window_unverified"
+              if (end is not None and end < start) or (last is not None and last < start):
+                  return parent, None, "parent_window_unverified"
 
               def inside(created):
                   return start <= created and (end is None or created < end) and (last is None or created <= last)
@@ -451,12 +459,17 @@ jobs:
 
 
           def analysis_index(analysis):
-              """The rows of the frozen analysis by device, chain and job start, each key with
-              every row that has it, and the hashes of the files that it could not analyze."""
+              """The rows of the frozen analysis by device, chain and job start, every row by
+              counts SHA-256, and the hashes of the files that it could not analyze."""
               if not isinstance(analysis, dict):
                   return None
-              rows = {}
+              rows, by_sha = {}, {}
               for row in analysis.get("rows", []):
+                  if not isinstance(row, dict):
+                      continue
+                  sha = row.get("counts_sha256")
+                  if isinstance(sha, str) and sha:
+                      by_sha.setdefault(sha, []).append(row)
                   if row.get("trial"):
                       continue
                   try:
@@ -464,7 +477,16 @@ jobs:
                   except (KeyError, ValueError, TypeError):
                       continue
               failed = {f.get("file") for f in analysis.get("failures", []) if isinstance(f, dict)}
-              return rows, failed
+              return rows, by_sha, failed
+
+
+          def _row_matches_slot(row, slot, start):
+              if row.get("trial") or row.get("device") != slot["device"] or row.get("chain") != slot["chain"]:
+                  return False
+              try:
+                  return when(row["run_at"]) == start
+              except (KeyError, ValueError, TypeError):
+                  return False
 
 
           def slot_status(slot, entry, index, now):
@@ -473,7 +495,9 @@ jobs:
               A job must start in the UTC week of its slot: an earlier start is early and a later
               start is late. A row of the analysis counts for the slot only when it has the hash
               of the counts of the file, and no row with the same device, chain and start has
-              another hash."""
+              another hash, nor does any row with that hash give another device, chain, start or
+              trial flag. Every matching row counts, in any order: one marked row marks the slot,
+              and rows that differ otherwise make it a duplicate."""
               planned = date.fromisoformat(slot["planned_week"])
               counts = entry["counts"] if entry else []
               if len(counts) > 1:
@@ -489,7 +513,7 @@ jobs:
                       return "late", started
                   if index is None:
                       return "pending", started
-                  rows, failed = index
+                  rows, by_sha, failed = index
                   if digest in failed:
                       return "unscorable", started
                   found = rows.get((slot["device"], slot["chain"], start), [])
@@ -497,13 +521,16 @@ jobs:
                       return "unscorable", started
                   if any(r.get("counts_sha256") != canonical for r in found):
                       return "unmatched", started
-                  row = found[0]
-                  if row.get("marked") is True:
+                  if any(not _row_matches_slot(r, slot, start) for r in by_sha.get(canonical, [])):
+                      return "unmatched", started
+                  if any(r.get("marked") is True for r in found):
                       return "marked", started
-                  if row.get("pending"):
+                  if any(r.get("pending") for r in found):
                       return "pending", started
-                  if not row.get("scores"):
+                  if not all(r.get("scores") for r in found):
                       return "unscorable", started
+                  if len({json.dumps(r, sort_keys=True, default=str) for r in found}) > 1:
+                      return "duplicate", started
                   return "complete", started
               if entry and entry["waiting"]:
                   return "pending", None

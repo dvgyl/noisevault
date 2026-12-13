@@ -77,7 +77,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
 from itertools import product
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -90,7 +90,7 @@ from .counts import (
     counts_lineage,
     plan,
 )
-from .errors import LayoutError, NoiseVaultError
+from .errors import CountsError, LayoutError, NoiseVaultError
 from .layout import suggest_layout
 from .reference import Op, probabilities
 from .table import GateNoise
@@ -287,16 +287,30 @@ def circuit_roles(counts: MeasuredCounts) -> dict[str, Role] | None:
     A run is a suite run when its names hold a circuit that only ``suite`` makes, or when its
     lineage records ``"suite": true`` or ``"circuit_roles"``. The lineage of
     :meth:`MeasuredCounts.select` and :meth:`MeasuredCounts.split` records both, so a selection
-    of test circuits stays a suite run. A recorded role has priority over the role of the name.
+    of test circuits stays a suite run. The role of each circuit is the role of its name.
+
+    Raises CountsError when the lineage records a role for a circuit that is not the role of its
+    name, so an edited role can never put a test circuit into a fit.
     """
     lineage = counts_lineage(counts) or {}
-    recorded = lineage.get("circuit_roles")
-    recorded = recorded if isinstance(recorded, Mapping) else {}
+    raw_recorded = lineage.get("circuit_roles")
+    if "circuit_roles" in lineage and not isinstance(raw_recorded, Mapping):
+        raise CountsError(
+            "recorded circuit_roles in lineage must be a mapping",
+            hint="use counts that select or split made, without edits to their lineage",
+        )
+    recorded = raw_recorded if isinstance(raw_recorded, Mapping) else {}
     names = [c.name for c in counts.circuits]
     if not (recorded or lineage.get("suite") is True or train_names(names) is not None):
         return None
-    roles = get_args(Role)
-    return {name: recorded[name] if recorded.get(name) in roles else role(name) for name in names}
+    for name, value in recorded.items():
+        if not isinstance(name, str) or value != role(name):
+            expected = role(name) if isinstance(name, str) else "string circuit name"
+            raise CountsError(
+                f"circuit {name!r} has conflicting recorded role {value!r} (expected {expected!r})",
+                hint="use counts that select or split made, without edits to their lineage",
+            )
+    return {name: role(name) for name in names}
 
 
 def ideal_result(circuit: PlannedCircuit) -> str:

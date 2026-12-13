@@ -28,8 +28,9 @@ Each week folder holds these files:
     median.*                the same files for the median chain
 
 A submission with no known outcome is a usage file with no counts, no confirmed job file and no
-terminal disposition, or a job file that is damaged or has no job id that IBM confirmed. IBM may
-have accepted the job. While the campaign folder holds one, the script submits no new job on any
+terminal disposition, a job file that is damaged or has no single job id that IBM confirmed, a
+damaged counts file, or a ``.counts.json.gz`` file with no whole ``.counts.json`` beside it. IBM
+may have accepted the job. While the campaign folder holds one, the script submits no new job on any
 chain. ``--resolve`` records the outcome in a run with ``--collect-only``.
 
 The script needs an IBM Quantum account. Save the account with
@@ -222,18 +223,29 @@ class Campaign:
 
     def _unknown(self) -> list[tuple[str, str, str]]:
         """Each chain of the campaign folder with a submission with no known outcome, as
-        (device, week, chain): a damaged or unconfirmed job file, or an unresolved usage file. A
-        job id that ``resolve`` gives in this run makes its job file known."""
+        (device, week, chain): a damaged or unconfirmed job file, a damaged counts file, a
+        compressed counts file with no whole ``.counts.json``, or an unresolved usage file. A job
+        id that ``resolve`` gives in this run makes its job file known."""
         if not self.root.is_dir():
             return []
         found = set()
-        for pattern in ("*/*/*.job.json", "*/*/*.usage.json"):
+        patterns = (
+            "*/*/*.job.json",
+            "*/*/*.usage.json",
+            "*/*/*.counts.json",
+            "*/*/*.counts.json.gz",
+        )
+        for pattern in patterns:
             for path in self.root.glob(pattern):
                 if path.name.startswith("._") or not _is_week(path.parent):
                     continue
                 kind = path.name.split(".")[0]
                 if path.name.endswith(".job.json"):
                     unknown = not _known_job(path) and path not in self.job_ids
+                elif path.name.endswith(".counts.json"):
+                    unknown = not _valid_counts(path)
+                elif path.name.endswith(".counts.json.gz"):
+                    unknown = not _valid_counts(path.with_name(path.name.removesuffix(".gz")))
                 else:
                     resolved = any(p in self.job_ids for p in _job_files(path.parent, kind))
                     unknown = _unresolved(path.parent, kind) and not resolved
@@ -273,7 +285,7 @@ class Campaign:
 
     def _submit(self, device: str, today: date) -> list[Path]:
         folder = week_folder(self.root / device, today)
-        missing = [kind for kind in self.kinds if not _counts(folder, kind).exists()]
+        missing = [kind for kind in self.kinds if not _valid_counts(_counts(folder, kind))]
         for kind in self.kinds:
             if kind not in missing:
                 self.statuses.append(Status(device, folder.name, kind, "done"))
@@ -705,10 +717,33 @@ def _usage_s(folder: Path, kind: str) -> float:
         return UNKNOWN_USAGE_S
 
 
+def _valid_counts(path: Path) -> bool:
+    """True for a whole counts file: a JSON object with a list of circuits and the start of the
+    job. A file that is missing, cut short or not JSON gives False. The check before submission
+    in the IBM campaign workflow reads counts files in the same way."""
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("circuits"), list)
+        and bool(data["circuits"])
+        and isinstance(data.get("run_at"), str)
+        and bool(data["run_at"].strip())
+    )
+
+
 def _unresolved(folder: Path, kind: str) -> bool:
-    """True for a submission with no known outcome: the campaign approved the job and saved its
-    usage, but there are no counts, no confirmed job file and no terminal disposition."""
-    if _counts(folder, kind).exists() or any(_known_job(p) for p in _job_files(folder, kind)):
+    """True for a submission with no known outcome: a damaged counts file, a compressed counts
+    file with no whole ``.counts.json`` (the frozen code reads only ``.counts.json``), or a usage
+    file with no counts, no confirmed job file and no terminal disposition."""
+    counts = _counts(folder, kind)
+    if _valid_counts(counts):
+        return False
+    if counts.exists() or counts.with_name(counts.name + ".gz").exists():
+        return True
+    if any(_known_job(p) for p in _job_files(folder, kind)):
         return False
     record = _usage_record(folder, kind)
     return record is not None and record.get("disposition") not in TERMINAL
@@ -731,14 +766,15 @@ def _confirmed_id(job: Path) -> str | None:
     """The job id of a whole job file that IBM confirmed, or None.
 
     A job file is JSON lines: the plan, then the job id, or a mark that IBM did not confirm the
-    job. A line that is not a JSON object, an empty or padded job id and a mark of no
-    confirmation all give None. The check before submission in the IBM campaign workflow reads
-    job files in the same way."""
+    job. A line that is not a JSON object, an empty or padded job id, a mark of no confirmation
+    and two lines with a job id all give None. The check before submission in the IBM campaign
+    workflow reads job files in the same way."""
     try:
         lines = job.read_bytes().splitlines()
     except OSError:
         return None
     record: dict[str, Any] = {}
+    ids = 0
     for line in lines:
         try:
             entry = json.loads(line)
@@ -746,7 +782,10 @@ def _confirmed_id(job: Path) -> str | None:
             return None
         if not isinstance(entry, dict):
             return None
+        ids += "job_id" in entry
         record.update(entry)
+    if ids != 1:
+        return None
     job_id = record.get("job_id")
     if "unconfirmed" in record or not isinstance(job_id, str) or not job_id.strip():
         return None

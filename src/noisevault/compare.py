@@ -261,7 +261,12 @@ class Comparison:
         names = {s.name for s in self.circuits}
         fitted = [c for c in self.counts.circuits if c.name in names]
         lineage = counts_lineage(self.counts)
-        split = lineage is not None and lineage.get("op") == "split"
+        # A selection of a split part keeps the split, so the fit records it in either case.
+        split = (
+            lineage is not None
+            and isinstance(lineage.get("split_id"), str)
+            and lineage.get("partition") in ("first", "second")
+        )
         block["fit"] = {
             "counts": self.counts.sha256,
             "source": self.counts.source,

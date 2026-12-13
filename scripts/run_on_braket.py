@@ -30,9 +30,10 @@ factor that ``nv compare`` fits.
 circuits. ``--budget USD`` runs the circuits and shots that ``noisevault.design.design`` picks
 for at most USD. It uses the task price of the selected submission layout.
 
-A run of a paid series gives ``--budget``, ``--tests 2`` and ``--slot-id``. Its two test
-circuits are the middle fixed-stream test and the closest fresh-stream test of
-``noisevault.design.select_paid_tests``, and the circuits go in the order of
+A run of a paid series gives ``--tests 2`` and ``--slot-id``, usually with ``--budget``. Every
+paid scheduled or spare run needs them, also without ``--budget``. Give ``--role trial`` for
+another design. Its two test circuits are the middle fixed-stream test and the closest
+fresh-stream test of ``noisevault.design.select_paid_tests``, and the circuits go in the order of
 ``noisevault.design.permute_circuits``. The device and the slot give the fresh-stream seed and
 the order seed, so the confirmation builds the same circuits in the same order. The manifest,
 the attempt record and the counts file record the seeds, the permutation and its inverse.
@@ -530,8 +531,8 @@ def prepare(
 
     ``deep`` runs ``suite`` in place of ``plan``. ``budget`` runs ``noisevault.design.design``
     on ``suite`` for that budget. The run drops circuits on more than ``MAX_QUBITS`` qubits,
-    because ``nv compare`` cannot score them. A ``budget`` with ``SERIES_TESTS`` tests and a
-    ``slot_id`` plans one run of a paid series (see ``series_seeds``).
+    because ``nv compare`` cannot score them. A ``slot_id`` with ``SERIES_TESTS`` tests plans
+    one run of a paid series (see ``series_seeds``), with or without a ``budget``.
     """
     _require_online(target)
     properties = target.properties
@@ -554,7 +555,7 @@ def prepare(
             limits["maximumTotalShots"] = cap if live_total is None else min(live_total, cap)
     chosen = None
     seeds = None
-    if budget is not None and tests == SERIES_TESTS and slot_id is not None:
+    if tests == SERIES_TESTS and slot_id is not None:
         seeds = series_seeds(target.arn, slot_id)
     if seeds is not None:
         made = suite(profile, fresh=seeds[0])
@@ -604,8 +605,8 @@ def prepare(
         )
         _check_identified(chosen)
         planned, shots = chosen.circuits, chosen.shots
-        if seeds is not None and paid_tests is not None:
-            planned, series = _series(planned, paid_tests, seeds)
+    if seeds is not None and paid_tests is not None:
+        planned, series = _series(planned, paid_tests, seeds)
     _check_pairs(planned, properties, target.name)
     circuits_list: list[Any] = []
     sources_list: list[str] = []
@@ -1128,6 +1129,23 @@ def _serialize_result(
     return payload
 
 
+def _provider_shots(entry: Any, task_metadata: Any, *, program_set: bool) -> int | None:
+    """The shots that the provider reports for one circuit, or None when it reports none.
+
+    The measurements of the entry give one row per executed shot. A single task also reports
+    its shots in the task metadata. A program set reports only the shots of each executable,
+    which is the request, so its entries use the measurements alone.
+    """
+    measurements = getattr(entry, "measurements", None)
+    if measurements is not None:
+        with contextlib.suppress(TypeError):
+            return len(measurements)
+    shots = None if program_set else _attr(task_metadata, "shots")
+    if isinstance(shots, int) and not isinstance(shots, bool) and shots > 0:
+        return shots
+    return None
+
+
 def _provider_response(task: Any) -> dict[str, Any]:
     """The results file that the provider wrote for ``task``, exactly as Braket stored it.
 
@@ -1159,23 +1177,86 @@ def _provider_response(task: Any) -> dict[str, Any]:
     return record
 
 
-def _raw_record(
-    task: Any, task_id: str, names: tuple[str, ...], result: Any, state: str | None, *, ps: bool
-) -> dict[str, Any]:
-    """The provider response and the SDK summary of one task, before any parsing."""
-    summary: Any = None
-    if result is not None:
+def _sdk_summary(result: Any, task_id: str, names: tuple[str, ...], *, ps: bool) -> Any:
+    """The SDK summary of one task result, or the error that the summary gave."""
+    if result is None:
+        return None
+    try:
+        return _serialize_result(result, task_id=task_id, names=names, program_set=ps)
+    except Exception as exc:
+        return {"error": _reason(exc)}
+
+
+def _valid_response(response: Any) -> bool:
+    """True when a saved provider response holds the bytes that reproduce its digest."""
+    if not isinstance(response, Mapping) or response.get("available") is not True:
+        return False
+    digest = response.get("sha256")
+    if not isinstance(digest, str):
+        return False
+    text, encoded = response.get("raw_text"), response.get("raw_base64")
+    if isinstance(text, str):
+        raw = text.encode("utf-8")
+    elif isinstance(encoded, str):
         try:
-            summary = _serialize_result(result, task_id=task_id, names=names, program_set=ps)
-        except Exception as exc:
-            summary = {"error": _reason(exc)}
-    return {
-        "task": task_id,
-        "circuits": list(names),
-        "state": state,
-        "provider_response": _provider_response(task),
-        "sdk_summary": summary,
-    }
+            raw = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            return False
+    else:
+        return False
+    return hashlib.sha256(raw).hexdigest() == digest
+
+
+def _kept_response(
+    task: Any, task_id: str, previous: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    """The provider response of one task. The first valid bytes of the task always win.
+
+    An earlier collection can have saved the response while a retry cannot read it again, for
+    example after the AWS session is gone. A later read never replaces the saved bytes.
+    """
+    kept = previous.get(task_id)
+    fresh = _provider_response(task)
+    if kept is None:
+        return fresh
+    record = dict(kept)
+    if _valid_response(fresh) and fresh["sha256"] != kept["sha256"]:
+        record["later_sha256"] = fresh["sha256"]
+    return record
+
+
+def _previous_responses(path: Path, submitted: Submitted) -> dict[str, dict[str, Any]]:
+    """The valid provider responses that an earlier collection of these tasks saved at ``path``.
+
+    Raises NoiseVaultError when ``path`` holds anything else, so the script never replaces it.
+    """
+    if not path.exists():
+        return {}
+    refused = NoiseVaultError(
+        f"{path} exists and holds no raw responses of these tasks. The script saved nothing",
+        hint="give -o a new file name. The script never replaces a file",
+    )
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise refused from None
+    ids = {task_id for task_id, _ in submitted.tasks}
+    tasks = data.get("tasks") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or data.get("kind") != "raw_provider_response"
+        or data.get("device") != submitted.arn
+        or not isinstance(tasks, list)
+        or not tasks
+        or any(not isinstance(t, Mapping) or t.get("task") not in ids for t in tasks)
+    ):
+        raise refused
+    kept: dict[str, dict[str, Any]] = {}
+    for item in tasks:
+        response = item.get("provider_response")
+        if _valid_response(response):
+            kept.setdefault(item["task"], dict(response))
+    return kept
 
 
 def _raw_response_bytes(records: Sequence[Mapping[str, Any]], submitted: Submitted) -> bytes:
@@ -1194,20 +1275,44 @@ def collect(
     tasks: Sequence[Any],
     submitted: Submitted,
     persist: Callable[[bytes], None] | None = None,
+    previous: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> Ran:
     """Collect the counts of ``tasks``.
 
-    ``persist`` receives the raw responses of every task that returned so far, each time
-    another task returns and before the script waits for the next task. So a later wait or
-    failure never loses a response that is already available. Parsing starts after the last
-    task returns.
+    ``persist`` receives the raw responses of every task that returned so far. The script
+    saves the provider response of a task before the SDK decodes the result, and again with the
+    SDK summary after the result returns and before the script waits for the next task. So a
+    decoding error, a later wait or a failure never loses a response that is already
+    available. ``previous`` holds the valid responses that an earlier collection saved, and a
+    retry never replaces them. Parsing starts after the last task returns.
     """
     from braket.aws import AwsQuantumTask
 
+    kept = previous or {}
     fetched: list[tuple[Any, str, tuple[str, ...], Any, str | None]] = []
     records: list[dict[str, Any]] = []
     for task, (task_id, names) in zip(tasks, submitted.tasks, strict=True):
-        result = task.result()
+        record: dict[str, Any] | None = None
+        if persist is not None:
+            record = {
+                "task": task_id,
+                "circuits": list(names),
+                "state": None,
+                "provider_response": _kept_response(task, task_id, kept),
+                "sdk_summary": None,
+            }
+            records.append(record)
+            persist(_raw_response_bytes(records, submitted))
+        try:
+            result = task.result()
+        except Exception as exc:
+            if persist is not None and record is not None:
+                if record["provider_response"].get("available") is not True:
+                    # The provider may have written the results file before decoding failed.
+                    record["provider_response"] = _kept_response(task, task_id, kept)
+                record["sdk_summary"] = {"error": _reason(exc)}
+                persist(_raw_response_bytes(records, submitted))
+            raise
         state = None
         if result is None:
             # result() also gives None when its wait ends before the task does.
@@ -1215,10 +1320,12 @@ def collect(
             if state not in NO_RESULT:
                 raise NoiseVaultError(f"task {task_id} has no result yet ({state})")
         fetched.append((task, task_id, names, result, state))
-        if persist is not None:
-            records.append(
-                _raw_record(task, task_id, names, result, state, ps=submitted.program_set)
-            )
+        if persist is not None and record is not None:
+            if record["provider_response"].get("available") is not True:
+                # The provider writes the results file when the task ends.
+                record["provider_response"] = _kept_response(task, task_id, kept)
+            record["state"] = state
+            record["sdk_summary"] = _sdk_summary(result, task_id, names, ps=submitted.program_set)
             persist(_raw_response_bytes(records, submitted))
 
     counts: dict[str, dict[str, int]] = {}
@@ -1268,16 +1375,19 @@ def collect(
                 failed.append({"circuit": name, "task": task_id, "reason": _failure(failure)})
                 continue
             histogram = _clbit0_left(planned[name], got, measured)
-            acquired = sum(histogram.values())
-            if acquired == 0:
+            histogram_shots = sum(histogram.values())
+            if histogram_shots == 0:
                 failed.append({"circuit": name, "task": task_id, "reason": "no shots"})
                 continue
             counts[name] = histogram
+            # The histogram total alone cannot prove the shots that the provider executed. A
+            # provider total that differs from the histogram stays visible to the qualification.
+            provider_shots = _provider_shots(entry_obj, metadata, program_set=submitted.program_set)
             entry_prov = _entry_provenance(
                 circuit=planned[name],
                 task_id=task_id,
                 requested_shots=submitted.shots,
-                acquired_shots=acquired,
+                acquired_shots=histogram_shots if provider_shots is None else provider_shots,
                 measured=measured,
                 is_program_set=submitted.program_set,
                 entry=entry_obj,
@@ -1286,6 +1396,8 @@ def collect(
                 rigetti_program_set=rigetti_ps,
                 local=submitted.local,
             )
+            entry_prov["histogram_shots"] = histogram_shots
+            entry_prov["provider_shots"] = provider_shots
             provenance_entries.append(entry_prov)
             if entry_prov["mapping_mismatch"]:
                 mapping_mismatches.append(name)
@@ -1542,13 +1654,13 @@ _CREDIT_ROLES = ("scheduled", "spare")
 def _require_series(*, slot_id: str | None, tests: int, role: str) -> None:
     """Refuse a paid main run that does not use the locked paired series design.
 
-    A scheduled or spare run on a device needs a ``slot_id`` and ``SERIES_TESTS`` tests. A
-    trial run keeps its own design, for example one test circuit.
+    A scheduled or spare run on a device needs a ``slot_id`` and ``SERIES_TESTS`` tests, with
+    or without a budget. A trial run keeps its own design, for example one test circuit.
     """
     if slot_id is not None and tests == SERIES_TESTS:
         return
     raise NoiseVaultError(
-        f"a {role} run with --budget needs the locked series design with --slot-id and"
+        f"a {role} run needs the locked series design with --slot-id and"
         f" --tests {SERIES_TESTS}. The script submitted nothing",
         hint=f"give --slot-id and --tests {SERIES_TESTS}, or --role trial for a trial run",
     )
@@ -1573,6 +1685,10 @@ def _resolve_attempt(pending: Path, submitted: Submitted) -> tuple[Path | None, 
     if not isinstance(current, dict):
         return None, f"the attempt record {path} is not a JSON object"
     want_id = submitted.identity.get("attempt_id")
+    if want_id is None and current.get("attempt_id") is not None:
+        return None, (
+            f"{pending} records no attempt id to verify against the attempt record {path}"
+        )
     if want_id is not None and current.get("attempt_id") != want_id:
         return None, (
             f"the attempt record {path} names attempt {current.get('attempt_id')!r}, not the"
@@ -1674,6 +1790,18 @@ def counts_file(
         not_submitted = [c.name for c in logical if c.name not in accepted]
         if not_submitted:
             recorded["not_submitted"] = not_submitted
+    # The counts must come from the accepted tasks of the planned circuits, and the returned
+    # tasks must be the accepted tasks.
+    planned_names = {c.name for c in logical}
+    unexpected = sorted(n for n in ran.counts if n not in planned_names or n not in accepted)
+    problems: list[str] = []
+    if unexpected:
+        recorded["unexpected_circuits"] = unexpected
+        problems.append("the counts do not match the accepted tasks")
+    if submitted.tasks and set(ran.task_ids) != {task_id for task_id, _ in submitted.tasks}:
+        problems.append("the returned task ids do not match the submitted tasks")
+    if problems:
+        recorded["completion"] = "partial"
     if series is not None:
         recorded["series"] = {**series, "execution_order": "unknown"}
     if raw_response is not None:
@@ -1690,10 +1818,13 @@ def counts_file(
             info["changed"] = True
         recorded["calibration_check"] = info
     if submitted.unconfirmed is not None:
-        recorded["unconfirmed"] = (
+        problems.insert(
+            0,
             f"Braket did not answer the request after the last task ({submitted.unconfirmed}),"
-            " so Braket may have created one more task. The counts leave it out"
+            " so Braket may have created one more task. The counts leave it out",
         )
+    if problems:
+        recorded["unconfirmed"] = ". ".join(problems)
     return MeasuredCounts.model_validate(
         {
             "nv_counts": COUNTS_FORMAT,
@@ -1890,7 +2021,7 @@ def run(
         print(f"collecting {_tasks(submitted.tasks)} that {pending} records")
     else:
         target = open_target()
-        if budget is not None and scheduled_role in _CREDIT_ROLES and target.local is None:
+        if scheduled_role in _CREDIT_ROLES and target.local is None:
             _require_series(slot_id=slot_id, tests=tests, role=scheduled_role)
         if price is None:
             price = _price(target.arn)
@@ -1909,6 +2040,14 @@ def run(
         hash12 = manifest_sha256[:12]
         _, pre_bytes, pre_meta = _capture_envelope(target)
         if target.local is None and confirm_cost is None:
+            # A preview never replaces the design of a run that already submitted or collected.
+            taken = [path for path in (output, attempt_path, pending) if path.exists()]
+            if taken:
+                raise NoiseVaultError(
+                    f"{taken[0]} exists, so another run uses this file name. The script saved"
+                    " nothing and submitted nothing",
+                    hint="choose a new -o output path for a new preview",
+                )
             # A preview saves the design that a person reviews before it shows that design.
             write_atomically(manifest_path, manifest_bytes)
             write_atomically(pre_path, pre_bytes)
@@ -1986,7 +2125,11 @@ def run(
                 hint="run the same command again. The script submitted nothing",
             ) from None
         # Another run can have saved its counts and deleted its job file after the first check.
-        written = [path for path in _files(output) if path.exists()]
+        written = [
+            path
+            for path in (*_files(output), beside(output, ".raw-response.json"))
+            if path.exists()
+        ]
         if written:
             with contextlib.suppress(OSError):
                 record.drop()
@@ -2109,6 +2252,23 @@ def run(
     again = f"run the same command again to collect them. {_new_run(pending)}"
     raw_response_path = beside(output, ".raw-response.json")
     raw_response_meta: dict[str, Any] = {}
+    # The script checks every output path before it writes any file, also the raw responses.
+    existing = [path for path in _files(output) if path.exists()]
+    try:
+        if existing:
+            raise NoiseVaultError(
+                f"{existing[0]} exists, so the script collected nothing",
+                hint=f"run the same command with --collect={shlex.quote(str(pending))} and a"
+                " new -o file name. The script never replaces a file",
+            )
+        previous = {} if submitted.local else _previous_responses(raw_response_path, submitted)
+    except NoiseVaultError:
+        with contextlib.suppress(OSError):
+            if submitted.local:
+                record.drop()
+            else:
+                os.close(record.fd)
+        raise
 
     def persist(data: bytes) -> None:
         try:
@@ -2132,7 +2292,7 @@ def run(
 
     try:
         try:
-            ran = collect(tasks, submitted, None if submitted.local else persist)
+            ran = collect(tasks, submitted, None if submitted.local else persist, previous)
         except NoiseVaultError as exc:
             if exc.message.startswith("no circuit gave counts"):
                 _update_attempt(
@@ -3000,14 +3160,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--slot-id",
         metavar="ID",
-        help="the schedule slot of this submission. With --budget and --tests 2, the slot also"
-        " chooses the fresh test circuit and the order of the circuits",
+        help="the schedule slot of this submission. With --tests 2, the slot also chooses the"
+        " fresh test circuit and the order of the circuits",
     )
     parser.add_argument(
         "--role",
         choices=ROLES,
         default="scheduled",
-        help="the role of this submission in the schedule (default scheduled)",
+        help="the role of this submission in the schedule (default scheduled). A paid scheduled"
+        " or spare run needs --slot-id and --tests 2",
     )
     parser.add_argument(
         "--replaces-date",

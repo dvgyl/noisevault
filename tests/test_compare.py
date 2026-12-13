@@ -1855,3 +1855,47 @@ def test_a_selection_of_a_plan_run_still_fits_on_all_of_its_circuits() -> None:
 
     assert comparison.fit_on == "all" and comparison.split_note == "no held-out split"
     assert comparison.held_out is None
+
+
+def _with_role(counts: MeasuredCounts, name: str, value: str) -> MeasuredCounts:
+    data = counts.to_dict()
+    data["execution"]["options"]["lineage"]["circuit_roles"][name] = value
+    return MeasuredCounts.model_validate(data)
+
+
+def test_a_recorded_role_that_differs_from_the_role_of_its_name_stops_the_fit() -> None:
+    base = nv.load(KINGSTON)
+    counts = load_counts(SUITE_EXAMPLE)
+    first, _ = counts.split(0.5, seed=3)
+    cases = [
+        (first, "deep_d24_s2", "train", "test_near"),
+        (counts.select(HELD_FAR), "ghz_chain", "train", "test_far"),
+        (first, "readout", "test_far", "train"),
+        (first, "mirror", "unknown", "test_far"),
+    ]
+
+    for part, name, value, expected in cases:
+        edited = _with_role(part, name, value)
+        with pytest.raises(CountsError) as raised:
+            base.compare(edited)
+        assert str(raised.value).startswith(
+            f"circuit {name!r} has conflicting recorded role {value!r} (expected {expected!r})"
+        )
+
+
+def test_a_fit_on_a_selection_of_a_split_part_records_the_split() -> None:
+    base = nv.load(KINGSTON)
+    first, second = load_counts(SUITE_EXAMPLE).split(0.5, seed=3)
+    split_id = first.execution.options["lineage"]["split_id"]
+
+    for fitted, partition in (
+        (first.select(["readout", "readout_1", "deep_d24_s0"]), "first"),
+        (
+            second.select(["readout", "deep_d24_s0", "mirror"]).select(["readout", "deep_d24_s0"]),
+            "second",
+        ),
+    ):
+        profile = base.compare(fitted).fitted_profile()
+        assert profile.unmodeled_error is not None and profile.unmodeled_error.fit is not None
+        recorded = profile.unmodeled_error.fit
+        assert (recorded.split_id, recorded.split_partition) == (split_id, partition)

@@ -418,14 +418,28 @@ A submission with no recorded job id has no known outcome, because IBM may have 
 A usage file with no counts and no job file marks such a submission too.
 The script then submits nothing more for that chain.
 Find the job in your IBM Quantum account, and record the outcome with `--resolve`.
+The recovery depends on which files the chain still has.
+
+When the chain still has its job file with the planned circuits, give the job id that the account shows.
 
 ```bash
 python scripts/ibm_campaign.py ibm_fez --collect-only --resolve ibm_fez/2026-12-07/best-deep=JOB_ID
+```
+
+This command records the job id and collects the job.
+
+When the account shows no job, record that outcome.
+
+```bash
 python scripts/ibm_campaign.py ibm_fez --collect-only --resolve ibm_fez/2026-12-07/best-deep=none
 ```
 
-The first command collects the job that the account shows.
-The second command records that the account shows no job, so a later run can submit the chain.
+A later run can then submit the chain again.
+
+When the chain has only a usage file and no job file, a job id cannot replace the lost planned circuits.
+So `--resolve` with a job id refuses, and only `=none` clears the chain, when the account shows no job.
+If the account shows a job, the campaign script cannot collect it.
+Recover the planned circuits and that job separately before a later run submits the chain.
 Two more options control submission.
 
 - **`--collect-only`.** Submit nothing and collect the jobs of every device folder.
@@ -480,6 +494,12 @@ Choose `collect` in **Run workflow** to collect without a submission.
 The workflow has no input for `--resolve`, and it restores only archives that it saved itself.
 So after a submission with no known outcome, every later run collects known jobs and submits nothing on any device.
 A local run with `--resolve` can record the outcome on a decrypted copy of the archive, but the workflow cannot restore that copy.
+
+The frozen tag `realism-study-v1` stays unchanged, so the workflow runs its older campaign runner.
+That runner keeps a job file after an ambiguous submission, but within one call it goes on to submit the other chains.
+The workflow therefore calls the frozen runner for one chain at a time.
+Before each submission, it repeats the pre-flight check on the campaign folder.
+When a submission ends with no known outcome, the check stops the remaining submissions of the same pass.
 
 Weeks 1 to 8 of the study, from 2026-11-16 to 2027-01-04, run only the frozen tag `realism-study-v1` on the three registered devices.
 The workflow rejects any other commit in `IBM_CAMPAIGN_REF` before week 9.

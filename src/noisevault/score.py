@@ -35,7 +35,7 @@ from .suite import ideal_result, role
 
 if TYPE_CHECKING:
     from .counts import MeasuredCircuit, MeasuredCounts
-    from .profile import Profile
+    from .profile import CountsFit, Profile
 
 DRAWS = 200
 LEVEL = 0.05
@@ -445,43 +445,76 @@ def training_overlap(
 
     "reused" when the scored circuits can share shots with the fitted counts: the same
     ``sha256``, or the same root run without the other part of the same split, and in both
-    cases a fitted program among the scored programs. Complementary parts of one split share
-    no shot. "unknown" when the fit records no lineage and the counts ran on the same
-    calibration or device. "unknown" also when the counts have another root but the same run
-    time, calibration and device as the fit, and a fitted program among the scored programs,
-    such as a copy of the fitted counts with one changed option. None when the profile has no
-    fit, or when the fit and the scored circuits share no shot.
+    cases a fitted program or a fitted circuit name among the scored circuits. Complementary
+    parts of one split share no shot. "reused" also when the fit records a program that its own
+    run does not hold, because such a record cannot show which shots the fit used. "unknown"
+    when the fit records no lineage and the counts ran on the same calibration or device.
+    "unknown" also when the counts have another root but the same run time, calibration and
+    device as the fit, and a fitted program among the scored programs, such as a copy of the
+    fitted counts with one changed option. None when the profile has no fit, or when the fit
+    and the scored circuits share no shot.
     """
     fit = None if profile.unmodeled_error is None else profile.unmodeled_error.fit
     if fit is None:
         return None
-    scored = {program_hash(c) for c in (counts.circuits if circuits is None else circuits)}
+    chosen = counts.circuits if circuits is None else circuits
+    scored = {program_hash(c) for c in chosen}
     shares_program = fit.fit_programs is None or not scored.isdisjoint(fit.fit_programs)
-    if fit.counts == counts.sha256:
-        return "reused" if shares_program else None
+    fitted_names = set(fit.fit_circuits or ())
+    reuses_name = any(c.name in fitted_names for c in chosen)
     lineage = counts_lineage(counts)
     root = counts.sha256 if lineage is None else lineage["root_counts_sha256"]
-    if fit.root_counts is None:
+    same_counts = fit.counts == counts.sha256
+    same_or_root = same_counts or (lineage is None and fit.root_counts == counts.sha256)
+    if not same_counts and fit.root_counts is None:
         if root == fit.counts:
-            return "reused" if shares_program else None
+            return "reused" if shares_program or reuses_name else None
         same_run = fit.calibration == counts.profile.fingerprint
         return "unknown" if same_run or profile.device.name == counts.backend else None
-    if fit.root_counts != root:
+    if not same_counts and fit.root_counts != root:
         same_run = (
             fit.run_at == counts.run_at
             and fit.calibration == counts.profile.fingerprint
             and profile.device.name == counts.backend
         )
-        return "unknown" if same_run and shares_program else None
+        return (
+            "unknown"
+            if same_run
+            and (shares_program or reuses_name or _fit_contradicts(fit, counts, same_or_root=False))
+            else None
+        )
+    if _fit_contradicts(fit, counts, same_or_root=same_or_root):
+        return "reused"
     if (
-        lineage is not None
-        and lineage.get("op") in ("split", "select")
+        not same_counts
+        and lineage is not None
         and fit.split_id is not None
         and lineage.get("split_id") == fit.split_id
         and {fit.split_partition, lineage.get("partition")} == {"first", "second"}
     ):
         return None
-    return "reused" if shares_program else None
+    return "reused" if shares_program or reuses_name else None
+
+
+def _fit_contradicts(fit: CountsFit, counts: MeasuredCounts, *, same_or_root: bool) -> bool:
+    """True when the fit records a program or circuit that the counts of its own run do not hold.
+
+    Counts of the fitted run hold each fitted circuit with its fitted program. A fit whose
+    record disagrees with those counts gives no proof of which shots it used.
+    """
+    by_name = {c.name: program_hash(c) for c in counts.circuits}
+    if same_or_root and fit.fit_circuits is not None and not set(fit.fit_circuits) <= set(by_name):
+        return True
+    if fit.fit_programs is None:
+        return False
+    if same_or_root and not set(fit.fit_programs) <= set(by_name.values()):
+        return True
+    if fit.fit_circuits is None:
+        return False
+    return any(
+        name in by_name and by_name[name] != program
+        for name, program in zip(fit.fit_circuits, fit.fit_programs, strict=True)
+    )
 
 
 def overlap_note(overlap: TrainingOverlap | None) -> str | None:

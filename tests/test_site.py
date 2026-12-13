@@ -91,6 +91,7 @@ def weekly(device: str, vendor: str, date: str, role: str, qualified: bool) -> d
         counts=f"sha256:{device[:4]}{date}".ljust(71, "0"),
         run_counts=f"sha256:{device[:4]}{date}".ljust(71, "0"),
         p_value=0.31,
+        publication_permitted=True,
         split_valid=qualified,
         interval_eligible=qualified,
         ineligible_reasons=[] if qualified else ["held_out_below_min"],
@@ -208,4 +209,27 @@ def test_the_page_states_what_a_fingerprint_and_an_interval_prove(tmp_path: Path
     limits = page.split('id="h-limits"', 1)[1].split("</section>", 1)[0]
     assert "The default noise model" in limits
     assert "leakage and heralded erasure are not in the default calibration model" in limits
-    assert "optional effects can model them in Stim and Cirq" in limits
+    assert "optional effects can approximate them as an erasure in Stim and Cirq" in limits
+
+
+@pytest.mark.parametrize(
+    "permission", [False, "pending", None], ids=["denied", "pending", "not_recorded"]
+)
+def test_a_row_without_permission_never_reaches_the_page(permission: Any) -> None:
+    row = weekly("iqm_garnet", "iqm", "2027-01-04", "scheduled", True)
+    row.update(publication_permitted=permission, p_value=0.005)
+    status = SITE.hardware_status(table([row], []))
+    assert (status["weekly"], status["qualified"], status["devices"]) == (0, 0, 0)
+    assert status["latest"] is None and status["mismatch"] is None
+    assert status["count1"] == [] and status["count2"] == []
+    html = SITE.status_html(status)
+    assert "holds no hardware run yet" in html
+    for shown in ("iqm_garnet", "4 January 2027", "0.936", "0.005", "qualify for an interval"):
+        assert shown not in html
+
+
+def test_a_permitted_weekly_row_still_reaches_the_page() -> None:
+    row = weekly("iqm_garnet", "iqm", "2027-01-04", "scheduled", True)
+    status = SITE.hardware_status(table([row], []))
+    assert (status["weekly"], status["qualified"]) == (1, 1)
+    assert "1 of them qualify for an interval" in SITE.status_html(status)

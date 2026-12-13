@@ -14,9 +14,11 @@ from noisevault.counts import MeasuredCounts, load_counts, plan, program_hash, s
 from noisevault.profile import Profile
 from noisevault.qualification import (
     ClassBAttestation,
+    attempt_contradicts,
     classify_counts,
     finalize_qualification,
     more_restrictive,
+    publication_permitted,
     qualify_attempt,
     qualify_run,
     validate_class_b_probabilities,
@@ -28,6 +30,9 @@ EXAMPLE = ROOT / "examples" / "kingston-simulated.counts.json"
 RUN_AT = datetime(2026, 4, 16, 9, 30, tzinfo=UTC)
 FORTE_ARN = "arn:aws:braket:us-east-1::device/qpu/ionq/Forte-1"
 SIM_ARN = "arn:aws:braket:::device/quantum-simulator/amazon/sv1"
+# A device and a client outside Amazon Braket: the only route on which Class B can qualify.
+DIRECT_ARN = "arn:ionq:us-east-1::device/qpu/ionq/forte-1"
+DIRECT_CLIENT = "ionq-direct 1.0"
 
 
 def _toy_profile() -> Profile:
@@ -85,8 +90,9 @@ def _class_b_counts(
     entry_overrides: dict[str, Any] | None = None,
     option_overrides: dict[str, Any] | None = None,
     use_suite: bool = False,
+    client: str = "amazon-braket-sdk 1.100.0",
 ) -> MeasuredCounts:
-    base = _hardware_counts(use_suite=use_suite, shots=200)
+    base = _hardware_counts(use_suite=use_suite, shots=200, client=client)
     entries = []
     for c in base.circuits:
         entry: dict[str, Any] = {
@@ -280,6 +286,7 @@ def test_program_set_with_per_entry_sdk_flags_qualifies_as_class_a() -> None:
     data["execution"]["options"] = {
         "device": "arn:aws:braket:eu-north-1::device/qpu/iqm/Garnet",
         "program_set": True,
+        "mitigation": "off",
         "pre_capture_sha256": "abc",
         "post_capture_sha256": "abc",
         "entries": entries,
@@ -293,8 +300,12 @@ def test_program_set_with_per_entry_sdk_flags_qualifies_as_class_a() -> None:
 
 
 def test_class_b_passes_only_when_every_condition_holds() -> None:
-    counts = _class_b_counts(use_suite=True, option_overrides={"route": "ionq_direct"})
-    attestation = _valid_attestation()
+    counts = _class_b_counts(
+        use_suite=True,
+        option_overrides={"route": "ionq_direct", "device": DIRECT_ARN},
+        client=DIRECT_CLIENT,
+    )
+    attestation = _valid_attestation(device_arn=DIRECT_ARN)
     qual = qualify_run(counts, attestation=attestation, factors_identified=True)
     assert qual.count_origin == "probabilities_attested"
     assert qual.evidence_class == "B"
@@ -442,6 +453,7 @@ def test_shot_shortfall_and_mapping_mismatch_mark_run_ineligible() -> None:
     data = base.to_dict()
     data["execution"]["options"] = {
         "device": FORTE_ARN,
+        "mitigation": "off",
         "pre_capture_sha256": "x",
         "post_capture_sha256": "x",
         "entries": entries,
@@ -493,6 +505,7 @@ def test_entries_keyed_by_circuit_match_by_name_even_out_of_order() -> None:
     data["execution"]["options"] = {
         "device": "arn:aws:braket:eu-north-1::device/qpu/iqm/Garnet",
         "program_set": True,
+        "mitigation": "off",
         "pre_capture_sha256": "abc",
         "post_capture_sha256": "abc",
         "entries": entries,
@@ -518,6 +531,7 @@ def test_braket_hardware_entries_missing_executed_qubits_key_fail_closed() -> No
     data["execution"]["options"] = {
         "device": "arn:aws:braket:eu-north-1::device/qpu/iqm/Garnet",
         "program_set": True,
+        "mitigation": "off",
         "pre_capture_sha256": "abc",
         "post_capture_sha256": "abc",
         "entries": entries,
@@ -604,10 +618,11 @@ def test_braket_run_probabilities_block_is_class_c() -> None:
 
 
 def test_generic_class_b_run_path_still_validates_off_braket() -> None:
-    base = _hardware_counts(use_suite=True)
+    base = _hardware_counts(use_suite=True, client=DIRECT_CLIENT)
     by_circuit = {c.name: {k: v / c.shots for k, v in c.counts.items()} for c in base.circuits}
+    attestation = _valid_attestation(device_arn=DIRECT_ARN)
     options = {
-        "device": FORTE_ARN,
+        "device": DIRECT_ARN,
         "route": "ionq_direct",
         "bill_confirmed": True,
         "result_schema": "braket.task_result.gate_model_task_result.1",
@@ -617,13 +632,13 @@ def test_generic_class_b_run_path_still_validates_off_braket() -> None:
         "executed_qubits": {c.name: list(c.qubits) for c in base.circuits},
     }
     counts = _with_options(base, options)
-    qual = qualify_run(counts, attestation=_valid_attestation(), factors_identified=True)
+    qual = qualify_run(counts, attestation=attestation, factors_identified=True)
     assert (qual.evidence_class, qual.interval_eligible) == ("B", True)
 
     first = base.circuits[0]
     wrong = dict(by_circuit) | {first.name: {"0" * first.width: 1.0}}
     bad = _with_options(base, options | {"probabilities": {"by_circuit": wrong}})
-    qual = qualify_run(bad, attestation=_valid_attestation(), factors_identified=True)
+    qual = qualify_run(bad, attestation=attestation, factors_identified=True)
     assert qual.evidence_class == "C"
     assert "probability_validation_failed" in qual.ineligible_reasons
 
@@ -715,7 +730,7 @@ def test_planned_circuits_flag_unexpected_duplicate_and_changed_programs() -> No
         ({"status": "collected", "completion": "partial"}, "partial", "incomplete_run"),
         ({"status": "failed"}, "failed", "incomplete_run"),
         ({"status": "collected", "failed_circuits": ["x"]}, "partial", "incomplete_run"),
-        ({"status": "submitted"}, "complete", "unreconciled_attempt"),
+        ({"status": "submitted"}, "partial", "incomplete_run"),
         (
             {"status": "collected", "counts_sha256": "sha256:" + "0" * 64},
             "complete",
@@ -1270,3 +1285,226 @@ def test_unexplained_deficit_between_provider_acquired_shots_and_histogram_is_un
     qual = qualify_run(mismatched, factors_identified=True)
     assert "unreconciled_attempt" in qual.ineligible_reasons
     assert qual.interval_eligible is False
+
+
+# Round 2: execution fields of the attempt, entry flags, route, completion, shots, mitigation ---
+
+GARNET_ARN = "arn:aws:braket:eu-north-1::device/qpu/iqm/Garnet"
+CAPTURE = "a1" * 32
+
+
+def _captured_garnet() -> MeasuredCounts:
+    """A Garnet program set that records its request and the device capture before the run."""
+    return _garnet_program_set(
+        {
+            "shots": 200,
+            "pre_capture_sha256": CAPTURE,
+            "post_capture_sha256": CAPTURE,
+            "raw_device_sha256": CAPTURE,
+            "device_capture": {"pre": {"sha256": CAPTURE}},
+        }
+    )
+
+
+def _matching_attempt(counts: MeasuredCounts) -> dict[str, Any]:
+    return {
+        "status": "collected",
+        "completion": "complete",
+        "device": counts.profile.id,
+        "device_arn": GARNET_ARN,
+        "profile_fingerprint": counts.profile.fingerprint,
+        "raw_device_sha256": CAPTURE,
+        "pre_capture_sha256": CAPTURE,
+        "route": "braket_program_set",
+        "requested_shots": 200,
+    }
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"device": "other_device"}, "contradictory_attempt"),
+        (
+            {"device_arn": "arn:aws:braket:eu-north-1::device/qpu/aqt/Ibex-Q1"},
+            "contradictory_attempt",
+        ),
+        ({"profile_fingerprint": "0" * 64}, "contradictory_attempt"),
+        ({"raw_device_sha256": "0" * 64}, "contradictory_attempt"),
+        ({"pre_capture_sha256": "0" * 64}, "contradictory_attempt"),
+        ({"route": "braket_single_task"}, "contradictory_attempt"),
+        ({"requested_shots": 2000}, "contradictory_attempt"),
+        ({"requested_shots": None, "shots": 2000}, "contradictory_attempt"),
+        ({"status": "submitted"}, "incomplete_run"),
+        ({"status": "queued"}, "incomplete_run"),
+    ],
+    ids=[
+        "device",
+        "device_arn",
+        "fingerprint",
+        "raw_device",
+        "pre_capture",
+        "route",
+        "requested_shots",
+        "shots",
+        "submitted",
+        "queued",
+    ],
+)
+def test_every_execution_field_of_the_attempt_reconciles_with_the_counts(
+    change: dict[str, Any], reason: str
+) -> None:
+    counts = _captured_garnet()
+    control = _matching_attempt(counts)
+    qual = qualify_run(counts, factors_identified=True, attempt=control)
+    assert qual.interval_eligible is True, qual.ineligible_reasons
+    assert not attempt_contradicts(counts, control)
+    changed = control | change
+    qual = qualify_run(counts, factors_identified=True, attempt=changed)
+    assert reason in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+    if reason == "incomplete_run":
+        assert qual.completion == "partial"
+    else:
+        assert attempt_contradicts(counts, changed)
+
+
+@pytest.mark.parametrize(
+    ("program_set", "flags"),
+    [
+        (True, {"measurements_from_device": False, "probabilities_from_device": True}),
+        (True, {"measurements_from_device": False}),
+        (True, {"probabilities_from_device": True}),
+        (
+            False,
+            {
+                "measurements_copied_from_device": False,
+                "measurement_counts_copied_from_device": False,
+            },
+        ),
+        (False, {"measurement_probabilities_copied_from_device": True}),
+    ],
+    ids=["denied_and_probabilities", "denied", "probabilities", "single_denied", "single_prob"],
+)
+def test_entry_flags_that_deny_per_shot_counts_give_class_c_without_a_vector(
+    program_set: bool, flags: dict[str, Any]
+) -> None:
+    counts = _garnet_program_set({"program_set": program_set, "shots": 200}, entry={"flags": flags})
+    assert all("probabilities" not in e for e in counts.execution.options["entries"])
+    qual = qualify_run(counts, factors_identified=True)
+    assert qual.evidence_class == "C"
+    assert {"class_b_unsupported_for_route", "class_c_origin"} <= set(qual.ineligible_reasons)
+    assert qual.interval_eligible is False
+
+
+def test_a_top_level_denial_counts_beside_a_confirming_flags_mapping() -> None:
+    counts = _garnet_program_set({"shots": 200}, entry={"measurements_from_device": False})
+    assert counts.execution.options["entries"][0]["flags"] == {"measurements_from_device": True}
+    qual = qualify_run(counts, factors_identified=True)
+    assert qual.evidence_class == "C"
+    assert "class_b_unsupported_for_route" in qual.ineligible_reasons
+
+
+def test_a_recorded_route_never_hides_the_braket_structure() -> None:
+    spoofed = _garnet_program_set(
+        {"shots": 200, "route": "ibm_open", "executed_mapping_verified": True}
+    )
+    qual = qualify_run(spoofed, factors_identified=True)
+    assert qual.route == "braket_program_set"
+    assert "contradictory_attempt" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+    vectors = _with_secondary_vectors(
+        _garnet_program_set({"route": "ibm_open"}, entry={"flags": {}})
+    )
+    qual = qualify_run(vectors, factors_identified=True)
+    assert qual.route == "braket_program_set"
+    assert qual.evidence_class == "C"
+    assert {"class_b_unsupported_for_route", "contradictory_attempt"} <= set(
+        qual.ineligible_reasons
+    )
+
+    agreed = _garnet_program_set({"shots": 200, "route": "braket_program_set"})
+    assert qualify_run(agreed, factors_identified=True).interval_eligible is True
+
+
+@pytest.mark.parametrize("status", ["unconfirmed", "unknown", "running", "submitted"])
+def test_an_entry_that_never_confirmed_its_result_makes_the_run_partial(status: str) -> None:
+    counts = _garnet_program_set({"shots": 200}, entry={"status": status})
+    qual = qualify_run(counts, factors_identified=True)
+    assert qual.completion == "partial"
+    assert "incomplete_run" in qual.ineligible_reasons
+    assert qual.interval_eligible is False
+
+
+def test_an_entry_total_and_a_run_total_that_disagree_are_contradictory() -> None:
+    counts = _garnet_program_set(
+        {"shots": 200, "acquired_shots": 100}, entry={"acquired_shots": 200}
+    )
+    qual = qualify_run(counts, factors_identified=True)
+    assert {"shot_shortfall", "contradictory_attempt"} <= set(qual.ineligible_reasons)
+    assert qual.interval_eligible is False
+
+    agreed = _garnet_program_set(
+        {"shots": 200, "acquired_shots": 200}, entry={"acquired_shots": 200}
+    )
+    assert qualify_run(agreed, factors_identified=True).ineligible_reasons == ()
+
+
+def _without_mitigation(counts: MeasuredCounts, *, null: bool) -> MeasuredCounts:
+    options = dict(counts.execution.options)
+    entries = [dict(e) for e in options["entries"]]
+    for item in (options, *entries):
+        if null:
+            item["mitigation"] = None
+        else:
+            item.pop("mitigation", None)
+    return _with_options(counts, options | {"entries": entries})
+
+
+@pytest.mark.parametrize("null", [False, True], ids=["omitted", "null"])
+def test_a_braket_run_without_a_recorded_mitigation_state_is_class_c(null: bool) -> None:
+    counts = _without_mitigation(_garnet_program_set({"shots": 200}), null=null)
+    qual = qualify_run(counts, factors_identified=True)
+    assert qual.evidence_class == "C"
+    assert {"missing_entry_provenance", "class_c_origin"} <= set(qual.ineligible_reasons)
+    assert qual.suppress_inference and qual.interval_eligible is False
+
+    run_level = _with_options(counts, dict(counts.execution.options) | {"mitigation": "off"})
+    assert qualify_run(run_level, factors_identified=True).interval_eligible is True
+
+    # Run-level unknown mitigation is never masked by entry-level mitigation="off".
+    conflicting = _garnet_program_set({"shots": 200, "mitigation": "unknown"})
+    qual = qualify_run(conflicting, factors_identified=True)
+    assert qual.evidence_class == "C" and qual.interval_eligible is False
+
+
+@pytest.mark.parametrize(
+    ("row", "permitted"),
+    [
+        ({"source": "simulated"}, True),
+        ({"source": "simulated", "publication_permitted": False}, False),
+        ({"source": "hardware", "scheduled_role": "early", "route": "ibm_open"}, True),
+        (
+            {
+                "source": "hardware",
+                "scheduled_role": "early",
+                "route": "ibm_open",
+                "publication_permitted": "pending",
+            },
+            False,
+        ),
+        ({"source": "hardware", "scheduled_role": "early", "route": "braket_program_set"}, False),
+        ({"source": "hardware", "scheduled_role": "scheduled", "route": "ibm_open"}, False),
+        ({"source": "hardware", "scheduled_role": "trial"}, False),
+        (
+            {"source": "hardware", "scheduled_role": "scheduled", "publication_permitted": True},
+            True,
+        ),
+        ({"source": "hardware", "scheduled_role": "spare", "publication_permitted": "yes"}, False),
+        ({"source": "hardware", "scheduled_role": "spare", "publication_permitted": False}, False),
+    ],
+)
+def test_new_hardware_rows_need_explicit_publication_permission(
+    row: dict[str, Any], permitted: bool
+) -> None:
+    assert publication_permitted(row) is permitted

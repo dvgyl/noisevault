@@ -1005,3 +1005,50 @@ def test_a_part_of_a_plan_run_records_no_role_and_keeps_its_hash() -> None:
     for part in (train, test, whole.select(["mirror"]), train.select(["mirror"])):
         lineage = counts_lineage(part)
         assert lineage is not None and "suite" not in lineage and "circuit_roles" not in lineage
+
+
+def test_a_selection_keeps_the_split_in_any_order_and_through_save_and_reload(
+    tmp_path: Path,
+) -> None:
+    whole = load_counts(EXAMPLES / "kingston-suite-simulated.counts.json")
+    first, second = whole.split(0.5, seed=3)
+    split_id = counts_lineage(first)["split_id"]
+    picked = first.select(["readout", "deep_d24_s0", "mirror"])
+    twice = picked.select(["readout", "mirror"])
+    reloaded = load_counts(twice.save(tmp_path / "part.counts.json"))
+
+    for part in (picked, twice, reloaded):
+        lineage = counts_lineage(part)
+        assert (lineage["op"], lineage["split_id"], lineage["partition"]) == (
+            "select",
+            split_id,
+            "first",
+        )
+    assert counts_lineage(second.select(["mirror"]))["partition"] == "second"
+
+    # A split after a selection is a new split of that selection.
+    low, high = whole.select(["readout", "mirror"]).split(0.5, seed=3)
+    for part, partition in ((low, "first"), (high, "second")):
+        lineage = counts_lineage(part.select(["mirror"]))
+        assert lineage["split_id"] == counts_lineage(low)["split_id"] != split_id
+        assert lineage["partition"] == partition
+        assert lineage["root_counts_sha256"] == whole.sha256
+
+
+def test_circuit_roles_refuses_a_recorded_role_that_is_not_the_role_of_its_name() -> None:
+    from noisevault.errors import CountsError
+    from noisevault.suite import circuit_roles
+
+    whole = load_counts(EXAMPLES / "kingston-suite-simulated.counts.json")
+    data = whole.select(HELD_FAR).to_dict()
+    data["execution"]["options"]["lineage"]["circuit_roles"]["mirror"] = "train"
+    edited = MeasuredCounts.model_validate(data)
+
+    with pytest.raises(CountsError, match="circuit 'mirror' has conflicting recorded role"):
+        circuit_roles(edited)
+    # A plan run records no role and stays a plan run.
+    assert circuit_roles(load_counts(EXAMPLES / "kingston-simulated.counts.json")) is None
+    assert (
+        circuit_roles(load_counts(EXAMPLES / "kingston-simulated.counts.json").select(["mirror"]))
+        is None
+    )

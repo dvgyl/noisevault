@@ -21,9 +21,11 @@ name: IBM campaign
 on:
   schedule:
     - cron: "41 7 * * 1"
-    # The Tuesday and Thursday runs use the same week folder as the Monday run. They submit
-    # nothing for a chain that already has its job or its counts, so they only collect the jobs
-    # that a long IBM queue kept from the Monday run (see the entry of 2026-12-01 in study/PLAN.md).
+    # The Monday, Tuesday and Thursday runs all run the same default, which can submit. They use
+    # the same week folder. A chain that already has its job or its counts gets no new job, so a
+    # Tuesday or Thursday run collects the jobs that a long IBM queue kept from the Monday run.
+    # It also submits each chain of the current week that has no job and no counts yet, unless
+    # the check before submission blocks it (see the entry of 2026-12-01 in study/PLAN.md).
     - cron: "41 7 * * 2"
     - cron: "41 7 * * 4"
   workflow_dispatch:
@@ -295,9 +297,23 @@ jobs:
                   if run["id"] == ctx["run_id"] or not trusted(run, ctx):
                       continue
                   if run.get("status") != "completed":
-                      if run.get("status") in NOT_STARTED:
+                      if run.get("status") not in NOT_STARTED:
+                          raise Blocked(f"campaign run {run['id']} has not finished")
+                      # The latest attempt waits to start. Its earlier attempt can have submitted
+                      # jobs and saved an archive, so that attempt stays in the history.
+                      attempt = run.get("run_attempt", 1)
+                      if attempt <= 1:
                           continue
-                      raise Blocked(f"campaign run {run['id']} has not finished")
+                      earlier = api.attempt(run["id"], attempt - 1)
+                      if earlier.get("status") != "completed" or not earlier.get("run_started_at"):
+                          raise Blocked(
+                              f"campaign run {run['id']} (attempt {attempt - 1}) has not finished"
+                          )
+                      earlier_start = when(earlier["run_started_at"])
+                      queued_start = when(run["run_started_at"]) if run.get("run_started_at") else None
+                      end = queued_start if queued_start is not None and queued_start > earlier_start else None
+                      push(run["id"], attempt - 1, earlier_start, end)
+                      continue
                   push(run["id"], run["run_attempt"], when(run["run_started_at"]), None)
               if ctx["run_attempt"] > 1:
                   ours = api.attempt(ctx["run_id"], ctx["run_attempt"])
@@ -330,6 +346,10 @@ jobs:
                       )
                   if attempt > 1:
                       before = api.attempt(run_id, attempt - 1)
+                      if before.get("status") != "completed" or not before.get("run_started_at"):
+                          raise Blocked(
+                              f"campaign run {run_id} (attempt {attempt - 1}) has not finished"
+                          )
                       push(run_id, attempt - 1, when(before["run_started_at"]), start)
               if override is not None:
                   raise Blocked(f"run {override} is not a trusted campaign run with an archive")
@@ -461,17 +481,20 @@ jobs:
 
       # A submission with no known outcome blocks every new job of the run: IBM may have
       # accepted the job, and the frozen code would submit that chain again. A known outcome is
-      # counts, a whole job file with a job id that IBM confirmed, or a terminal disposition in
-      # the usage file. So this check, which is not in the frozen code, turns the run into
+      # a whole counts file, a whole job file with one job id that IBM confirmed, or a terminal
+      # disposition in the usage file. A damaged counts file, or a compressed counts file with no
+      # whole .counts.json beside it, is no known outcome: the frozen code reads only
+      # .counts.json. So this check, which is not in the frozen code, turns the run into
       # collection only. It also does so when the campaign folder has no proven origin, when the
       # revision or the devices do not fit the week of the study, and after the last submission
-      # week. The check names no device, job or file in the public log.
+      # week. The check names no device, job or file in the public log. The submission step runs
+      # the same check again before and after each job, from the file that this step writes.
       - name: Check the campaign folder before any submission
         id: preflight
         env:
           RESTORE_STATE: ${{ steps.restore.outputs.state }}
         run: |
-          python -I - <<'PY'
+          cat > "$RUNNER_TEMP/campaign_check.py" <<'PY'
           import json
           import os
           import re
@@ -536,17 +559,33 @@ jobs:
               return [p for p in week.glob(f"*{suffix}") if not p.name.startswith("._")]
 
 
+          def valid_counts(path):
+              """True for a whole counts file: a JSON object with a list of circuits and the
+              start of the job. A file that is missing, cut short or not JSON gives False."""
+              try:
+                  data = json.loads(path.read_bytes())
+              except (OSError, ValueError):
+                  return False
+              return (
+                  isinstance(data, dict)
+                  and isinstance(data.get("circuits"), list)
+                  and bool(data["circuits"])
+                  and isinstance(data.get("run_at"), str)
+                  and bool(data["run_at"].strip())
+              )
+
+
           def confirmed_id(path):
               """The job id of a whole job file that IBM confirmed, or None.
 
               A job file is JSON lines: the plan, then the job id, or a mark that IBM did not
-              confirm the job. A line that is not a JSON object, an empty or padded job id and a
-              mark of no confirmation all give None."""
+              confirm the job. A line that is not a JSON object, an empty or padded job id, a
+              mark of no confirmation and two lines with a job id all give None."""
               try:
                   lines = path.read_bytes().splitlines()
               except OSError:
                   return None
-              record = {}
+              record, ids = {}, 0
               for line in lines:
                   try:
                       entry = json.loads(line)
@@ -554,7 +593,10 @@ jobs:
                       return None
                   if not isinstance(entry, dict):
                       return None
+                  ids += "job_id" in entry
                   record.update(entry)
+              if ids != 1:
+                  return None
               job_id = record.get("job_id")
               if "unconfirmed" in record or not isinstance(job_id, str) or not job_id.strip():
                   return None
@@ -574,10 +616,14 @@ jobs:
 
 
           def unresolved(week, kind):
-              """True when the chain may have a job with no known outcome: a usage file with no
+              """True when the chain may have a job with no known outcome: a damaged counts
+              file, a compressed counts file with no whole .counts.json, or a usage file with no
               counts, no confirmed job file and no terminal disposition."""
-              if any((week / f"{kind}{s}").exists() for s in (".counts.json", ".counts.json.gz")):
+              counts = week / f"{kind}.counts.json"
+              if valid_counts(counts):
                   return False
+              if counts.exists() or (week / f"{kind}.counts.json.gz").exists():
+                  return True
               if any(known_job(p) for p in chain_jobs(week, kind)):
                   return False
               try:
@@ -591,6 +637,29 @@ jobs:
               return root.is_dir() and any(not p.name.startswith("._") for p in root.iterdir())
 
 
+          def has_state(root):
+              """True when a device folder holds a week folder with a file. Logs are no state."""
+              return any(has_files(week) for _, week in weeks(root))
+
+
+          def exposure(root):
+              """``unresolved`` when the campaign folder may hold a job with no known outcome,
+              else None. Each damaged or unconfirmed job file, damaged counts file, compressed
+              counts file with no whole .counts.json and unresolved usage file counts."""
+              for _, week in weeks(root):
+                  if not all(known_job(p) for p in files(week, ".job.json")):
+                      return "unresolved"
+                  if not all(valid_counts(p) for p in files(week, ".counts.json")):
+                      return "unresolved"
+                  for packed in files(week, ".counts.json.gz"):
+                      if not valid_counts(packed.with_name(packed.name.removesuffix(".gz"))):
+                          return "unresolved"
+                  for usage in files(week, ".usage.json"):
+                      if unresolved(week, usage.name.removesuffix(".usage.json")):
+                          return "unresolved"
+              return None
+
+
           def check(root, devices, circuits, today, plan, sha, origin):
               """The mode of this run (submit or collect), the devices to collect without
               submitting, and the reason that blocks submission, or None.
@@ -598,17 +667,12 @@ jobs:
               ``plan`` is the calendar of ``schedule``, ``sha`` the revision of the checkout and
               ``origin`` the state that the restore step proved for the campaign folder."""
               waiting, blocked = set(), None
-              if origin not in ORIGINS or (origin == "restored" and not has_files(root)):
+              if origin not in ORIGINS or (origin == "restored" and not has_state(root)):
                   blocked = "restore_unverified"
               for device, week in weeks(root):
-                  jobs = files(week, ".job.json")
-                  if jobs:
+                  if files(week, ".job.json"):
                       waiting.add(device)
-                  if not all(known_job(p) for p in jobs):
-                      blocked = blocked or "unresolved"
-                  for usage in files(week, ".usage.json"):
-                      if unresolved(week, usage.name.removesuffix(".usage.json")):
-                          blocked = blocked or "unresolved"
+              blocked = blocked or exposure(root)
               week = monday(today)
               registered = week < monday(plan["followup_start"])
               if blocked is None and registered and sha != plan["frozen_sha"]:
@@ -654,11 +718,18 @@ jobs:
           if __name__ == "__main__":
               sys.exit(main())
           PY
+          python -I "$RUNNER_TEMP/campaign_check.py"
 
       # The full output names jobs and calibrations of the account, and the log of a public
       # repository is public. So the output goes to a file in the encrypted folder, and the
       # log shows only the status table.
+      #
+      # The frozen code submits every chain in one loop and goes on after a lost reply. So this
+      # step calls it for one device and one chain at a time. Before and after each call it runs
+      # the check of the step before. When a submission has no known outcome, the step submits
+      # no other job and only collects the known jobs.
       - name: Run this week's jobs and collect earlier jobs
+        id: submit
         if: steps.preflight.outputs.mode == 'submit'
         timeout-minutes: 300
         env:
@@ -671,17 +742,108 @@ jobs:
           uv pip freeze > "${log%.log}.packages.txt"
           echo "The full output goes to $log in the encrypted archive."
           status=0
+          python -I - > "$log" 2>&1 <<'PY' || status=$?
+          import importlib.util
+          import os
+          import signal
+          import sys
+          from datetime import UTC, datetime
+          from pathlib import Path
+
           # 1250 shots for each of the 37 circuits of a deep job use about 14 s of QPU time. Five
           # weekly runs of three devices then use about 430 s of the 600 s of one 28-day period.
-          if [ "$CIRCUITS" = deep ]; then
-            options="--suite --shots ${SHOTS:-1250}"
-          elif [ "$CIRCUITS" = trial ]; then
-            options="--trial --shots ${SHOTS:-1250}"
-          else
-            options="--shots ${SHOTS:-4000}"
-          fi
-          # DEVICES and options are lists separated by spaces, so they are not in quotes.
-          python scripts/ibm_campaign.py $DEVICES $options > "$log" 2>&1 || status=$?
+          SHOTS = {"deep": 1250, "trial": 1250, "compare": 4000}
+
+
+          def kinds_of(campaign, circuits):
+              """The chains of the circuit set, as the command line of the campaign gives them."""
+              return {
+                  "deep": campaign.SUITE_CHAINS,
+                  "trial": campaign.TRIAL_CHAINS,
+                  "compare": campaign.CHAINS,
+              }[circuits]
+
+
+          def submit_week(campaign, account, root, devices, kinds, shots, today, exposure):
+              """Submit each chain of each device on its own, then collect the known jobs.
+
+              ``exposure`` is the check before submission: it gives a reason when the campaign
+              folder may hold a job with no known outcome, else None. The check runs before and
+              after each submission. A reason stops every later submission. Gives the statuses
+              and the reason, or None."""
+              budget = campaign.Budget(account.remaining_s, campaign.DEFAULT_RESERVE_S)
+
+              def run(wait, chains, names):
+                  return campaign.Campaign(
+                      root=root, account=account, budget=budget, shots=shots, wait=wait, kinds=chains
+                  ).run(names, today)
+
+              statuses, blocked = [], exposure(root)
+              for device in devices:
+                  if blocked is not None:
+                      break
+                  for kind in kinds:
+                      if blocked is not None:
+                          break
+                      try:
+                          found = run(False, (kind,), [device])
+                      except Exception as exc:
+                          # The outcome of the call is not known, so no other job follows it.
+                          statuses.append(campaign.Status(device, "-", kind, "error", type(exc).__name__))
+                          blocked = "unresolved"
+                          break
+                      # A job of an earlier call shows again as submitted earlier. Collection
+                      # gives its state at the end.
+                      statuses += [s for s in found if (s.state, s.detail) != ("submitted", "earlier")]
+                      blocked = exposure(root)
+              statuses += run(True, (), list(devices))
+              return statuses, blocked
+
+
+          def check_module(path):
+              spec = importlib.util.spec_from_file_location("campaign_check", path)
+              module = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(module)
+              return module
+
+
+          def stop(signum, frame):
+              raise KeyboardInterrupt
+
+
+          def main():
+              sys.path.insert(0, str(Path("scripts").resolve()))
+              import ibm_campaign as campaign
+
+              check = check_module(Path(os.environ["RUNNER_TEMP"]) / "campaign_check.py")
+              circuits = os.environ["CIRCUITS"]
+              shots = int(os.environ.get("SHOTS") or SHOTS[circuits])
+              signal.signal(signal.SIGTERM, stop)
+              try:
+                  statuses, blocked = submit_week(
+                      campaign,
+                      campaign.ibm_account(),
+                      Path("campaign"),
+                      os.environ["DEVICES"].split(),
+                      kinds_of(campaign, circuits),
+                      shots,
+                      datetime.now(UTC).date(),
+                      check.exposure,
+                  )
+              except KeyboardInterrupt:
+                  print("stopped. The next run collects the jobs", file=sys.stderr)
+                  return 130
+              print()
+              print(campaign.table(statuses))
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"blocked={blocked or ''}\n")
+              failed = any(s.state in ("error", "unresolved") for s in statuses)
+              return 1 if failed or blocked else 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
           # An error can name a job and can run over several lines. So the public log shows the
           # status table only up to the first error line, then the number of error lines. The
           # error text stays in the encrypted archive.
@@ -745,8 +907,14 @@ jobs:
           exit "$status"
 
       - name: Stop when submission is blocked
-        if: always() && steps.preflight.outputs.blocked != ''
-        run: exit 1
+        if: always() && (steps.preflight.outputs.blocked != '' || steps.submit.outputs.blocked != '')
+        env:
+          STOPPED: ${{ steps.submit.outputs.blocked }}
+        run: |
+          if [ -n "$STOPPED" ]; then
+            echo "::error title=IBM campaign blocked::A submission of this run has no known outcome, so the run submitted no other job and only collected known jobs. Reconcile the campaign folder before the next submission."
+          fi
+          exit 1
 
       - name: Write the drift report
         if: always() && steps.restore.outcome == 'success'

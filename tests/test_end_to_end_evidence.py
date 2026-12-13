@@ -194,12 +194,14 @@ def acquire(
     mapping: bool = True,
     origin: str = "per_shot",
     short: dict[str, int] | None = None,
+    permitted: Any = True,
 ) -> Acquired:
     """Collect a synthetic provider response with the runner, and save what the runner saves.
 
     ``drop`` leaves one planned circuit out of the submitted task. ``mapping=False`` leaves the
     compiled program out of the response. ``origin="probabilities"`` makes Braket compute the
-    counts from device probabilities. ``short`` gives some circuits fewer shots.
+    counts from device probabilities. ``short`` gives some circuits fewer shots. ``permitted``
+    is the publication permission that the owner records in the attempt, or None for none.
     """
     folder.mkdir(parents=True, exist_ok=True)
     submitted_circuits = [c for c in plan.planned if c.name != drop]
@@ -281,7 +283,9 @@ def acquire(
 
     saved: list[bytes] = []
     ran = braket_runner.collect([task], submitted, saved.append)
-    (raw,) = saved
+    # The runner saves the provider response before the SDK result, then with the SDK summary.
+    first, raw = saved
+    assert json.loads(first)["tasks"][0]["provider_response"]["available"] is True
     measured = braket_runner.counts_file(
         plan.profile,
         submitted,
@@ -309,6 +313,7 @@ def acquire(
             "calibration_binding": "bound",
             "failed_circuits": [f["circuit"] for f in ran.failed],
             "execution_order": "unknown",
+            **({} if permitted is None else {"publication_permitted": permitted}),
         },
     )
     attempt = json.loads(attempt_path.read_text(encoding="utf-8"))
@@ -571,10 +576,14 @@ def test_a_hardware_row_without_its_attempt_record_earns_no_count_2(
 ) -> None:
     positive.run.counts.save(tmp_path / "run.counts.json")
     (tmp_path / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
-    table = table_script.build(tmp_path)
+    # Without the attempt record, no record gives publication permission either.
+    public = table_script.build(tmp_path)
+    assert public["rows"] == []
+    assert _summary(public) == (0, 0)
+    table = table_script.build(tmp_path, include_unpermitted=True)
     (row,) = table["rows"]
     assert "unreconciled_attempt" in row["ineligible_reasons"]
-    assert _summary(table) == (1, 0)
+    assert _summary(table) == (0, 0)
 
 
 def test_corroborated_per_shot_entries_keep_class_a_beside_secondary_vectors(
@@ -744,3 +753,158 @@ def test_a_fit_on_one_half_scores_the_other_half_as_an_independent_test(
     assert test.log.reason != "training_reuse"
     assert test.log.p_value is not None
     assert test.better == "neither"
+
+
+# Round 2: the attempt must prove the physical run, and every public output needs permission ---
+
+
+_DROP = object()
+
+
+def _rebuilt(
+    positive: Positive, folder: Path, counts: MeasuredCounts | None = None, **changes: Any
+) -> dict[str, Any]:
+    """The table of a folder with ``counts`` and the attempt record of the positive control.
+
+    The attempt names the counts by their digest, with ``changes`` applied. ``_DROP`` removes
+    a field.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    counts = counts or positive.run.counts
+    counts.save(folder / "run.counts.json")
+    (folder / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    attempt = dict(positive.run.attempt) | {"counts_sha256": counts.sha256} | changes
+    attempt = {key: value for key, value in attempt.items() if value is not _DROP}
+    (folder / "run.attempt.json").write_text(json.dumps(attempt), encoding="utf-8")
+    return table_script.build(folder)
+
+
+def _changed(counts: MeasuredCounts, **options: Any) -> MeasuredCounts:
+    data = counts.to_dict()
+    for key, value in options.items():
+        if value is _DROP:
+            data["execution"]["options"].pop(key, None)
+        else:
+            data["execution"]["options"][key] = value
+    return MeasuredCounts.model_validate(data)
+
+
+def _entries(counts: MeasuredCounts, **fields: Any) -> MeasuredCounts:
+    data = counts.to_dict()
+    for entry in data["execution"]["options"]["entries"]:
+        for key, value in fields.items():
+            if value is _DROP:
+                entry.pop(key, None)
+            else:
+                entry[key] = value
+    return MeasuredCounts.model_validate(data)
+
+
+def test_the_rebuilt_positive_control_still_qualifies(positive: Positive, tmp_path: Path) -> None:
+    assert _summary(_rebuilt(positive, tmp_path)) == (1, 1)
+
+
+def test_an_attempt_that_names_only_the_design_proves_no_physical_run(
+    positive: Positive, tmp_path: Path
+) -> None:
+    positive.run.counts.save(tmp_path / "run.counts.json")
+    (tmp_path / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    design = {
+        "manifest_sha256": positive.run.attempt["manifest_sha256"],
+        "status": "collected",
+        "publication_permitted": True,
+    }
+    (tmp_path / "run.attempt.json").write_text(json.dumps(design), encoding="utf-8")
+    table = table_script.build(tmp_path)
+    (row,) = table["rows"]
+    assert "unreconciled_attempt" in row["ineligible_reasons"]
+    assert _summary(table) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        (
+            {"device": "aqt_ibex-q1", "device_arn": braket_runner.IBEX},
+            "contradictory_attempt",
+        ),
+        ({"profile_fingerprint": "0" * 64}, "contradictory_attempt"),
+        ({"raw_device_sha256": "0" * 64}, "contradictory_attempt"),
+        ({"route": "braket_single_task"}, "contradictory_attempt"),
+        ({"requested_shots": 10 * SHOTS}, "contradictory_attempt"),
+        ({"status": "submitted"}, "incomplete_run"),
+    ],
+    ids=["device", "fingerprint", "raw_device", "route", "requested_shots", "submitted"],
+)
+def test_an_attempt_that_disagrees_on_the_execution_earns_no_count_2(
+    positive: Positive, tmp_path: Path, changes: dict[str, Any], reason: str
+) -> None:
+    row = _assert_blocked(_rebuilt(positive, tmp_path, **changes), reason)
+    assert row["run_counts"] == positive.run.counts.sha256
+
+
+@pytest.mark.parametrize("permitted", [None, False, "pending"], ids=["none", "denied", "pending"])
+def test_a_run_without_explicit_permission_stays_out_of_every_public_output(
+    plan: Plan, tmp_path: Path, permitted: Any
+) -> None:
+    run = acquire(plan, tmp_path, permitted=permitted)
+    table = table_script.build(tmp_path)
+    assert table["rows"] == []
+    assert _summary(table) == (0, 0)
+    assert table["summary"]["per_device"] == {}
+    page = table_script.markdown(table, "Realism table")
+    assert "iqm_garnet" not in page and run.counts.sha256 not in json.dumps(table)
+    shown = _load_script("build_site").hardware_status(table)
+    assert (shown["weekly"], shown["qualified"], shown["latest"]) == (0, 0, None)
+    private = table_script.build(tmp_path, include_unpermitted=True)
+    assert private["summary"]["per_device"]["iqm_garnet"]["acquired"] == 1
+
+
+def test_flags_that_deny_per_shot_counts_give_class_c_without_a_vector(
+    positive: Positive, tmp_path: Path
+) -> None:
+    flags = {"measurements_from_device": False, "probabilities_from_device": True}
+    counts = _entries(positive.run.counts, flags=flags)
+    table = _rebuilt(positive, tmp_path, counts)
+    row = _assert_blocked(table, "class_b_unsupported_for_route", "class_c_origin")
+    assert row["evidence_class"] == "C" and row["p_value"] is None
+    assert _summary(table) == (1, 0)
+
+
+def test_a_recorded_route_never_hides_the_braket_program_set(
+    positive: Positive, tmp_path: Path
+) -> None:
+    counts = _changed(positive.run.counts, route="ibm_open")
+    row = _assert_blocked(_rebuilt(positive, tmp_path, counts), "contradictory_attempt")
+    assert row["route"] == "braket_program_set"
+
+
+def test_a_run_total_below_the_entry_totals_is_a_shortfall_and_a_contradiction(
+    positive: Positive, tmp_path: Path
+) -> None:
+    counts = _changed(positive.run.counts, acquired_shots=SHOTS // 2)
+    _assert_blocked(_rebuilt(positive, tmp_path, counts), "shot_shortfall", "contradictory_attempt")
+
+
+def test_a_run_without_a_recorded_mitigation_state_is_class_c(
+    positive: Positive, tmp_path: Path
+) -> None:
+    counts = _changed(_entries(positive.run.counts, mitigation=None), mitigation=_DROP)
+    row = _assert_blocked(
+        _rebuilt(positive, tmp_path, counts), "missing_entry_provenance", "class_c_origin"
+    )
+    assert row["evidence_class"] == "C"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"series": _DROP}, {"slot_id": _DROP}, {"series": {"rule": "nv_paid_series_1"}}],
+    ids=["no_series", "no_slot", "no_tests"],
+)
+def test_a_braket_main_run_without_its_locked_series_earns_no_count_2(
+    positive: Positive, tmp_path: Path, options: dict[str, Any]
+) -> None:
+    counts = _changed(positive.run.counts, **options)
+    table = _rebuilt(positive, tmp_path, counts, series=_DROP, slot_id=_DROP)
+    _assert_blocked(table, "unreconciled_attempt")
+    assert _summary(table) == (1, 0)

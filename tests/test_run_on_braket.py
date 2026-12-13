@@ -156,6 +156,9 @@ class Run:
             "price": None,
             "confirm_cost": Decimal("1000"),
             "device_arn": self.target.arn,
+            # A paid scheduled or spare run needs the locked series design. The collection tests
+            # use trial runs, and the series tests give the role, the slot and the tests.
+            "scheduled_role": "trial",
         }
         options |= kwargs
         if "confirm_hash" not in kwargs and options["confirm_cost"] is not None:
@@ -1974,9 +1977,12 @@ def test_each_submission_gets_its_own_attempt_id_and_records_its_slot(
             "spare",
             "2027-01-15",
         )
-        assert attempt["planned_circuits"] == [
-            {"name": c.name, "program_hash": program_hash(c)} for c in measured.circuits
-        ]
+        # A spare run with a slot runs the locked series design, in its permuted order.
+        assert attempt["series"]["fixed_test"] in {c.name for c in measured.circuits}
+        assert sorted(attempt["planned_circuits"], key=lambda c: c["name"]) == sorted(
+            ({"name": c.name, "program_hash": program_hash(c)} for c in measured.circuits),
+            key=lambda c: c["name"],
+        )
         assert len(attempt["raw_device_sha256"]) == len(attempt["stable_device_sha256"]) == 64
         options = measured.execution.options
         for key in (
@@ -2339,8 +2345,10 @@ def test_each_returned_response_is_saved_before_the_script_waits_for_the_next_ta
         run(shots=100, confirm_cost=None, collect_only=True)
     raw_path = run.output.with_name("dev.raw-response.json")
     raw = json.loads(raw_path.read_text(encoding="utf-8"))
-    assert [task["task"] for task in raw["tasks"]] == [first]
+    # The record of the waiting task is saved before its result, with no SDK summary yet.
+    assert [task["task"] for task in raw["tasks"]] == [first, second]
     assert raw["tasks"][0]["sdk_summary"]
+    assert raw["tasks"][1]["sdk_summary"] is None
     assert _attempt(run)["raw_response_sha256"] == hashlib.sha256(raw_path.read_bytes()).hexdigest()
     assert run.pending.exists() and not run.output.exists()
     capsys.readouterr()
@@ -2661,7 +2669,7 @@ def test_a_trial_keeps_its_single_test_design(
 
 def test_a_series_main_run_passes_the_lock(garnet: Run, capsys: pytest.CaptureFixture[str]) -> None:
     options = {"budget": Decimal("2"), "slot_id": "garnet-d1", "confirm_cost": None}
-    assert garnet(**options) is None
+    assert garnet(scheduled_role="scheduled", **options) is None
     assert garnet(scheduled_role="spare", replaces_date="2027-01-15", **options) is None
     capsys.readouterr()
 
@@ -2683,3 +2691,295 @@ def test_a_preview_saves_the_design_and_the_device_read_before_it_shows_them(
     assert seen == [(True, True)]
     hash12 = hashlib.sha256(manifest.read_bytes()).hexdigest()[:12]
     assert capsys.readouterr().out.endswith(f" {hash12}\n")
+
+
+# Round 2: recovery, provider shots and the series lock without a budget ------------------------
+
+
+class _Stored:
+    """A local task with a provider results file that the AWS session of the task can read."""
+
+    def __init__(self, task: Any, body: bytes | None, error: BaseException | None = None) -> None:
+        self._task = task
+        self.id = task.id
+        self._error = error
+        if body is not None:
+            self._aws_session = SimpleNamespace(retrieve_s3_object_body=lambda bucket, key: body)
+
+    def metadata(self) -> dict[str, str]:
+        return {"outputS3Bucket": "bucket", "outputS3Directory": "tasks/abc"}
+
+    def result(self) -> Any:
+        if self._error is not None:
+            raise self._error
+        return self._task.result()
+
+    def state(self) -> str:
+        return str(self._task.state())
+
+
+ORIGINAL = b'{ "unprocessed" : [ 0.1000, 2 ] }\n'
+
+
+def _store(run: Run, body: bytes | None, error: BaseException | None = None) -> str:
+    (task_id,) = list(run.hardware.tasks)
+    task = run.hardware.tasks[task_id]
+    inner = task._task if isinstance(task, _Stored) else task
+    run.hardware.tasks[task_id] = _Stored(inner, body, error)
+    return task_id
+
+
+def _saved_response(run: Run) -> dict[str, Any]:
+    raw = json.loads(run.output.with_name("dev.raw-response.json").read_text(encoding="utf-8"))
+    (task,) = raw["tasks"]
+    response: dict[str, Any] = task["provider_response"]
+    return response
+
+
+def test_a_collection_to_a_folder_with_another_runs_files_writes_nothing(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    other = tmp_path / "other"
+    other.mkdir()
+    counts = other / "dev.counts.json"
+    raw = other / "dev.raw-response.json"
+    counts.write_text("another run's counts", encoding="utf-8")
+    raw.write_text("another run's raw response", encoding="utf-8")
+    with pytest.raises(NoiseVaultError, match="exists, so the script collected nothing"):
+        garnet(output=counts, confirm_cost=None, collect_only=True)
+    assert counts.read_text(encoding="utf-8") == "another run's counts"
+    assert raw.read_text(encoding="utf-8") == "another run's raw response"
+    assert garnet.pending.exists()
+
+    counts.unlink()
+    with pytest.raises(NoiseVaultError, match="holds no raw responses of these tasks"):
+        garnet(output=counts, confirm_cost=None, collect_only=True)
+    assert raw.read_text(encoding="utf-8") == "another run's raw response"
+    assert not counts.exists() and garnet.pending.exists()
+
+
+def test_the_provider_response_is_saved_before_the_sdk_decodes_the_result(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    _store(garnet, ORIGINAL, ValueError("the SDK could not decode the result"))
+    with pytest.raises(NoiseVaultError, match="could not decode"):
+        garnet(confirm_cost=None, collect_only=True)
+    response = _saved_response(garnet)
+    assert response["available"] is True
+    assert response["raw_text"].encode("utf-8") == ORIGINAL
+    assert response["sha256"] == hashlib.sha256(ORIGINAL).hexdigest()
+    assert garnet.pending.exists() and not garnet.output.exists()
+
+
+def test_a_response_written_during_wait_is_saved_on_sdk_decode_error(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    (task_id,) = list(garnet.hardware.tasks)
+    inner = garnet.hardware.tasks[task_id]
+
+    class _LateStore:
+        def __init__(self) -> None:
+            self.id = inner.id
+
+        def metadata(self) -> dict[str, str]:
+            return {"outputS3Bucket": "bucket", "outputS3Directory": "tasks/abc"}
+
+        def result(self) -> Any:
+            self._aws_session = SimpleNamespace(
+                retrieve_s3_object_body=lambda bucket, key: ORIGINAL
+            )
+            raise ValueError("late SDK decode error")
+
+        def state(self) -> str:
+            return "COMPLETED"
+
+    garnet.hardware.tasks[task_id] = _LateStore()
+    with pytest.raises(NoiseVaultError, match="late SDK decode error"):
+        garnet(confirm_cost=None, collect_only=True)
+    response = _saved_response(garnet)
+    assert response["available"] is True
+    assert response["raw_text"].encode("utf-8") == ORIGINAL
+    assert response["sha256"] == hashlib.sha256(ORIGINAL).hexdigest()
+    assert garnet.pending.exists() and not garnet.output.exists()
+
+
+def test_a_retry_keeps_the_first_valid_provider_response(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    _store(garnet, ORIGINAL)
+
+    def broken(*args: Any) -> Any:
+        raise NoiseVaultError("parse failed")
+
+    monkeypatch.setattr(script, "_clbit0_left", broken)
+    with pytest.raises(NoiseVaultError, match="parse failed"):
+        garnet(confirm_cost=None, collect_only=True)
+    monkeypatch.undo()
+    assert _saved_response(garnet)["available"] is True
+
+    _store(garnet, None)  # The retry has lost the AWS session of the task.
+    assert garnet(confirm_cost=None, collect_only=True) is not None
+    response = _saved_response(garnet)
+    assert response["available"] is True
+    assert response["raw_text"].encode("utf-8") == ORIGINAL
+    assert not garnet.pending.exists()
+
+
+def test_a_job_file_without_an_attempt_id_never_changes_an_attempt_record_with_one(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    path = garnet.output.with_name("dev.attempt.json")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["attempt_id"] = "att_" + "f" * 16
+    path.write_text(json.dumps(record), encoding="utf-8")
+    before = path.read_bytes()
+    lines = garnet.pending.read_bytes().splitlines(keepends=True)
+    header = json.loads(lines[0])
+    del header["identity"]["attempt_id"]
+    garnet.pending.write_bytes(b"".join([(json.dumps(header) + "\n").encode(), *lines[1:]]))
+
+    measured = garnet(confirm_cost=None, collect_only=True)
+    assert load_counts(garnet.output) == measured
+    assert path.read_bytes() == before
+    assert garnet.pending.exists()
+    assert "records no attempt id to verify" in capsys.readouterr().err
+
+
+def _legacy_plan() -> tuple[Profile, tuple[PlannedCircuit, ...]]:
+    target, _ = _target(GARNET)
+    profile = script.calibration(target.properties, target.name)
+    planned = tuple(
+        c for c in suite(profile) if role(c.name) != "probe" and len(c.qubits) <= MAX_QUBITS
+    )
+    return profile, planned
+
+
+def _legacy(
+    tasks: tuple[tuple[str, tuple[str, ...]], ...], counted: list[str], task_ids: tuple[str, ...]
+) -> Any:
+    profile, planned = _legacy_plan()
+    truth = profile.model_copy(update={"unmodeled_error": {"gates": {"factor": 1.3}}})
+    sim = simulate(
+        truth, list(planned), shots=400, seed=4, run_at=datetime(2026, 12, 6, tzinfo=UTC)
+    )
+    histograms = {c.name: dict(c.counts) for c in sim.circuits}
+    histograms["unplanned"] = {"00": 400}
+    by_name = {c.name: c for c in planned}
+    submitted = script.Submitted(GARNET, False, profile, planned, 400, False, tasks, True)
+    ran = script.Ran(
+        "hardware",
+        datetime(2026, 12, 6, tzinfo=UTC),
+        {name: histograms[name] for name in counted},
+        task_ids,
+        entries=tuple(
+            {
+                "circuit": name,
+                "count_origin": "per_shot",
+                "requested_shots": 400,
+                "acquired_shots": 400,
+                "mitigation": "off",
+                "executed_qubits": list(by_name[name].qubits),
+                "mapping_mismatch": False,
+                "flags": {"measurements_copied_from_device": True},
+            }
+            for name in counted
+            if name in by_name
+        ),
+    )
+    counts = script.counts_file(
+        profile, submitted, ran, "amazon-braket-sdk 1.0", None, calibration_binding="bound"
+    )
+    return profile, planned, counts
+
+
+def test_the_counts_must_come_from_the_accepted_and_returned_tasks() -> None:
+    _, planned = _legacy_plan()
+    names = [c.name for c in planned]
+    tasks = tuple((f"task-{i}", (name,)) for i, name in enumerate(names))
+    ids = tuple(t for t, _ in tasks)
+    profile, _, control = _legacy(tasks, names, ids)
+    qual = profile.compare(control).qualification
+    assert qual is not None and qual.ineligible_reasons == (), qual.ineligible_reasons
+
+    cases = {
+        "one_task_not_accepted": (tasks[:-1], names, ids[:-1]),
+        "other_task_ids": (tasks, names, tuple(f"other-{i}" for i in range(len(ids)))),
+        "unexpected_histogram": (tasks, [*names, "unplanned"], ids),
+    }
+    for case, (given, counted, returned) in cases.items():
+        _, _, counts = _legacy(given, counted, returned)
+        options = counts.execution.options
+        assert options["completion"] == "partial", case
+        assert "do not match" in options["unconfirmed"], case
+        qual = profile.compare(counts).qualification
+        assert qual is not None and qual.interval_eligible is False, case
+        assert "incomplete_run" in qual.ineligible_reasons, case
+    _, _, extra = _legacy(tasks, [*names, "unplanned"], ids)
+    assert list(extra.execution.options["unexpected_circuits"]) == ["unplanned"]
+
+
+def test_a_provider_total_that_differs_from_the_histogram_stays_visible() -> None:
+    metadata = SimpleNamespace(shots=400)
+    entry = SimpleNamespace(measurements=np.zeros((380, 2), dtype=int))
+    assert script._provider_shots(entry, metadata, program_set=True) == 380
+    assert script._provider_shots(SimpleNamespace(), metadata, program_set=False) == 400
+    assert script._provider_shots(SimpleNamespace(), metadata, program_set=True) is None
+
+
+def test_a_collected_entry_records_its_histogram_and_provider_shots(garnet: Run) -> None:
+    measured = garnet()
+    for entry in measured.execution.options["entries"]:
+        assert entry["histogram_shots"] == 400
+        assert entry["provider_shots"] in (None, 400)
+        assert entry["acquired_shots"] == 400
+
+
+@pytest.mark.parametrize("role_name", ["scheduled", "spare"])
+def test_a_paid_main_run_without_a_budget_needs_the_locked_series_design(
+    garnet: Run, role_name: str
+) -> None:
+    extra = {"replaces_date": "2027-01-15"} if role_name == "spare" else {}
+    for confirm in (None, Decimal("1000")):
+        with pytest.raises(NoiseVaultError, match="needs the locked series design"):
+            garnet(
+                deep=True,
+                shots=100,
+                scheduled_role=role_name,
+                confirm_cost=confirm,
+                confirm_hash="0" * 12,
+                **extra,
+            )
+    assert not garnet.hardware.tasks
+    assert not garnet.pending.exists()
+    assert not garnet.output.with_name("dev.manifest.json").exists()
+
+
+def test_a_main_run_without_a_budget_plans_the_locked_series(garnet: Run) -> None:
+    target = garnet.target
+    batch = script.prepare(target, 100, script._price(target.arn), deep=True, slot_id="garnet-d1")
+    assert batch.series is not None
+    names = [c.name for c in batch.planned]
+    assert batch.series["fixed_test"] in names and batch.series["fresh_test"] in names
+    assert sorted(batch.series["permutation"]) == list(range(len(names)))
+    tests = [n for n in names if role(n) in ("test_near", "test_far")]
+    assert sorted(tests) == sorted([batch.series["fixed_test"], batch.series["fresh_test"]])
+
+
+def test_a_preview_never_replaces_the_manifest_of_a_collected_run(
+    garnet: Run, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert garnet() is not None
+    manifest = garnet.output.with_name("dev.manifest.json")
+    pre = garnet.output.with_name("dev.device-pre.json")
+    before = (manifest.read_bytes(), pre.read_bytes())
+    with pytest.raises(NoiseVaultError, match="another run uses this file name") as caught:
+        garnet(shots=127, confirm_cost=None)
+    assert "choose a new -o output path" in str(caught.value.hint)
+    assert (manifest.read_bytes(), pre.read_bytes()) == before
+    assert _attempt(garnet)["manifest_sha256"] == hashlib.sha256(before[0]).hexdigest()
+    capsys.readouterr()
