@@ -5,7 +5,7 @@ import io
 import json
 import socket
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -16,7 +16,7 @@ from conftest import require
 from fake_ibm import FakeIBM, load_script, noisy_fake
 
 import noisevault as nv
-from noisevault import wide
+from noisevault import compat, wide
 from noisevault.compare import compare
 from noisevault.counts import load_counts, plan
 from noisevault.errors import NoiseVaultError
@@ -38,6 +38,8 @@ def _run(
     wait: bool = True,
     reserve: float = 0.0,
     budget: bool = True,
+    devices: tuple[str, ...] = ("ibm_fez",),
+    **options: Any,
 ) -> list[Any]:
     account = ibm.account(campaign)
     run = campaign.Campaign(
@@ -46,17 +48,28 @@ def _run(
         budget=campaign.Budget(account.remaining_s if budget else None, reserve),
         shots=2000,
         wait=wait,
+        **options,
     )
     with contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return run.run(["ibm_fez"], today)
+        return run.run(list(devices), today)
+
+
+Sampler = Callable[[type], type]
 
 
 @contextlib.contextmanager
-def _fake_ibm(home: Path) -> Iterator[FakeIBM]:
+def _fake_ibm(
+    home: Path, backends: dict[str, Any] | None = None, sampler: Sampler | None = None
+) -> Iterator[FakeIBM]:
+    """A fake IBM account. ``sampler`` makes a sampler class from the recording sampler."""
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv("NOISEVAULT_HOME", str(home))
-        yield FakeIBM(monkeypatch, {"ibm_fez": noisy_fake()})
+        ibm = FakeIBM(monkeypatch, backends or {"ibm_fez": noisy_fake()})
+        if sampler is not None:
+            made = sampler(compat.ibm_sampler())
+            monkeypatch.setattr(compat, "ibm_sampler", lambda: made)
+        yield ibm
 
 
 @dataclass
@@ -496,3 +509,293 @@ def test_a_suite_run_saves_the_deep_circuits_beside_the_compare_circuits(tmp_pat
                 for key, k in circuit.counts.items()
             )
             assert wrong / (200 * len(ideal)) < 0.3
+
+
+def _lose_the_first_reply(error: BaseException) -> Sampler:
+    """IBM accepts the first job, and then ``error`` stops the reply."""
+
+    def make(recording: type) -> type:
+        lost: list[Any] = []
+
+        class LostReply(recording):  # type: ignore[misc, valid-type]
+            def run(self, pubs: Any, **options: Any) -> Any:
+                job = super().run(pubs, **options)
+                if not lost:
+                    lost.append(job)
+                    raise error
+                return job
+
+        return LostReply
+
+    return make
+
+
+def _http_error(status: int) -> BaseException:
+    api = require("qiskit_ibm_runtime.api.exceptions")
+    runtime = require("qiskit_ibm_runtime.exceptions")
+    try:
+        try:
+            raise api.RequestsApiError(f"{status} error", status)
+        except api.RequestsApiError as exc:
+            raise runtime.IBMRuntimeError(f"Failed to run program: {exc}") from None
+    except runtime.IBMRuntimeError as wrapped:
+        return wrapped
+
+
+def _refuse_the_first_job(recording: type) -> type:
+    refused: list[bool] = []
+
+    class Refusing(recording):  # type: ignore[misc, valid-type]
+        def run(self, pubs: Any, **options: Any) -> Any:
+            if not refused:
+                refused.append(True)
+                raise _http_error(400)
+            return super().run(pubs, **options)
+
+    return Refusing
+
+
+def _break_the_first_setup(recording: type) -> type:
+    broken: list[bool] = []
+
+    class Broken(recording):  # type: ignore[misc, valid-type]
+        def __init__(self, **options: Any) -> None:
+            if not broken:
+                broken.append(True)
+                raise ValueError("unknown option")
+            super().__init__(**options)
+
+    return Broken
+
+
+def _chains(statuses: list[Any]) -> list[tuple[str, str]]:
+    return [(s.chain, s.state) for s in statuses]
+
+
+def test_a_reply_lost_after_ibm_accepts_a_job_never_leads_to_a_second_job(tmp_path: Path) -> None:
+    lost = _lose_the_first_reply(TimeoutError("read timed out"))
+    with _fake_ibm(tmp_path / "nv_home", sampler=lost) as ibm:
+        root = tmp_path / "campaign"
+        week = root / "ibm_fez" / "2026-11-02"
+        monday = _run(root, ibm, MONDAY)
+        assert _chains(monday) == [("best", "error"), ("best", "error"), ("median", "collected")]
+        assert "IBM did not confirm the job (read timed out)" in monday[0].detail
+        assert json.loads((week / "best.job.json").read_bytes().splitlines()[-1]) == {
+            "unconfirmed": "read timed out"
+        }
+        thursday = _run(root, ibm, THURSDAY)
+        assert _chains(thursday) == [("median", "done"), ("best", "error")]
+        assert "did not confirm" in thursday[1].detail
+        assert len(ibm.submitted) == 2
+
+        job_id = ibm.submitted[0]
+        recovered = _run(root, ibm, THURSDAY, resolve={"ibm_fez/2026-11-02/best": job_id})
+        assert _chains(recovered) == [("median", "done"), ("best", "collected")]
+        assert load_counts(week / "best.counts.json").execution.job_ids == (job_id,)
+        assert not (week / "best.job.json").exists()
+        assert len(ibm.submitted) == 2
+
+
+def test_an_interrupted_submission_stops_the_campaign_and_blocks_a_second_job(
+    tmp_path: Path,
+) -> None:
+    with _fake_ibm(tmp_path / "nv_home", sampler=_lose_the_first_reply(KeyboardInterrupt())) as ibm:
+        root = tmp_path / "campaign"
+        week = root / "ibm_fez" / "2026-11-02"
+        with pytest.raises(KeyboardInterrupt):
+            _run(root, ibm, MONDAY)
+        assert json.loads((week / "best.job.json").read_bytes().splitlines()[-1]) == {
+            "unconfirmed": "KeyboardInterrupt"
+        }
+        assert not (root / "ibm_fez" / campaign.LOCK).exists()
+        assert len(ibm.submitted) == 1
+        thursday = _run(root, ibm, THURSDAY)
+        assert _chains(thursday) == [("best", "error"), ("median", "collected")]
+        assert len(ibm.submitted) == 2
+
+
+@pytest.mark.parametrize(
+    ("sampler", "message"),
+    [
+        (_refuse_the_first_job, "IBM refused the job (\"Failed to run program: '400 error'\")"),
+        (_break_the_first_setup, "could not set up the job (unknown option)"),
+    ],
+    ids=["refused", "before the provider call"],
+)
+def test_a_job_that_ibm_cannot_have_accepted_is_submitted_again_later(
+    tmp_path: Path, sampler: Sampler, message: str
+) -> None:
+    with _fake_ibm(tmp_path / "nv_home", sampler=sampler) as ibm:
+        root = tmp_path / "campaign"
+        week = root / "ibm_fez" / "2026-11-02"
+        monday = _run(root, ibm, MONDAY)
+        assert _chains(monday) == [("best", "error"), ("median", "collected")]
+        assert monday[0].detail.startswith(message)
+        assert not (week / "best.job.json").exists()
+        assert json.loads((week / "best.usage.json").read_text())["disposition"] == message
+        assert len(ibm.submitted) == 1
+        thursday = _run(root, ibm, THURSDAY)
+        assert _chains(thursday) == [("median", "done"), ("best", "collected")]
+        assert len(ibm.submitted) == 2
+
+
+def test_a_usage_file_without_counts_or_a_job_blocks_the_chain_until_it_is_resolved(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "campaign"
+    week = root / "ibm_fez" / "2026-11-02"
+    week.mkdir(parents=True)
+    (week / "best.usage.json").write_text('{"usage_s": 50.0}\n')
+    with _fake_ibm(tmp_path / "nv_home") as ibm:
+        monday = _run(root, ibm, MONDAY)
+        assert _chains(monday) == [("best", "unresolved"), ("median", "collected")]
+        assert len(ibm.submitted) == 1
+        assert _chains(_run(root, ibm, THURSDAY)) == [("median", "done"), ("best", "unresolved")]
+        assert len(ibm.submitted) == 1
+
+        resolved = _run(root, ibm, THURSDAY, resolve={"ibm_fez/2026-11-02/best": "none"})
+        assert _chains(resolved) == [("median", "done"), ("best", "collected")]
+        assert len(ibm.submitted) == 2
+
+
+def test_a_resolution_that_does_not_fit_the_folder_changes_nothing(tmp_path: Path) -> None:
+    root = tmp_path / "campaign"
+    week = root / "ibm_fez" / "2026-11-02"
+    week.mkdir(parents=True)
+    (week / "best.usage.json").write_text('{"usage_s": 5.0}\n')
+    (week / "median.job.json").write_text('{"job_id": "known"}\n')
+    account = campaign.Account(
+        pull=lambda device, at: pytest.fail("pulled"),
+        open_backend=lambda device, fractional: pytest.fail("opened"),
+        open_job=lambda job_id: pytest.fail("opened a job"),
+        remaining_s=lambda: 600.0,
+    )
+    run = campaign.Campaign(
+        root=root,
+        account=account,
+        budget=campaign.Budget(None, 0.0),
+        resolve={"ibm_fez/2026-11-02/best": "job-1", "ibm_fez/2026-11-02/median": "none"},
+        collect_only=True,
+        wait=False,
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+        statuses = run.run(["ibm_fez"], MONDAY)
+    assert [(s.chain, s.state, s.detail) for s in statuses] == [
+        (
+            "best",
+            "error",
+            "cannot resolve: the job file with the planned circuits is lost, so the campaign"
+            " cannot collect the job",
+        ),
+        ("median", "error", "cannot resolve: the chain has no submission with no known outcome"),
+        ("median", "submitted", "earlier"),
+    ]
+    assert json.loads((week / "best.usage.json").read_text()) == {"usage_s": 5.0}
+    assert (week / "median.job.json").exists()
+
+
+def test_the_budget_reserves_each_uncertain_job_once(tmp_path: Path) -> None:
+    fez = tmp_path / "ibm_fez" / "2026-11-02"
+    marrakesh = tmp_path / "ibm_marrakesh" / "2026-11-09"
+    fez.mkdir(parents=True)
+    marrakesh.mkdir(parents=True)
+    (fez / "best.job.json").write_text("plan\n")
+    (fez / "best.job-2.job.json").write_text("plan\n")
+    (fez / "best.usage.json").write_text('{"usage_s": 7.0}\n')
+    (fez / "median.usage.json").write_text('{"usage_s": 3.0, "disposition": "refused"}\n')
+    (marrakesh / "best-deep.usage.json").write_text('{"usage_s": 11.0}\n')
+    (marrakesh / "median-deep.usage.json").write_text('{"usage_s": 5.0}\n')
+    (marrakesh / "median-deep.counts.json").write_text("{}\n")
+    (marrakesh / "best-trial.job.json").write_text("plan\n")
+
+    def no_status(job_id: str) -> Any:
+        raise ConnectionError("no reply")
+
+    account = campaign.Account(
+        pull=lambda device, at: pytest.fail("pulled"),
+        open_backend=lambda device, fractional: pytest.fail("opened"),
+        open_job=no_status,
+        remaining_s=lambda: 600.0,
+    )
+    run = campaign.Campaign(root=tmp_path, account=account, budget=campaign.Budget(None, 0.0))
+    assert run._reserved_s() == 7.0 + 11.0 + campaign.UNKNOWN_USAGE_S
+
+
+def test_a_device_that_leaves_the_campaign_keeps_its_last_jobs_and_gets_no_new_job(
+    tmp_path: Path,
+) -> None:
+    backends = {"ibm_fez": noisy_fake(), "ibm_marrakesh": noisy_fake("FakeMarrakesh")}
+    with _fake_ibm(tmp_path / "nv_home", backends) as ibm:
+        root = tmp_path / "campaign"
+        both = ("ibm_fez", "ibm_marrakesh")
+        week_8 = _run(root, ibm, date(2027, 1, 4), wait=False, devices=both)
+        assert [s.state for s in week_8] == ["submitted"] * 4
+        week_9 = _run(root, ibm, date(2027, 1, 11))
+    assert len(ibm.submitted) == 6
+    assert [(s.device, s.week, s.chain, s.state) for s in week_9] == [
+        ("ibm_fez", "2027-01-04", "best", "collected"),
+        ("ibm_fez", "2027-01-04", "median", "collected"),
+        ("ibm_fez", "2027-01-11", "best", "collected"),
+        ("ibm_fez", "2027-01-11", "median", "collected"),
+        ("ibm_marrakesh", "2027-01-04", "best", "collected"),
+        ("ibm_marrakesh", "2027-01-04", "median", "collected"),
+    ]
+    assert sorted(p.name for p in (root / "ibm_marrakesh").iterdir() if p.is_dir()) == [
+        "2027-01-04"
+    ]
+
+
+def test_no_new_job_after_the_last_week_and_collection_goes_on(tmp_path: Path) -> None:
+    last = date(2027, 2, 1)
+    with _fake_ibm(tmp_path / "nv_home") as ibm:
+        root = tmp_path / "campaign"
+        assert _run(root, ibm, last, collect_only=True) == []
+        assert not (root / "ibm_fez" / "2027-02-01").exists()
+        _run(root, ibm, last, wait=False, last_week=last)
+        assert len(ibm.submitted) == 2
+        later = _run(root, ibm, date(2027, 2, 8), last_week=last)
+    assert len(ibm.submitted) == 2
+    assert _states(later) == [
+        ("2027-02-01", "best", "collected"),
+        ("2027-02-01", "median", "collected"),
+    ]
+    assert not (root / "ibm_fez" / "2027-02-08").exists()
+
+
+def test_the_options_for_recovery_and_the_last_week_are_parsed() -> None:
+    args = campaign._parser().parse_args(
+        [
+            "ibm_fez",
+            "--collect-only",
+            "--last-week",
+            "2027-02-01",
+            "--resolve",
+            "ibm_fez/2026-12-07/best-deep=none",
+            "--resolve",
+            "ibm_marrakesh/2027-01-04/median-deep=job-7",
+        ]
+    )
+    assert args.collect_only and args.last_week == date(2027, 2, 1)
+    assert dict(args.resolve) == {
+        "ibm_fez/2026-12-07/best-deep": "none",
+        "ibm_marrakesh/2027-01-04/median-deep": "job-7",
+    }
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ibm_fez/2026-12-07/best-deep",
+        "ibm_fez/2026-12-7/best-deep=none",
+        "ibm_fez/x/best=1",
+        "ibm_fez/2026-12-07/other=none",
+        "/2026-12-07/best=none",
+        "../2026-12-07/best=none",
+    ],
+)
+def test_a_resolution_must_name_a_device_a_week_and_a_chain(
+    value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        campaign._parser().parse_args(["ibm_fez", "--resolve", value])
+    assert "is not DEVICE/WEEK/CHAIN=JOB_ID" in capsys.readouterr().err

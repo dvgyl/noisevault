@@ -6,8 +6,16 @@ name: IBM campaign
 #
 # The campaign folder holds account data under IBM's terms. Run logs and artifacts of a public
 # repository are public, so the folder goes between runs as an artifact that is encrypted with
-# the token. The next run downloads the newest such artifact, collects the jobs it records and
-# adds this week's runs.
+# the token. The next run restores the archive of the newest earlier run of this workflow on the
+# default branch, collects the jobs it records and adds this week's runs.
+#
+# Repository variables:
+#   IBM_CAMPAIGN_DEVICES      the devices (default: ibm_kingston ibm_fez ibm_marrakesh)
+#   IBM_CAMPAIGN_REF          the revision of the campaign code: realism-study-v1 (default), or
+#                             the full 40-character SHA of a reviewed commit
+#   IBM_CAMPAIGN_RESTORE_RUN  the id of the run whose archive to restore, when newer runs saved
+#                             no archive and the owner checked that they submitted no job
+#   IBM_CAMPAIGN_START_EMPTY  true to start an empty campaign folder when no archive exists
 on:
   schedule:
     - cron: "41 7 * * 1"
@@ -23,9 +31,9 @@ on:
         required: false
         default: ""
       circuits:
-        description: "The circuit set: deep (noisevault.suite), compare (the nv compare circuits) or trial (deep, one more time in this week)"
+        description: "The circuit set: deep (noisevault.suite), compare (the nv compare circuits), trial (deep, one more time in this week) or collect (submit nothing)"
         type: choice
-        options: [deep, compare, trial]
+        options: [deep, compare, trial, collect]
         default: deep
       shots:
         description: "Shots per circuit (default: 1250 for deep and trial, 4000 for compare)"
@@ -52,24 +60,43 @@ env:
   PYTHONUNBUFFERED: "1"
   ARTIFACT: ibm-campaign
   ARCHIVE: campaign.tar.gz.enc
+  FROZEN_REF: realism-study-v1
+  FROZEN_SHA: a15d6a1750a34fe7cb12f4aeed41157f5487a036
+  # The campaign submits no new job after the ISO week that starts on this day (week 12).
+  LAST_SUBMISSION_WEEK: "2027-02-01"
 
 jobs:
   gate:
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.check.outputs.run }}
+      ref: ${{ steps.check.outputs.ref }}
+      sha: ${{ steps.check.outputs.sha }}
     steps:
       - id: check
         env:
           IBM_QUANTUM_TOKEN: ${{ secrets.IBM_QUANTUM_TOKEN }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CAMPAIGN_REF: ${{ vars.IBM_CAMPAIGN_REF || 'realism-study-v1' }}
         run: |
+          if [ "$CAMPAIGN_REF" = "$FROZEN_REF" ]; then
+            sha="$FROZEN_SHA"
+          elif [[ "$CAMPAIGN_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            sha="$CAMPAIGN_REF"
+          else
+            echo "::error title=IBM campaign stopped::IBM_CAMPAIGN_REF must be $FROZEN_REF or the full 40-character SHA of a reviewed commit."
+            exit 1
+          fi
           if [ -z "$IBM_QUANTUM_TOKEN" ]; then
             message="The repository has no secret IBM_QUANTUM_TOKEN, so the IBM campaign did not run. To add the secret, follow \"Run the weekly IBM campaign\" in docs/recipes.md."
           elif [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]; then
             message="The IBM campaign runs only on $DEFAULT_BRANCH, so that every run continues the same campaign folder. Start it on $DEFAULT_BRANCH."
           else
-            echo "run=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "run=true"
+              echo "ref=$CAMPAIGN_REF"
+              echo "sha=$sha"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "::notice title=IBM campaign skipped::$message"
@@ -81,53 +108,392 @@ jobs:
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 330
+    # The IBM secrets are in the env of only the steps that use the account or the archive.
     env:
-      IBM_QUANTUM_TOKEN: ${{ secrets.IBM_QUANTUM_TOKEN }}
-      IBM_QUANTUM_INSTANCE: ${{ secrets.IBM_QUANTUM_INSTANCE }}
       DEVICES: ${{ inputs.devices || vars.IBM_CAMPAIGN_DEVICES || 'ibm_kingston ibm_fez ibm_marrakesh' }}
       # The weekly run has no inputs and takes the deep circuit set.
       CIRCUITS: ${{ inputs.circuits || 'deep' }}
       SHOTS: ${{ inputs.shots }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      EXPECTED_SHA: ${{ needs.gate.outputs.sha }}
     steps:
-      # The study runs the frozen code of this tag (see the section Freeze of study/PLAN.md).
-      - uses: actions/checkout@v4
+      # The study runs the frozen code of this tag (see the section Freeze of study/PLAN.md),
+      # or the reviewed commit that IBM_CAMPAIGN_REF names.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: realism-study-v1
-      - uses: actions/setup-python@v5
+          ref: ${{ needs.gate.outputs.ref }}
+          persist-credentials: false
+      - name: Verify the checked-out revision
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$EXPECTED_SHA" ]; then
+            echo "::error title=IBM campaign stopped::The checkout is not commit $EXPECTED_SHA."
+            exit 1
+          fi
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       # The constraints fix the library versions for the weeks of the study.
       - run: uv pip install -e '.[ibm,stim]' --constraint .github/study-constraints.txt
 
+      # The restore goes through the attempts of the trusted runs from the newest. A failed run
+      # that saved an archive is trusted too. An attempt that may have submitted jobs but saved no
+      # archive stops the run, because an older archive does not record those jobs.
       - name: Restore the campaign folder of the last run
+        id: restore
         env:
           GH_TOKEN: ${{ github.token }}
+          IBM_QUANTUM_TOKEN: ${{ secrets.IBM_QUANTUM_TOKEN }}
+          RESTORE_RUN: ${{ vars.IBM_CAMPAIGN_RESTORE_RUN }}
+          START_EMPTY: ${{ vars.IBM_CAMPAIGN_START_EMPTY }}
         run: |
-          # The newest unexpired archive that a run of this workflow on the default branch saved.
-          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$ARTIFACT&per_page=100" \
-              --jq ".artifacts[] | select((.expired | not) and .workflow_run.head_branch == \"$DEFAULT_BRANCH\") | [.created_at, .id] | @tsv" \
-            | sort | tail -n 1 | cut -f 2)
-          if [ -z "$id" ]; then
-            echo "No earlier campaign artifact, so the campaign folder starts empty."
-            exit 0
-          fi
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > previous.zip
-          unzip -q previous.zip -d previous
-          if ! openssl enc -d -aes-256-cbc -pbkdf2 -pass env:IBM_QUANTUM_TOKEN \
-              -in "previous/$ARCHIVE" | tar -xz; then
-            rm -rf campaign
-            echo "::error::Could not decrypt artifact $id with IBM_QUANTUM_TOKEN. A changed token cannot open an older archive. To start an empty campaign folder, delete the old $ARTIFACT artifacts."
-            exit 1
-          fi
-          echo "Restored the campaign folder from artifact $id."
+          python -I - <<'PY'
+          import hashlib
+          import heapq
+          import io
+          import json
+          import os
+          import posixpath
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          import urllib.parse
+          import zipfile
+          import zlib
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+
+          WORKFLOW = ".github/workflows/ibm-campaign.yml"
+          EVENTS = ("schedule", "workflow_dispatch")
+          SUBMIT_STEP = "Run this week's jobs and collect earlier jobs"
+          NOT_STARTED = ("queued", "waiting", "pending", "requested")
+          HISTORY_DAYS = 100
+
+
+          class Blocked(Exception):
+              """The restore stops, and the campaign submits nothing."""
+
+
+          class NoArchive(Blocked):
+              """No trusted run saved an archive."""
+
+
+          def when(text):
+              return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+          def trusted(run, ctx):
+              return (
+                  (run.get("repository") or {}).get("id") == ctx["repo_id"]
+                  and (run.get("head_repository") or {}).get("id") == ctx["repo_id"]
+                  and run.get("head_branch") == ctx["branch"]
+                  and str(run.get("path", "")).split("@")[0] == WORKFLOW
+                  and run.get("event") in EVENTS
+              )
+
+
+          def valid_artifact(artifact, run_id, ctx):
+              source = artifact.get("workflow_run") or {}
+              return (
+                  artifact.get("name") == ctx["artifact"]
+                  and not artifact.get("expired")
+                  and source.get("id") == run_id
+                  and source.get("repository_id") == ctx["repo_id"]
+                  and source.get("head_repository_id") == ctx["repo_id"]
+                  and source.get("head_branch") == ctx["branch"]
+              )
+
+
+          def may_have_submitted(jobs):
+              for job in jobs:
+                  if job.get("name") != "campaign" or job.get("conclusion") == "skipped":
+                      continue
+                  steps = job.get("steps") or []
+                  named = [s for s in steps if s.get("name") == SUBMIT_STEP]
+                  if any(s.get("conclusion") != "skipped" for s in named) or (steps and not named):
+                      return True
+              return False
+
+
+          def newest_in(artifacts, start, end):
+              """The newest artifact made between ``start`` and ``end``, or None. Two newest ones
+              with the same time make the lineage ambiguous."""
+              found = sorted(
+                  (a for a in artifacts if start <= when(a["created_at"]) and (end is None or when(a["created_at"]) < end)),
+                  key=lambda a: when(a["created_at"]),
+              )
+              if len(found) > 1 and when(found[-1]["created_at"]) == when(found[-2]["created_at"]):
+                  raise Blocked("two archives of one attempt have the same time")
+              return found[-1] if found else None
+
+
+          def choose(api, ctx):
+              """The run, the attempt and the archive to restore."""
+              heap = []
+
+              def push(run_id, attempt, start, end):
+                  heapq.heappush(heap, (-start.timestamp(), -run_id, attempt, start, end))
+
+              for run in api.runs():
+                  if run["id"] == ctx["run_id"] or not trusted(run, ctx):
+                      continue
+                  if run.get("status") != "completed":
+                      if run.get("status") in NOT_STARTED:
+                          continue
+                      raise Blocked(f"campaign run {run['id']} has not finished")
+                  push(run["id"], run["run_attempt"], when(run["run_started_at"]), None)
+              if ctx["run_attempt"] > 1:
+                  ours = api.attempt(ctx["run_id"], ctx["run_attempt"])
+                  earlier = api.attempt(ctx["run_id"], ctx["run_attempt"] - 1)
+                  push(
+                      ctx["run_id"],
+                      ctx["run_attempt"] - 1,
+                      when(earlier["run_started_at"]),
+                      when(ours["run_started_at"]),
+                  )
+              override = ctx["restore_run"]
+              reached = override is None
+              while heap:
+                  _, negative_id, attempt, start, end = heapq.heappop(heap)
+                  run_id = -negative_id
+                  reached = reached or run_id == override
+                  artifacts = [a for a in api.artifacts(run_id) if valid_artifact(a, run_id, ctx)]
+                  found = newest_in(artifacts, start, end)
+                  if found is not None:
+                      if not reached:
+                          raise Blocked(
+                              f"run {run_id} saved an archive after run {override}. Clear"
+                              " IBM_CAMPAIGN_RESTORE_RUN"
+                          )
+                      return run_id, attempt, found
+                  if reached and may_have_submitted(api.jobs(run_id, attempt)):
+                      raise Blocked(
+                          f"run {run_id} (attempt {attempt}) may have submitted jobs, but it saved"
+                          " no campaign archive"
+                      )
+                  if attempt > 1:
+                      before = api.attempt(run_id, attempt - 1)
+                      push(run_id, attempt - 1, when(before["run_started_at"]), start)
+              if override is not None:
+                  raise Blocked(f"run {override} is not a trusted campaign run with an archive")
+              raise NoArchive("no earlier campaign run saved an archive")
+
+
+          def unpack(sealed, target):
+              """Decrypt and extract the archive, or raise Blocked. Nothing is left on failure."""
+              plain = subprocess.run(
+                  ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-pass", "env:IBM_QUANTUM_TOKEN"],
+                  input=sealed,
+                  capture_output=True,
+              )
+              if plain.returncode != 0:
+                  raise Blocked(
+                      "could not decrypt the archive with IBM_QUANTUM_TOKEN. A changed token cannot"
+                      " open an older archive"
+                  )
+              with tempfile.TemporaryDirectory(dir=".") as folder:
+                  try:
+                      with tarfile.open(fileobj=io.BytesIO(plain.stdout), mode="r:gz") as tar:
+                          names = [posixpath.normpath(m.name) for m in tar.getmembers()]
+                          if not names or any(n != "campaign" and not n.startswith("campaign/") for n in names):
+                              raise Blocked("the archive holds files outside the campaign folder")
+                          tar.extractall(folder, filter="data")
+                  except (tarfile.TarError, OSError, EOFError, zlib.error):
+                      raise Blocked("the archive is damaged") from None
+                  if target.exists():
+                      raise Blocked("a campaign folder exists before the restore")
+                  os.replace(Path(folder) / "campaign", target)
+
+
+          def restore(api, artifact, target, archive_name):
+              data = api.download(artifact["id"])
+              digest = artifact.get("digest")
+              if digest and digest != "sha256:" + hashlib.sha256(data).hexdigest():
+                  raise Blocked(f"artifact {artifact['id']} does not match its digest")
+              try:
+                  with zipfile.ZipFile(io.BytesIO(data)) as bundle:
+                      if bundle.namelist() != [archive_name]:
+                          raise Blocked(f"artifact {artifact['id']} does not hold only {archive_name}")
+                      sealed = bundle.read(archive_name)
+              except zipfile.BadZipFile:
+                  raise Blocked(f"artifact {artifact['id']} is damaged") from None
+              unpack(sealed, target)
+
+
+          class GitHub:
+              def __init__(self, repo, branch):
+                  self.repo, self.branch = repo, branch
+
+              def _get(self, path):
+                  done = subprocess.run(["gh", "api", f"repos/{self.repo}/{path}"], capture_output=True)
+                  if done.returncode != 0:
+                      raise Blocked("could not read the GitHub API")
+                  return done.stdout
+
+              def _json(self, path):
+                  return json.loads(self._get(path))
+
+              def runs(self):
+                  since = (datetime.now(UTC) - timedelta(days=HISTORY_DAYS)).date().isoformat()
+                  page = 1
+                  while True:
+                      query = urllib.parse.urlencode(
+                          {"branch": self.branch, "created": f">={since}", "per_page": 100, "page": page}
+                      )
+                      found = self._json(f"actions/workflows/ibm-campaign.yml/runs?{query}")["workflow_runs"]
+                      yield from found
+                      if len(found) < 100:
+                          return
+                      page += 1
+
+              def attempt(self, run_id, attempt):
+                  return self._json(f"actions/runs/{run_id}/attempts/{attempt}")
+
+              def jobs(self, run_id, attempt):
+                  return self._json(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")["jobs"]
+
+              def artifacts(self, run_id):
+                  name = urllib.parse.quote(os.environ["ARTIFACT"])
+                  return self._json(f"actions/runs/{run_id}/artifacts?name={name}&per_page=100")["artifacts"]
+
+              def download(self, artifact_id):
+                  return self._get(f"actions/artifacts/{artifact_id}/zip")
+
+
+          def main():
+              ctx = {
+                  "repo_id": int(os.environ["GITHUB_REPOSITORY_ID"]),
+                  "branch": os.environ["DEFAULT_BRANCH"],
+                  "artifact": os.environ["ARTIFACT"],
+                  "run_id": int(os.environ["GITHUB_RUN_ID"]),
+                  "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                  "restore_run": int(os.environ["RESTORE_RUN"]) if os.environ.get("RESTORE_RUN") else None,
+              }
+              api = GitHub(os.environ["GITHUB_REPOSITORY"], ctx["branch"])
+              try:
+                  run_id, attempt, artifact = choose(api, ctx)
+                  restore(api, artifact, Path("campaign"), os.environ["ARCHIVE"])
+              except NoArchive as exc:
+                  if os.environ.get("START_EMPTY") == "true":
+                      print("No earlier campaign archive, so the campaign folder starts empty.")
+                      return 0
+                  return blocked(f"{exc}. To start an empty campaign folder, set the repository variable IBM_CAMPAIGN_START_EMPTY to true")
+              except Blocked as exc:
+                  return blocked(str(exc))
+              print(f"Restored the campaign folder that run {run_id} (attempt {attempt}) saved.")
+              return 0
+
+
+          def blocked(reason):
+              print(f"::error title=Campaign restore stopped::{reason}. The campaign submitted nothing.")
+              return 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+
+      # A usage file with no counts and no job file is a submission with no known outcome: IBM
+      # may have accepted the job. The frozen code would submit that chain again. So this check,
+      # which is not in the frozen code, turns the run into collection only. It also does so after
+      # the last submission week. The check names no device, job or file in the public log.
+      - name: Check the campaign folder before any submission
+        id: preflight
+        run: |
+          python -I - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from datetime import UTC, date, datetime, timedelta
+          from pathlib import Path
+
+          DEVICE = re.compile(r"[a-z][a-z0-9_]*")
+
+
+          def monday(day):
+              return day - timedelta(days=day.weekday())
+
+
+          def weeks(root):
+              if not root.is_dir():
+                  return
+              for device in sorted(root.iterdir()):
+                  if not device.is_dir() or not DEVICE.fullmatch(device.name):
+                      continue
+                  for week in sorted(device.iterdir()):
+                      try:
+                          if week.is_dir() and date.fromisoformat(week.name).isoformat() == week.name:
+                              yield device.name, week
+                      except ValueError:
+                          continue
+
+
+          def files(week, suffix):
+              return [p for p in week.glob(f"*{suffix}") if not p.name.startswith("._")]
+
+
+          def unresolved(week, kind):
+              """A usage file with no counts, no job file and no recorded outcome."""
+              if any((week / f"{kind}{s}").exists() for s in (".counts.json", ".counts.json.gz")):
+                  return False
+              if any(p.name.startswith(f"{kind}.") for p in files(week, ".job.json")):
+                  return False
+              try:
+                  record = json.loads((week / f"{kind}.usage.json").read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  return True
+              return not isinstance(record, dict) or "disposition" not in record
+
+
+          def check(root, devices, circuits, today, last_week):
+              """The mode of this run (submit or collect), the devices to collect without
+              submitting, and the reason that blocks submission, or None."""
+              waiting, blocked = set(), None
+              for device, week in weeks(root):
+                  if files(week, ".job.json"):
+                      waiting.add(device)
+                  for usage in files(week, ".usage.json"):
+                      if unresolved(week, usage.name.removesuffix(".usage.json")):
+                          blocked = "unresolved"
+              if blocked is None and circuits != "collect" and monday(today) <= monday(last_week):
+                  return "submit", sorted(waiting - set(devices)), None
+              return "collect", sorted(waiting), blocked
+
+
+          def main():
+              today = datetime.now(UTC).date()
+              last_week = date.fromisoformat(os.environ["LAST_SUBMISSION_WEEK"])
+              mode, collect, blocked = check(
+                  Path("campaign"), os.environ["DEVICES"].split(), os.environ["CIRCUITS"], today, last_week
+              )
+              if blocked:
+                  print(
+                      "::error title=IBM campaign blocked::An earlier submission has no known outcome,"
+                      " so this run submits nothing and only collects known jobs. Reconcile the"
+                      " campaign folder before the next submission."
+                  )
+              elif mode == "collect" and os.environ["CIRCUITS"] != "collect":
+                  print(f"::notice title=IBM campaign::No new jobs after the week of {monday(last_week)}. This run only collects known jobs.")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"mode={mode}\ncollect={' '.join(collect)}\nblocked={blocked or ''}\n")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
 
       # The full output names jobs and calibrations of the account, and the log of a public
       # repository is public. So the output goes to a file in the encrypted folder, and the
       # log shows only the status table.
       - name: Run this week's jobs and collect earlier jobs
+        if: steps.preflight.outputs.mode == 'submit'
         timeout-minutes: 300
+        env:
+          IBM_QUANTUM_TOKEN: ${{ secrets.IBM_QUANTUM_TOKEN }}
+          IBM_QUANTUM_INSTANCE: ${{ secrets.IBM_QUANTUM_INSTANCE }}
         run: |
           mkdir -p campaign/logs
           log="campaign/logs/$(date -u +%Y-%m-%dT%H%MZ).log"
@@ -156,8 +522,64 @@ jobs:
           fi
           exit "$status"
 
+      # Collection with the campaign code of the checkout and no chain to submit: the jobs of a
+      # device that left DEVICES, or every job when the run only collects.
+      - name: Collect earlier jobs only
+        if: always() && steps.preflight.outcome == 'success' && steps.preflight.outputs.collect != ''
+        timeout-minutes: ${{ steps.preflight.outputs.mode == 'collect' && 300 || 25 }}
+        env:
+          IBM_QUANTUM_TOKEN: ${{ secrets.IBM_QUANTUM_TOKEN }}
+          IBM_QUANTUM_INSTANCE: ${{ secrets.IBM_QUANTUM_INSTANCE }}
+          COLLECT_DEVICES: ${{ steps.preflight.outputs.collect }}
+        run: |
+          mkdir -p campaign/logs
+          log="campaign/logs/$(date -u +%Y-%m-%dT%H%MZ)-collect.log"
+          echo "The full output goes to $log in the encrypted archive."
+          status=0
+          python -I - > "$log" 2>&1 <<'PY' || status=$?
+          import os
+          import signal
+          import sys
+          from datetime import UTC, datetime
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          import ibm_campaign as campaign
+
+
+          def stop(signum, frame):
+              raise KeyboardInterrupt
+
+
+          run = campaign.Campaign(
+              root=Path("campaign"),
+              account=campaign.ibm_account(),
+              budget=campaign.Budget(lambda: 0.0, float("inf")),
+              kinds=(),
+          )
+          signal.signal(signal.SIGTERM, stop)
+          try:
+              statuses = run.run(os.environ["COLLECT_DEVICES"].split(), datetime.now(UTC).date())
+          except KeyboardInterrupt:
+              print("stopped. The next run collects the jobs", file=sys.stderr)
+              sys.exit(130)
+          print()
+          print(campaign.table(statuses))
+          sys.exit(1 if any(s.state == "error" for s in statuses) else 0)
+          PY
+          awk '/^device  /{t=1} t && /^error: /{exit} t' "$log"
+          errors=$(grep -c '^error: ' "$log" || true)
+          if [ "${errors:-0}" -gt 0 ]; then
+            echo "$errors error lines. The details are in $log in the encrypted archive."
+          fi
+          exit "$status"
+
+      - name: Stop when submission is blocked
+        if: always() && steps.preflight.outputs.blocked != ''
+        run: exit 1
+
       - name: Write the drift report
-        if: always()
+        if: always() && steps.restore.outcome == 'success'
         run: |
           if [ -d campaign ]; then
             python scripts/drift_report.py
@@ -165,7 +587,9 @@ jobs:
 
       - name: Encrypt the campaign folder
         id: encrypt
-        if: always()
+        if: always() && steps.restore.outcome == 'success'
+        env:
+          IBM_QUANTUM_TOKEN: ${{ secrets.IBM_QUANTUM_TOKEN }}
         run: |
           if [ -d campaign ]; then
             tar --exclude='campaign/*/.lock' -cz campaign | openssl enc -aes-256-cbc -pbkdf2 -salt \
@@ -173,7 +597,7 @@ jobs:
             mv "$ARCHIVE.part" "$ARCHIVE"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && steps.encrypt.outcome == 'success'
         with:
           name: ${{ env.ARTIFACT }}

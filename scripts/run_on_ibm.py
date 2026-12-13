@@ -86,6 +86,10 @@ Calibration = Callable[[datetime | None], Profile]
 Planner = Callable[[Profile, Sequence[int] | None], tuple[PlannedCircuit, ...]]
 
 
+class NotSubmitted(NoiseVaultError):
+    """The script stopped before IBM could accept a job, so no job exists."""
+
+
 @dataclass(frozen=True)
 class Batch:
     profile: Profile
@@ -262,14 +266,54 @@ def usage_seconds(
 
 
 def submit(backend: Any, batch: Batch) -> Any:
-    sampler = compat.ibm_sampler()(mode=backend, options=batch.options)
+    """Send the job to IBM. A definite refusal raises NotSubmitted. Any other failure passes
+    through unchanged, because IBM may have accepted the job."""
+    try:
+        sampler = compat.ibm_sampler()(mode=backend, options=batch.options)
+    except Exception as exc:
+        raise NotSubmitted(
+            f"could not set up the job ({_reason(exc)})",
+            hint="the script did not submit a job. Run the same command again",
+        ) from None
     try:
         return sampler.run(list(batch.circuits))
     except Exception as exc:
-        raise NoiseVaultError(
-            f"submitting the job failed ({_reason(exc)})",
-            hint="check your IBM Quantum account for a new job before you run the script again",
-        ) from None
+        if _refused(exc):
+            raise NotSubmitted(
+                f"IBM refused the job ({_reason(exc)})",
+                hint="the script did not submit a job. Run the same command again",
+            ) from None
+        raise
+
+
+def _refused(exc: BaseException) -> bool:
+    """True only when IBM refused the job before it could accept it: a check of the input, or an
+    HTTP 4xx answer other than 408 and 409. A timeout, a lost connection, a 5xx answer or a
+    local error is not a refusal, because IBM may have accepted the job."""
+    try:
+        from qiskit_ibm_runtime.api.exceptions import RequestsApiError
+        from qiskit_ibm_runtime.exceptions import (
+            IBMError,
+            IBMInputValueError,
+            IBMNotAuthorizedError,
+            RuntimeProgramNotFound,
+        )
+    except ImportError:
+        return False
+    seen: set[int] = set()
+    found: BaseException | None = exc
+    while found is not None and id(found) not in seen:
+        seen.add(id(found))
+        if isinstance(found, IBMInputValueError | IBMNotAuthorizedError | RuntimeProgramNotFound):
+            return True
+        if isinstance(found, RequestsApiError):
+            status = found.status_code
+            return isinstance(status, int) and 400 <= status < 500 and status not in (408, 409)
+        if not isinstance(found, IBMError):
+            return False
+        # qiskit-ibm-runtime raises its own error "from None" and keeps the HTTP error as context.
+        found = found.__cause__ or found.__context__
+    return False
 
 
 def collect(job: Any, submitted: Submitted) -> Ran:
@@ -430,20 +474,29 @@ def run(
         try:
             record = _create({pending: plan})[pending]
         except FileExistsError:
-            raise NoiseVaultError(
+            raise NotSubmitted(
                 f"{pending} exists, so the script did not submit a job",
                 hint=_new_name_hint(pending),
             ) from None
         except OSError as exc:
-            raise NoiseVaultError(
+            raise NotSubmitted(
                 f"could not save {pending} ({_reason(exc)})",
                 hint="run the same command again. The script did not submit a job",
             ) from None
         try:
             job = submit(backend, batch)
-        except BaseException:
-            record.drop()
+        except NotSubmitted:
+            with contextlib.suppress(OSError):
+                record.drop()
             raise
+        except BaseException as exc:
+            _unconfirmed(record, _reason(exc))
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            raise NoiseVaultError(
+                f"IBM did not confirm the job ({_reason(exc)}). IBM may have accepted it",
+                hint=_unresolved_hint(pending),
+            ) from None
         submitted = Submitted(job.job_id(), batch.profile, batch.planned, batch.options)
         job_line = _line({"job_id": submitted.job_id})
         kept = _beside(output, f".{submitted.job_id}.job.json")
@@ -596,6 +649,14 @@ def _resume(
         raise
 
 
+def _unconfirmed(record: Owned, reason: str) -> None:
+    """Keep the job file with its plan, and mark that IBM did not confirm the job."""
+    with contextlib.suppress(OSError):
+        record.append(_line({"unconfirmed": reason}))
+    with contextlib.suppress(OSError):
+        os.close(record.fd)
+
+
 def _save_elsewhere(problem: str, kept: Path, job_id: str, data: bytes) -> NoReturn:
     try:
         os.close(_create({kept: data})[kept].fd)
@@ -639,11 +700,12 @@ def _submitted(pending: Path, fd: int, job_id: str | None) -> tuple[bytes, Submi
             f" {named} in your IBM Quantum account. {_new_job(pending)}",
         ) from None
     if recorded is None and job_id is None:
-        raise NoiseVaultError(
-            f"{pending} has no job id",
-            hint="give --job-id the job id that the script printed or that your IBM Quantum account"
-            f" shows. {_new_job(pending)}",
-        )
+        if "unconfirmed" in data:
+            raise NoiseVaultError(
+                f"{pending} records a job that IBM did not confirm ({data['unconfirmed']})",
+                hint=_unresolved_hint(pending),
+            )
+        raise NoiseVaultError(f"{pending} has no job id", hint=_unresolved_hint(pending))
     if recorded is not None and job_id is not None and recorded != job_id:
         raise NoiseVaultError(
             f"{pending} records job {recorded}, not job {job_id}",
@@ -732,6 +794,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fail(exc.message, exc.hint)
     except KeyboardInterrupt:
         print("stopped", file=sys.stderr)
+        if not collect_only and pending.exists():
+            print(f"hint: {_unresolved_hint(pending)}", file=sys.stderr)
         return 130
     return 0 if measured is not None else 1
 
@@ -859,8 +923,15 @@ def _new_name_hint(pending: Path) -> str:
 
 def _new_job(pending: Path) -> str:
     return (
-        f"To submit a new job, delete {pending}. Then run the command without --collect and"
-        " --job-id"
+        f"Delete {pending} to submit a new job only when your IBM Quantum account shows that"
+        " the job has ended or does not exist"
+    )
+
+
+def _unresolved_hint(pending: Path) -> str:
+    return (
+        "look for the job in your IBM Quantum account and give its id with --job-id. The script"
+        f" submits nothing while {pending} exists. {_new_job(pending)}"
     )
 
 

@@ -165,8 +165,15 @@ def _hinted(err: str) -> list[str]:
 
 def _new_job(pending: Path) -> str:
     return (
-        f"To submit a new job, delete {pending}. Then run the command without --collect and"
-        " --job-id"
+        f"Delete {pending} to submit a new job only when your IBM Quantum account shows that"
+        " the job has ended or does not exist"
+    )
+
+
+def _unresolved_hint(pending: Path) -> str:
+    return (
+        "look for the job in your IBM Quantum account and give its id with --job-id. The script"
+        f" submits nothing while {pending} exists. {_new_job(pending)}"
     )
 
 
@@ -446,11 +453,11 @@ def test_a_job_file_that_appears_before_the_script_submits_is_kept_and_nothing_i
     assert pending.read_text() == "another run\n"
 
 
-def test_a_failed_submission_leaves_no_job_file(
+def test_a_refused_submission_leaves_no_job_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def refused(backend: Any, batch: Any) -> Any:
-        raise NoiseVaultError("submitting the job failed (403 Forbidden)")
+        raise script.NotSubmitted("IBM refused the job (403 Forbidden)")
 
     monkeypatch.setattr(script, "submit", refused)
     with pytest.raises(NoiseVaultError, match=re.escape("(403 Forbidden)")):
@@ -468,7 +475,7 @@ def test_a_job_file_that_another_run_changes_in_place_during_a_failed_submission
         inodes.append(pending.stat().st_ino)
         pending.write_text("another run\n")
         inodes.append(pending.stat().st_ino)
-        raise NoiseVaultError("submitting the job failed (403 Forbidden)")
+        raise script.NotSubmitted("IBM refused the job (403 Forbidden)")
 
     monkeypatch.setattr(script, "submit", another_run_writes_the_job_file_and_ibm_refuses)
     with pytest.raises(NoiseVaultError, match=re.escape("(403 Forbidden)")):
@@ -476,6 +483,167 @@ def test_a_job_file_that_another_run_changes_in_place_during_a_failed_submission
     assert len(set(inodes)) == 1
     assert list(tmp_path.iterdir()) == [pending]
     assert pending.read_text() == "another run\n"
+
+
+def _wrapped_http_error(status: int) -> BaseException:
+    """The error that qiskit-ibm-runtime raises for an HTTP error of ``sampler.run``."""
+    api = require("qiskit_ibm_runtime.api.exceptions")
+    runtime = require("qiskit_ibm_runtime.exceptions")
+    try:
+        try:
+            raise api.RequestsApiError(f"{status} error", status)
+        except api.RequestsApiError as exc:
+            raise runtime.IBMRuntimeError(f"Failed to run program: {exc}") from None
+    except runtime.IBMRuntimeError as wrapped:
+        return wrapped
+
+
+@pytest.mark.parametrize(
+    ("make", "refused"),
+    [
+        (lambda: _wrapped_http_error(400), True),
+        (lambda: _wrapped_http_error(403), True),
+        (lambda: _wrapped_http_error(429), True),
+        (lambda: _wrapped_http_error(408), False),
+        (lambda: _wrapped_http_error(409), False),
+        (lambda: _wrapped_http_error(500), False),
+        (lambda: _wrapped_http_error(-1), False),
+        (lambda: require("qiskit_ibm_runtime.exceptions").IBMInputValueError("bad pub"), True),
+        (lambda: require("qiskit_ibm_runtime.exceptions").IBMNotAuthorizedError("401"), True),
+        (lambda: TimeoutError("read timed out"), False),
+        (lambda: ConnectionResetError("reset by peer"), False),
+        (lambda: KeyboardInterrupt(), False),
+    ],
+    ids=[
+        "400",
+        "403",
+        "429",
+        "408",
+        "409",
+        "500",
+        "no-status",
+        "input",
+        "401",
+        "timeout",
+        "reset",
+        "interrupt",
+    ],
+)
+def test_only_a_definite_refusal_means_that_ibm_has_no_job(
+    make: Callable[[], BaseException], refused: bool
+) -> None:
+    assert script._refused(make()) is refused
+
+
+def _failing_sampler(monkeypatch: pytest.MonkeyPatch, error: BaseException) -> None:
+    """IBM accepts the job, and then ``error`` stops the reply."""
+    recording = compat.ibm_sampler()
+
+    class LostReply(recording):  # type: ignore[misc, valid-type]
+        def run(self, pubs: Any, **options: Any) -> Any:
+            super().run(pubs, **options)
+            raise error
+
+    monkeypatch.setattr(compat, "ibm_sampler", lambda: LostReply)
+
+
+def test_a_reply_lost_after_ibm_accepts_the_job_keeps_the_job_file_until_the_id_is_known(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submissions = _recording_sampler(monkeypatch)
+    _failing_sampler(monkeypatch, TimeoutError("read timed out"))
+    pending = tmp_path / "fez.job.json"
+    with pytest.raises(NoiseVaultError) as info, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _submitting(tmp_path, lambda prompt: True)()
+    assert (info.value.message, info.value.hint) == (
+        "IBM did not confirm the job (read timed out). IBM may have accepted it",
+        _unresolved_hint(pending),
+    )
+    assert len(submissions) == 1
+    plan_line, mark = pending.read_bytes().splitlines()
+    assert {"profile", "planned", "options"} <= json.loads(plan_line).keys()
+    assert json.loads(mark) == {"unconfirmed": "read timed out"}
+
+    with pytest.raises(NoiseVaultError) as again:
+        _submitting(tmp_path, lambda prompt: True)()
+    assert (again.value.message, again.value.hint) == (
+        f"{pending} records a job that IBM did not confirm (read timed out)",
+        _unresolved_hint(pending),
+    )
+    assert len(submissions) == 1
+
+    job = submissions[0].job
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        measured = script.run(
+            device="ibm_fez",
+            shots=SHOTS,
+            output=tmp_path / "fez.counts.json",
+            pending=pending,
+            calibration=lambda at: _fez_profile(),
+            open_backend=lambda fractional: _fez(),
+            open_job=lambda job_id: job,
+            confirm=None,
+            collect_only=True,
+            job_id=job.job_id(),
+        )
+    assert measured is not None
+    assert measured.execution.job_ids == (job.job_id(),)
+    assert not pending.exists()
+    assert len(submissions) == 1
+
+
+def test_an_interrupted_submission_keeps_the_job_file_and_names_the_next_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    submissions = _recording_sampler(monkeypatch)
+    _account(monkeypatch, _fractional_fez(), submissions)
+    _failing_sampler(monkeypatch, KeyboardInterrupt())
+    output = tmp_path / "fez.counts.json"
+    pending = tmp_path / "fez.job.json"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert script.main(["ibm_fez", "--yes", "-o", str(output)]) == 130
+    assert capsys.readouterr().err == f"stopped\nhint: {_unresolved_hint(pending)}\n"
+    assert len(submissions) == 1
+    assert json.loads(pending.read_bytes().splitlines()[-1]) == {"unconfirmed": "KeyboardInterrupt"}
+    assert sorted(tmp_path.glob("fez.*")) == [pending]
+
+
+def test_a_definite_refusal_leaves_no_job_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submissions = _recording_sampler(monkeypatch)
+    recording = compat.ibm_sampler()
+
+    class Refusing(recording):  # type: ignore[misc, valid-type]
+        def run(self, pubs: Any, **options: Any) -> Any:
+            raise _wrapped_http_error(400)
+
+    monkeypatch.setattr(compat, "ibm_sampler", lambda: Refusing)
+    with pytest.raises(script.NotSubmitted) as info:
+        _submitting(tmp_path, lambda prompt: True)()
+    assert info.value.message == "IBM refused the job (\"Failed to run program: '400 error'\")"
+    assert info.value.hint == "the script did not submit a job. Run the same command again"
+    assert submissions == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_failure_before_the_provider_call_leaves_no_job_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submissions = _recording_sampler(monkeypatch)
+
+    class Broken:
+        def __init__(self, **options: Any) -> None:
+            raise ValueError("unknown option")
+
+    monkeypatch.setattr(compat, "ibm_sampler", lambda: Broken)
+    with pytest.raises(script.NotSubmitted, match=re.escape("could not set up the job")):
+        _submitting(tmp_path, lambda prompt: True)()
+    assert submissions == []
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_the_counts_keep_circuit_qubit_0_first() -> None:
@@ -1713,9 +1881,9 @@ def test_a_disk_that_fills_when_the_job_is_submitted_keeps_the_job_for_the_next_
             False,
             [],
             "{pending} has no job id",
-            "give --job-id the job id that the script printed or that your IBM Quantum account"
-            " shows. To submit a new job, delete {pending}. Then run the command without --collect"
-            " and --job-id",
+            "look for the job in your IBM Quantum account and give its id with --job-id. The"
+            " script submits nothing while {pending} exists. Delete {pending} to submit a new job"
+            " only when your IBM Quantum account shows that the job has ended or does not exist",
         ),
         (
             True,

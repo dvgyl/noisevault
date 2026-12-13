@@ -27,6 +27,10 @@ Each week folder holds these files:
     best.usage.json         IBM's estimate of the QPU time of that job
     median.*                the same files for the median chain
 
+A usage file with no counts and no job file is a submission with no known outcome: IBM may have
+accepted the job. The script submits nothing more for that chain until ``--resolve`` records
+the outcome.
+
 The script needs an IBM Quantum account. Save the account with
 ``QiskitRuntimeService.save_account``, or put an API key in ``IBM_QUANTUM_TOKEN``.
 """
@@ -37,6 +41,7 @@ import argparse
 import functools
 import json
 import os
+import re
 import signal
 import socket
 import sys
@@ -75,6 +80,8 @@ CHAINS_FILE = "chains.json"
 LOCK = ".lock"
 UNKNOWN_USAGE_S = 10.0
 FINAL_STATES = frozenset({"DONE", "ERROR", "CANCELLED"})
+UNRESOLVED = "unresolved"
+NO_JOB = "none"
 
 
 @dataclass(frozen=True)
@@ -135,7 +142,7 @@ class Status:
     device: str
     week: str
     chain: str
-    state: str  # collected, submitted, done, error
+    state: str  # collected, submitted, done, unresolved, error
     detail: str = ""
 
 
@@ -147,21 +154,33 @@ class Campaign:
     shots: int = runner.DEFAULT_SHOTS
     wait: bool = True
     kinds: tuple[str, ...] = CHAINS
+    collect_only: bool = False
+    last_week: date | None = None
+    resolve: dict[str, str] = field(default_factory=dict)
     statuses: list[Status] = field(default_factory=list)
+    job_ids: dict[Path, str] = field(default_factory=dict)
 
     def run(self, devices: Sequence[str], today: date) -> list[Status]:
+        """Submit this week's jobs on ``devices``, then collect the jobs of every device folder.
+
+        A device folder that is not in ``devices`` is only collected, so a device that leaves the
+        campaign keeps its last jobs."""
+        submitting = not self.collect_only and not self._closed(today)
         locked: list[str] = []
         try:
-            for device in devices:
+            resolving = [key.split("/")[0] for key in self.resolve]
+            for device in dict.fromkeys([*devices, *self._devices_with_jobs(), *resolving]):
                 try:
                     _lock(self.root / device)
                 except NoiseVaultError as exc:
                     self.statuses.append(Status(device, "-", "-", "error", _message(exc)))
                     continue
                 locked.append(device)
+            self._resolve(locked)
             submitted: list[Path] = []
             for device in locked:
-                submitted += self._submit(device, today)
+                if submitting and device in devices:
+                    submitted += self._submit(device, today)
             for device in locked:
                 for job in self._pending(device):
                     if self.wait:
@@ -174,13 +193,65 @@ class Campaign:
                 _unlock(self.root / device)
         return self.statuses
 
+    def _closed(self, today: date) -> bool:
+        if self.last_week is None or _monday(today) <= _monday(self.last_week):
+            return False
+        _section(f"no new jobs after the week of {_monday(self.last_week)}. Collect only")
+        return True
+
+    def _devices_with_jobs(self) -> list[str]:
+        if not self.root.is_dir():
+            return []
+        return [
+            p.name
+            for p in sorted(self.root.iterdir())
+            if p.is_dir() and not p.name.startswith(".") and any(self._pending(p.name))
+        ]
+
+    def _resolve(self, locked: Sequence[str]) -> None:
+        """Record the outcome of each submission that ``resolve`` names: the id of the job that
+        IBM shows, or ``none`` when IBM shows no job. The owner reads it in the IBM account."""
+        for key, job_id in self.resolve.items():
+            device, week, kind = key.split("/")
+            folder = self.root / device / week
+            jobs = _job_files(folder, kind)
+            unknown = [job for job in jobs if _recorded_id(job) is None]
+            if device not in locked:
+                problem = "another run holds the lock of the device"
+            elif _counts(folder, kind).exists():
+                problem = "the chain has counts already"
+            elif not unknown and not _unresolved(folder, kind):
+                problem = "the chain has no submission with no known outcome"
+            elif job_id != NO_JOB:
+                if not unknown:
+                    problem = "the job file with the planned circuits is lost, so the campaign"
+                    problem += " cannot collect the job"
+                else:
+                    self.job_ids[unknown[0]] = job_id
+                    continue
+            elif len(unknown) < len(jobs):
+                problem = "a job file records a job id, so a job exists"
+            else:
+                for job in unknown:
+                    job.unlink()
+                _dispose(folder, kind, "no job in the IBM account")
+                continue
+            self.statuses.append(Status(device, week, kind, "error", f"cannot resolve: {problem}"))
+
     def _submit(self, device: str, today: date) -> list[Path]:
         folder = week_folder(self.root / device, today)
         missing = [kind for kind in self.kinds if not _counts(folder, kind).exists()]
         for kind in self.kinds:
             if kind not in missing:
                 self.statuses.append(Status(device, folder.name, kind, "done"))
-        todo = [kind for kind in missing if not _job_files(folder, kind)]
+        todo = []
+        for kind in missing:
+            if _job_files(folder, kind):
+                continue
+            if _unresolved(folder, kind):
+                self.statuses.append(Status(device, folder.name, kind, UNRESOLVED))
+                continue
+            todo.append(kind)
         if not todo:
             return []
         _section(f"{device}: plan the week of {folder.name}")
@@ -215,6 +286,10 @@ class Campaign:
                     keep_profile=True,
                     planner=week_suite(folder.name) if kind.endswith((DEEP, TRIAL)) else plan,
                 )
+            except runner.NotSubmitted as exc:
+                _dispose(folder, kind, exc.message)
+                self.statuses.append(Status(device, folder.name, kind, "error", _message(exc)))
+                continue
             except NoiseVaultError as exc:
                 self.statuses.append(Status(device, folder.name, kind, "error", _message(exc)))
                 continue
@@ -258,29 +333,35 @@ class Campaign:
     def _approve(self, folder: Path, kind: str, batch: runner.Batch) -> None:
         """Submit only a chain with no counts and no job, within the budget. Save the estimate,
         so that the budget of a later run counts the job until it has run."""
-        if _counts(folder, kind).exists() or _job_files(folder, kind):
+        if _counts(folder, kind).exists() or _job_files(folder, kind) or _unresolved(folder, kind):
             raise NoiseVaultError(
-                f"the {kind} chain of the week of {folder.name} has counts or a job already, so"
-                " the campaign did not submit another job"
+                f"the {kind} chain of the week of {folder.name} has counts, a job or a submission"
+                " with no known outcome already, so the campaign did not submit another job"
             )
         self.budget.approve(batch.usage_s, self._reserved_s())
         usage = {"usage_s": batch.usage_s}
         _write(_usage(folder, kind), (json.dumps(usage) + "\n").encode("utf-8"))
 
     def _reserved_s(self) -> float:
-        """The estimates of the jobs in the campaign folder that have not run yet. A job whose
-        status IBM does not give counts as not run."""
+        """The estimates of the jobs in the campaign folder that have not run yet, once for each
+        chain of each week. A job whose status IBM does not give counts as not run, and so does a
+        submission with no known outcome."""
+        chains = {
+            (path.parent, path.name.split(".")[0])
+            for pattern in ("*/*/*.job.json", "*/*/*.usage.json")
+            for path in self.root.glob(pattern)
+            if not path.name.startswith("._") and _is_week(path.parent)
+        }
         total = 0.0
-        for job in self.root.glob("*/*/*.job.json"):
-            if job.name.startswith("._") or not _is_week(job.parent):
+        for folder, kind in sorted(chains):
+            if _counts(folder, kind).exists():
                 continue
-            if self._finished(job):
+            jobs = _job_files(folder, kind)
+            if jobs and all(self._finished(job) for job in jobs):
                 continue
-            usage = _usage(job.parent, job.name.split(".")[0])
-            try:
-                total += float(json.loads(usage.read_text(encoding="utf-8"))["usage_s"])
-            except (OSError, ValueError, KeyError, TypeError):
-                total += UNKNOWN_USAGE_S
+            if not jobs and not _unresolved(folder, kind):
+                continue
+            total += _usage_s(folder, kind)
         return total
 
     def _finished(self, job: Path) -> bool:
@@ -315,6 +396,7 @@ class Campaign:
                 open_job=self.account.open_job,
                 confirm=None,
                 collect_only=True,
+                job_id=self.job_ids.get(job),
                 keep_profile=True,
             )
         except NoiseVaultError as exc:
@@ -566,6 +648,52 @@ def _usage(folder: Path, kind: str) -> Path:
     return folder / f"{kind}.usage.json"
 
 
+def _usage_record(folder: Path, kind: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(_usage(folder, kind).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _usage_s(folder: Path, kind: str) -> float:
+    try:
+        return float((_usage_record(folder, kind) or {})["usage_s"])
+    except (KeyError, TypeError, ValueError):
+        return UNKNOWN_USAGE_S
+
+
+def _unresolved(folder: Path, kind: str) -> bool:
+    """True for a submission with no known outcome: the campaign approved the job and saved its
+    usage, but there are no counts, no job file and no recorded outcome."""
+    if _counts(folder, kind).exists() or _job_files(folder, kind):
+        return False
+    record = _usage_record(folder, kind)
+    return record is not None and "disposition" not in record
+
+
+def _dispose(folder: Path, kind: str, reason: str) -> None:
+    """Record that no job exists for the usage file of a chain, so the chain can be submitted."""
+    record = _usage_record(folder, kind)
+    if record is None:
+        return
+    record["disposition"] = reason
+    _write(_usage(folder, kind), (json.dumps(record) + "\n").encode("utf-8"))
+
+
+def _recorded_id(job: Path) -> str | None:
+    try:
+        return runner._job_id_in(job.read_bytes().splitlines(keepends=True))
+    except OSError:
+        return None
+
+
+def _monday(day: date) -> date:
+    return date.fromordinal(day.toordinal() - day.weekday())
+
+
 def _is_week(path: Path) -> bool:
     if not path.is_dir():
         return False
@@ -637,6 +765,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         shots=args.shots,
         wait=not args.no_wait,
         kinds=TRIAL_CHAINS if args.trial else SUITE_CHAINS if args.suite else CHAINS,
+        collect_only=args.collect_only,
+        last_week=args.last_week,
+        resolve=dict(args.resolve),
     )
     signal.signal(signal.SIGTERM, _interrupt)
     try:
@@ -646,7 +777,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
     print()
     print(table(statuses))
-    return 1 if any(s.state == "error" for s in statuses) else 0
+    return 1 if any(s.state in ("error", UNRESOLVED) for s in statuses) else 0
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -699,7 +830,52 @@ def _parser() -> argparse.ArgumentParser:
         " The files are best-trial.* and median-trial.*. Use it to test a change of the"
         " circuits on a device before the weekly run",
     )
+    parser.add_argument(
+        "--collect-only",
+        action="store_true",
+        help="submit nothing. Collect the jobs of every device folder",
+    )
+    parser.add_argument(
+        "--last-week",
+        metavar="DATE",
+        type=date.fromisoformat,
+        help="submit nothing after the ISO week of DATE. Collection continues",
+    )
+    parser.add_argument(
+        "--resolve",
+        metavar="DEVICE/WEEK/CHAIN=JOB_ID",
+        type=_resolution,
+        action="append",
+        default=[],
+        help="record the outcome of a submission with no job id: the job id that your IBM Quantum"
+        f" account shows, which the campaign then collects, or {NO_JOB} when the account shows"
+        " no job",
+    )
     return parser
+
+
+def _resolution(text: str) -> tuple[str, str]:
+    key, _, job_id = text.partition("=")
+    parts = key.split("/")
+    kinds = (*CHAINS, *SUITE_CHAINS, *TRIAL_CHAINS)
+    named = len(parts) == 3 and re.fullmatch(r"[a-z][a-z0-9_]*", parts[0]) is not None
+    if not (
+        named
+        and parts[1] == _iso(parts[1])
+        and parts[2] in kinds
+        and job_id.strip() == job_id != ""
+    ):
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not DEVICE/WEEK/CHAIN=JOB_ID, such as ibm_fez/2026-12-07/best-deep=none"
+        )
+    return key, job_id
+
+
+def _iso(text: str) -> str | None:
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
 
 
 def _interrupt(signum: int, frame: Any) -> None:
