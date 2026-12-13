@@ -1303,9 +1303,13 @@ def collect(
     Each task id that the provider gives (the task object, the result metadata and the saved
     results file) must be the accepted task id. A task with another id gives no counts: its
     circuits are failed, its record keeps the response and the ids it returned, and
-    ``task_ids`` holds the returned id, so the counts file shows the mismatch.
+    ``task_ids`` holds the returned id, so the counts file shows the mismatch. A hardware task
+    with a result must return at least one id. A task that returns none is unidentified: it is
+    failed in the same way, and ``task_ids`` holds an empty id for it.
     """
     from braket.aws import AwsQuantumTask
+
+    hardware = all(isinstance(task, AwsQuantumTask) for task in tasks)
 
     known: dict[str, dict[str, Any]] = {
         task_id: dict(item) for task_id, item in (previous or {}).items()
@@ -1365,6 +1369,9 @@ def collect(
             task, result, None if record is None else record["provider_response"]
         )
         other = next((found for found in returned if found != task_id), None)
+        if hardware and not submitted.local and result is not None and not returned:
+            # No source names the task, so its measurements prove nothing of the accepted task.
+            other = ""
         fetched.append((task, task_id, names, result, state, other))
         if persist is not None and record is not None:
             if other is not None:
@@ -1383,7 +1390,11 @@ def collect(
     for task, task_id, names, result, state, other in fetched:
         if other is not None:
             # The provider names another task, so its measurements prove nothing of this task.
-            reason = f"the provider returned task {other}, not the accepted task"
+            reason = (
+                f"the provider returned task {other}, not the accepted task"
+                if other
+                else "the provider returned no task id"
+            )
             failed.extend({"circuit": name, "task": task_id, "reason": reason} for name in names)
             raw_results.append(
                 {
@@ -1471,7 +1482,6 @@ def collect(
     if not counts:
         reasons = "; ".join(f"{f['circuit']}: {f['reason']}" for f in failed)
         raise NoiseVaultError(f"no circuit gave counts ({reasons})")
-    hardware = all(isinstance(task, AwsQuantumTask) for task in tasks)
     # The earliest creation time bounds the start from below. With no creation time, the
     # earliest end time is the best bound that Braket gives.
     created = [_utc(t["created_at"]) for t in times if t["created_at"]]

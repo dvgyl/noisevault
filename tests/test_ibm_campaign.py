@@ -912,7 +912,41 @@ def test_the_budget_reserves_each_uncertain_job_once(tmp_path: Path) -> None:
         remaining_s=lambda: 600.0,
     )
     run = campaign.Campaign(root=tmp_path, account=account, budget=campaign.Budget(None, 0.0))
-    assert run._reserved_s() == 7.0 + 11.0 + campaign.UNKNOWN_USAGE_S
+    assert run._reserved_s() == 7.0 + 11.0 + 5.0 + campaign.UNKNOWN_USAGE_S
+
+
+def test_damaged_counts_and_unconfirmed_jobs_keep_their_local_reservation(tmp_path: Path) -> None:
+    fez = tmp_path / "ibm_fez" / "2026-12-14"
+    fez.mkdir(parents=True)
+    (fez / "best-deep.usage.json").write_text('{"usage_s": 14.0}\n')
+    (fez / "best-deep.counts.json").write_text(
+        COUNTS.replace("COUNTS", '{"not-bits": 1250}') + "\n"
+    )
+    (fez / "median-deep.usage.json").write_text('{"usage_s": 14.0}\n')
+    (fez / "median-deep.job.json").write_text('{"planned": [null]}\n{"job_id": "x"}\n')
+
+    class DoneJob:
+        def status(self) -> str:
+            return "DONE"
+
+    account = campaign.Account(
+        pull=lambda device, at: pytest.fail("pulled"),
+        open_backend=lambda device, fractional: pytest.fail("opened"),
+        open_job=lambda job_id: DoneJob(),
+        remaining_s=lambda: 600.0,
+    )
+    run = campaign.Campaign(root=tmp_path, account=account, budget=campaign.Budget(None, 0.0))
+    assert run._unknown() == [
+        ("ibm_fez", "2026-12-14", "best-deep"),
+        ("ibm_fez", "2026-12-14", "median-deep"),
+    ]
+    assert run._reserved_s() == 28.0
+
+    # Valid counts and a confirmed DONE job release their reservations.
+    (fez / "best-deep.counts.json").write_text(COUNTS.replace("COUNTS", '{"0000": 1250}') + "\n")
+    (fez / "median-deep.job.json").write_text(PLAN_LINE + '\n{"job_id": "x"}\n')
+    assert run._unknown() == []
+    assert run._reserved_s() == 0.0
 
 
 def test_a_device_that_leaves_the_campaign_keeps_its_last_jobs_and_gets_no_new_job(

@@ -16,11 +16,14 @@ from . import gates, metrics
 from .channels import gate_channels
 from .conversion import resolve_op
 from .counts import (
+    _flipped_partition_sha256,
+    circuit_counts_hash,
     counts_lineage,
     is_sha256,
     outcome_probabilities,
     program_hash,
     refuse_wide,
+    split_params,
 )
 from .errors import (
     CountsError,
@@ -267,18 +270,6 @@ class Comparison:
         names = {s.name for s in self.circuits}
         fitted = [c for c in self.counts.circuits if c.name in names]
         lineage = counts_lineage(self.counts)
-        # A selection of a split part keeps the split, so the fit records it in either case.
-        split = (
-            lineage is not None
-            and isinstance(lineage.get("split_id"), str)
-            and lineage.get("partition") in ("first", "second")
-        )
-        # The digest of the fitted split half lets a score check a complementary label.
-        split_counts = None
-        if split and lineage["op"] == "split":
-            split_counts = self.counts.sha256
-        elif split and is_sha256(lineage.get("split_counts_sha256")):
-            split_counts = lineage["split_counts_sha256"]
         block["fit"] = {
             "counts": self.counts.sha256,
             "source": self.counts.source,
@@ -290,11 +281,11 @@ class Comparison:
             "root_counts": (
                 self.counts.sha256 if lineage is None else lineage["root_counts_sha256"]
             ),
-            "split_id": lineage["split_id"] if split else None,
-            "split_partition": lineage["partition"] if split else None,
-            "split_counts": split_counts,
+            **_split_record(self.counts, lineage),
             "fit_circuits": [c.name for c in fitted],
             "fit_programs": [program_hash(c) for c in fitted],
+            "fit_shots": [c.shots for c in fitted],
+            "fit_counts_hashes": [circuit_counts_hash(c) for c in fitted],
         }
         return base.model_copy(update={"unmodeled_error": block})
 
@@ -728,6 +719,31 @@ def compare(
         held_out_overlap=held_overlap,
         held_out_too_wide=too_wide,
     )
+
+
+def _split_record(counts: MeasuredCounts, lineage: dict[str, Any] | None) -> dict[str, Any]:
+    """The split fields of a fit on ``counts``: the split, the fitted part, the digest of the
+    fitted split half and the digest of that half with the other partition label.
+
+    A split half or a selection of one gives them only when its split parameters give its
+    ``split_id`` and both digests are valid and different. Otherwise the fit records no split,
+    so a score withholds the test on every fitted program.
+    """
+    if lineage is None or split_params(lineage) is None:
+        return {}
+    if lineage["op"] == "split":
+        half, other = counts.sha256, _flipped_partition_sha256(counts)
+    else:
+        half = lineage.get("split_counts_sha256")
+        other = lineage.get("split_other_partition_sha256")
+    if not (is_sha256(half) and is_sha256(other) and half != other):
+        return {}
+    return {
+        "split_id": lineage["split_id"],
+        "split_partition": lineage["partition"],
+        "split_counts": half,
+        "split_other_counts": other,
+    }
 
 
 def _without_lineage(counts: MeasuredCounts) -> MeasuredCounts:

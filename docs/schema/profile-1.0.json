@@ -265,7 +265,7 @@
     },
     "CountsFit": {
       "additionalProperties": false,
-      "description": "The counts that the fit used. The first seven fields are required, ``p_value`` included.\n\nThe optional fields record the lineage of the fitted shots: the root counts, the split and\nits part, and the name and physical program hash of each fitted circuit. A file leaves out\nan optional field that is None.",
+      "description": "The counts that the fit used. The first seven fields are required, ``p_value`` included.\n\nThe optional fields record the lineage of the fitted shots: the root counts, the split, its\npart, the ``sha256`` of that split half and of that half with the other partition label, and\nthe name, physical program hash, shots and histogram hash of each fitted circuit. A file\nleaves out an optional field that is None.",
       "properties": {
         "counts": {
           "pattern": "^sha256:[0-9a-f]{64}$",
@@ -359,6 +359,32 @@
           "default": null,
           "title": "Split Partition"
         },
+        "split_counts": {
+          "anyOf": [
+            {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Split Counts"
+        },
+        "split_other_counts": {
+          "anyOf": [
+            {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Split Other Counts"
+        },
         "fit_circuits": {
           "anyOf": [
             {
@@ -391,6 +417,40 @@
           ],
           "default": null,
           "title": "Fit Programs"
+        },
+        "fit_shots": {
+          "anyOf": [
+            {
+              "items": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fit Shots"
+        },
+        "fit_counts_hashes": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fit Counts Hashes"
         }
       },
       "required": [

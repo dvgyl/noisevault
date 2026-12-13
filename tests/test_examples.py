@@ -438,6 +438,57 @@ def test_the_drift_recipe_shows_the_labels_nv_diff_prints() -> None:
     assert len(medians) == len(METRICS) and qubits
 
 
+_JSON_TYPES = {
+    "string": str,
+    "integer": int,
+    "number": (int, float),
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+    "null": type(None),
+}
+
+
+def _schema_accepts(schema: dict[str, Any], value: Any) -> bool:
+    """True when ``value`` has a type, pattern, value, range and items that ``schema`` allows."""
+    if "anyOf" in schema:
+        return any(_schema_accepts(option, value) for option in schema["anyOf"])
+    kind = schema.get("type")
+    if kind is not None:
+        if isinstance(value, bool) and kind in ("integer", "number"):
+            return False
+        if not isinstance(value, _JSON_TYPES[kind]):
+            return False
+    if "pattern" in schema and not re.search(schema["pattern"], value):
+        return False
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    if "minimum" in schema and value < schema["minimum"]:
+        return False
+    if "maximum" in schema and value > schema["maximum"]:
+        return False
+    if kind == "array":
+        if len(value) < schema.get("minItems", 0):
+            return False
+        return all(_schema_accepts(schema.get("items", {}), item) for item in value)
+    return True
+
+
+def test_the_published_schema_declares_every_field_of_a_saved_split_fit() -> None:
+    root = load_counts(EXAMPLES / "kingston-suite-simulated.counts.json")
+    first, _ = root.split(0.5, seed=3)
+    kingston = nv.load("ibm_kingston@2026-04-15")
+    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+    fit_schema = schema["$defs"]["CountsFit"]
+    for part in (first, first.select(["readout", "readout_1", "deep_d24_s0"])):
+        fit = kingston.compare(part).fitted_profile().to_dict()["unmodeled_error"]["fit"]
+        assert {"split_counts", "split_other_counts", "fit_shots", "fit_counts_hashes"} <= set(fit)
+        assert set(fit) <= set(fit_schema["properties"])
+        assert set(fit_schema["required"]) <= set(fit)
+        for key, value in fit.items():
+            assert _schema_accepts(fit_schema["properties"][key], value), (key, value)
+
+
 def test_schema_file_is_current() -> None:
     expected = json.dumps(nv.json_schema(), indent=2) + "\n"
     assert SCHEMA.read_text(encoding="utf-8") == expected, (

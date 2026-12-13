@@ -3301,3 +3301,94 @@ def test_an_invalid_attempt_id_or_manifest_hash_never_changes_the_attempt_record
     assert garnet.output.with_name("dev.attempt.json").read_bytes() == before
     assert garnet.pending.exists()
     assert "to verify against the attempt record" in capsys.readouterr().err
+
+
+# Round 5: a hardware task must return its task id ----------------------------------------------
+
+
+class _WithoutId:
+    """An object that hides the ``id`` of ``inner`` and gives every other attribute of it."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "id":
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+
+class _Unnamed:
+    """A task result whose metadata names no task."""
+
+    def __init__(self, result: Any) -> None:
+        self._result = result
+        self.task_metadata = _WithoutId(result.task_metadata)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._result, name)
+
+
+class _Provider:
+    """A task that the collection takes for an ``AwsQuantumTask`` when the test says so.
+
+    ``named=False`` gives a task whose task object and result metadata name no task.
+    """
+
+    def __init__(self, task: Any, *, named: bool) -> None:
+        self._task = task
+        self._named = named
+        if named:
+            self.id = task.id
+
+    def result(self) -> Any:
+        result = self._task.result()
+        return result if self._named else _Unnamed(result)
+
+    def state(self) -> str:
+        return str(self._task.state())
+
+
+@pytest.mark.parametrize("hardware", [True, False], ids=["hardware", "local"])
+def test_a_hardware_task_that_returns_no_task_id_gives_no_counts_and_blocks_the_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hardware: bool
+) -> None:
+    run = _run(tmp_path, FORTE)
+    _submitted_and_stopped(run, monkeypatch, shots=100)
+    order = list(run.hardware.tasks)
+    second = order[1]
+    for task_id in order:
+        run.hardware.tasks[task_id] = _Provider(
+            run.hardware.tasks[task_id], named=task_id != second
+        )
+    if hardware:
+        import braket.aws
+
+        monkeypatch.setattr(braket.aws, "AwsQuantumTask", _Provider)
+    measured = run(shots=100)
+    options = measured.execution.options
+    raw = _raw_tasks(run)
+    if not hardware:
+        # A task of a simulator needs no provider id, so its counts stay.
+        assert "mirror" in [c.name for c in measured.circuits]
+        assert list(measured.execution.job_ids) == order
+        assert all("returned_task_ids" not in t for t in raw)
+        return
+    assert measured.source == "hardware"
+    assert "mirror" not in [c.name for c in measured.circuits]
+    (failed,) = options["failed"]
+    assert failed == {
+        "circuit": "mirror",
+        "task": second,
+        "reason": "the provider returned no task id",
+    }
+    assert second not in measured.execution.job_ids
+    assert list(measured.execution.job_ids) == [order[0], "", *order[2:]]
+    assert options["completion"] == "partial"
+    assert "returned task ids do not match" in options["unconfirmed"]
+    # The record of the task keeps its response and says that it returned no id.
+    assert raw[1]["task"] == second and raw[1]["returned_task_ids"] == []
+    assert "provider_response" in raw[1]
+    assert all("returned_task_ids" not in t for i, t in enumerate(raw) if i != 1)
+    qual = qualify_run(measured, factors_identified=True)
+    assert qual.interval_eligible is False

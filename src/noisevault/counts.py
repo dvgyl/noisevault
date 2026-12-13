@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 import numpy as np
 from pydantic import (
@@ -578,22 +578,28 @@ class MeasuredCounts(_Model):
             "selected_circuits": [c.name for c in chosen],
         }
         parent = counts_lineage(self)
-        if (
-            parent is not None
-            and isinstance(parent.get("split_id"), str)
-            and parent.get("partition") in ("first", "second")
-        ):
-            lineage["split_id"] = parent["split_id"]
-            lineage["partition"] = parent["partition"]
-            # A selection keeps the digest of its split half at every depth, so a score can
-            # check that a complementary label belongs to the other half of the fitted split.
-            if parent.get("op") == "split":
-                lineage["split_counts_sha256"] = self.sha256
-                lineage["split_other_partition_sha256"] = _flipped_partition_sha256(self)
-            elif parent.get("op") == "select":
-                for key in ("split_counts_sha256", "split_other_partition_sha256"):
-                    if isinstance(parent.get(key), str):
-                        lineage[key] = parent[key]
+        params = None if parent is None else split_params(parent)
+        if params is not None:
+            # A selection of a split half keeps the split parameters, so a score can recompute
+            # the split_id, and the digests of the half, so a score can compare them with the fit.
+            if parent["op"] == "split":
+                half, other = self.sha256, _flipped_partition_sha256(self)
+            else:
+                half = parent.get("split_counts_sha256")
+                other = parent.get("split_other_partition_sha256")
+            if is_sha256(half) and is_sha256(other) and half != other:
+                lineage.update(
+                    {
+                        "split_id": parent["split_id"],
+                        "partition": parent["partition"],
+                        "split_parent_sha256": params.parent,
+                        "split_fraction": params.fraction,
+                        "split_seed": params.seed,
+                        "split_algorithm": params.algorithm,
+                        "split_counts_sha256": half,
+                        "split_other_partition_sha256": other,
+                    }
+                )
         return self._derived([c.model_dump(mode="json") for c in chosen], lineage)
 
     def split(self, fraction: float, seed: int) -> tuple[MeasuredCounts, MeasuredCounts]:
@@ -704,6 +710,61 @@ def program_hash(circuit: PlannedCircuit) -> str:
             "ops": ops,
         }
     )
+
+
+class SplitParams(NamedTuple):
+    """The parameters of :meth:`MeasuredCounts.split` that give a ``split_id``."""
+
+    parent: str
+    fraction: float
+    seed: int
+    algorithm: str
+
+
+def split_params(lineage: Mapping[str, Any]) -> SplitParams | None:
+    """The split parameters that a split half or a selection of one records, or None.
+
+    A split half records them as ``parent_counts_sha256``, ``fraction``, ``seed`` and
+    ``algorithm``. A selection records them as ``split_parent_sha256``, ``split_fraction``,
+    ``split_seed`` and ``split_algorithm``. None when a parameter is missing or has the wrong
+    type, when ``partition`` is not "first" or "second", or when ``split_id`` is not the
+    ``split_id`` of these parameters.
+    """
+    op = lineage.get("op")
+    if op == "split":
+        keys = ("parent_counts_sha256", "fraction", "seed", "algorithm")
+    elif op == "select":
+        keys = ("split_parent_sha256", "split_fraction", "split_seed", "split_algorithm")
+    else:
+        return None
+    parent, fraction, seed, algorithm = (lineage.get(k) for k in keys)
+    if not (
+        is_sha256(parent)
+        and isinstance(fraction, int | float)
+        and not isinstance(fraction, bool)
+        and 0 < float(fraction) < 1
+        and type(seed) is int
+        and isinstance(algorithm, str)
+        and algorithm
+        and isinstance(lineage.get("partition"), str)
+        and lineage["partition"] in ("first", "second")
+    ):
+        return None
+    params = SplitParams(parent, float(fraction), seed, algorithm)
+    if lineage.get("split_id") != "sha256:" + _sha256(list(params)):
+        return None
+    return params
+
+
+def circuit_counts_hash(circuit: MeasuredCircuit) -> str:
+    """``sha256:`` and the hex SHA-256 of the name, program, shots and histogram of
+    ``circuit``. Two circuits with the same value hold the same measurements."""
+    return _counts_digest(circuit.name, program_hash(circuit), circuit.shots, circuit.counts)
+
+
+def _counts_digest(name: str, program: str, shots: int, counts: Mapping[str, int]) -> str:
+    """The value of :func:`circuit_counts_hash` for a circuit with these fields."""
+    return "sha256:" + _sha256([name, program, shots, sorted(counts.items())])
 
 
 def _flipped_partition_sha256(counts: MeasuredCounts) -> str:

@@ -425,7 +425,7 @@ class Campaign:
         }
         total = 0.0
         for folder, kind in sorted(chains):
-            if _counts(folder, kind).exists():
+            if _valid_counts(_counts(folder, kind)):
                 continue
             jobs = _job_files(folder, kind)
             if jobs and all(self._finished(job) for job in jobs):
@@ -437,7 +437,7 @@ class Campaign:
 
     def _finished(self, job: Path) -> bool:
         try:
-            job_id = runner._job_id_in(job.read_bytes().splitlines(keepends=True))
+            job_id = _confirmed_id(job)
             if job_id is None:
                 return False
             status = self.account.open_job(job_id).status()

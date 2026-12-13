@@ -21,15 +21,17 @@ import numpy as np
 
 from .compare import _duration, _wrap
 from .counts import (
+    _counts_digest,
     _flipped_partition_sha256,
     counts_lineage,
     is_sha256,
     outcome_probabilities,
     program_hash,
     refuse_wide,
+    split_params,
 )
 from .errors import CountsError, NoiseVaultError, did_you_mean, joined, plural, qubit_loci
-from .profile import _sha256, iso_z, ref_on_day
+from .profile import iso_z, ref_on_day
 from .qualification import (
     ClassBAttestation,
     EvidenceClass,
@@ -495,7 +497,11 @@ def training_overlap(
         )
     if _fit_contradicts(fit, counts, lineage):
         return "reused"
-    if not same_counts and lineage is not None and _split_separation_verified(fit, counts, lineage):
+    if (
+        not same_counts
+        and lineage is not None
+        and _split_separation_verified(fit, counts, lineage, chosen)
+    ):
         return None
     return "reused" if shares_program or reuses_name else None
 
@@ -571,60 +577,77 @@ def _fit_contradicts(
 
 
 def _split_separation_verified(
-    fit: CountsFit, counts: MeasuredCounts, lineage: dict[str, Any]
+    fit: CountsFit,
+    counts: MeasuredCounts,
+    lineage: dict[str, Any],
+    chosen: Sequence[MeasuredCircuit],
 ) -> bool:
-    """True only when the lineage shows that ``counts`` come from the other half of the fitted
-    split. A missing or contradicting record gives False, so overlapping programs stay "reused".
+    """True only when the records show that the scored ``chosen`` circuits of ``counts`` come
+    from the other half of the fitted split. A missing or contradicting record gives False, so
+    overlapping programs stay "reused".
 
-    The fit and the counts must record the same ``split_id``, complementary partitions, and
-    different split halves. A split half must give the ``split_id`` of its own split
-    parameters. A selection carries the digest of its split half and the digest of that half
-    with the other partition label. A changed label on the fitted half, or on any selection of
-    it at any depth, leaves one of these digests equal to the fitted split half.
+    The counts must record split parameters that give their ``split_id``, the ``split_id`` of
+    the fit, the other partition and another split parent. A split half must differ from the
+    fitted half, also with the other partition label. A selection carries the digest of its
+    split half and of that half with the other partition label, and neither digest can be a
+    digest of the fitted half. Each scored circuit with a fitted name or program must have
+    another histogram than the fitted circuit, and the shots that the split gives the other
+    half.
     """
+    params = split_params(lineage)
     if (
-        fit.split_id is None
-        or fit.split_counts is None
+        params is None
+        or fit.split_id is None
         or lineage.get("split_id") != fit.split_id
-        or {fit.split_partition, lineage.get("partition")} != {"first", "second"}
+        or {fit.split_partition, lineage["partition"]} != {"first", "second"}
+        or fit.split_counts is None
+        or fit.split_other_counts is None
+        or fit.fit_circuits is None
+        or fit.fit_programs is None
+        or fit.fit_shots is None
+        or fit.fit_counts_hashes is None
     ):
         return False
-    fitted = (fit.counts, fit.split_counts)
-    if lineage.get("parent_counts_sha256") in fitted:
+    fitted = (fit.counts, fit.split_counts, fit.split_other_counts)
+    if params.parent in fitted or lineage.get("parent_counts_sha256") in fitted:
         return False
-    if lineage.get("op") == "split":
-        keys = ("parent_counts_sha256", "fraction", "seed", "algorithm")
-        if not all(k in lineage for k in keys):
+    if lineage["op"] == "split":
+        if counts.sha256 in fitted or _flipped_partition_sha256(counts) in fitted:
             return False
-        try:
-            expected = "sha256:" + _sha256(
-                [
-                    lineage["parent_counts_sha256"],
-                    float(lineage["fraction"]),
-                    lineage["seed"],
-                    lineage["algorithm"],
-                ]
-            )
-        except (TypeError, ValueError):
+    else:
+        half = lineage.get("split_counts_sha256")
+        other = lineage.get("split_other_partition_sha256")
+        if not (is_sha256(half) and is_sha256(other) and half != other):
             return False
-        return (
-            lineage["split_id"] == expected
-            and counts.sha256 != fit.split_counts
-            and _flipped_partition_sha256(counts) not in fitted
-        )
-    if lineage.get("op") == "select":
-        half, other = (
-            lineage.get("split_counts_sha256"),
-            lineage.get("split_other_partition_sha256"),
-        )
-        return (
-            is_sha256(half)
-            and is_sha256(other)
-            and half != other
-            and fit.split_counts not in (half, other)
-            and _flipped_partition_sha256(counts) != fit.counts
-        )
-    return False
+        if fit.split_counts in (half, other) or fit.split_other_counts in (half, other):
+            return False
+        if _flipped_partition_sha256(counts) == fit.counts:
+            return False
+    return all(_complements_the_fit(fit, c, params.fraction) for c in chosen)
+
+
+def _complements_the_fit(fit: CountsFit, circuit: MeasuredCircuit, fraction: float) -> bool:
+    """True when ``circuit`` can hold the other split half of each fitted circuit with its name
+    or, without a fitted name, its program.
+
+    Such a fitted circuit must have another histogram, and the two shot counts must be the two
+    parts that :meth:`MeasuredCounts.split` gives at ``fraction``. A circuit with no fitted
+    name or program gives True.
+    """
+    names, programs = fit.fit_circuits or (), fit.fit_programs or ()
+    program = program_hash(circuit)
+    by_name = [i for i, name in enumerate(names) if name == circuit.name]
+    by_program = [i for i, prog in enumerate(programs) if prog == program]
+    for i in {*by_name, *by_program}:
+        copied = _counts_digest(names[i], programs[i], circuit.shots, circuit.counts)
+        if copied == fit.fit_counts_hashes[i]:
+            return False
+    for i in by_name or by_program:
+        total = fit.fit_shots[i] + circuit.shots
+        first = fit.fit_shots[i] if fit.split_partition == "first" else circuit.shots
+        if not (0 < first < total and round(fraction * total) == first):
+            return False
+    return True
 
 
 def overlap_note(overlap: TrainingOverlap | None) -> str | None:

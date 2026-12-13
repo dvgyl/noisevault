@@ -134,7 +134,7 @@ COLUMNS = (
     "Fit",
     "Status",
 )
-_SAFE_DIGEST = re.compile(r"^(?:sha256:)?[0-9a-f]{12,64}$")
+_SAFE_DIGEST = re.compile(r"^(?:sha256:)?([0-9a-f]{64})$")
 _ATTEMPT_ID = re.compile(r"^att_[0-9a-f]{16}$")
 
 
@@ -147,6 +147,25 @@ def counts_files(folder: Path) -> list[Path]:
 def attempt_files(folder: Path) -> list[Path]:
     """The attempt record files in ``folder``, by name. Skips AppleDouble files."""
     return sorted(p for p in folder.glob("*.attempt.json") if not p.name.startswith("._"))
+
+
+def _read_json(path: Path, what: str) -> Any:
+    """The JSON of ``path``. A file that is not JSON, or that names one key twice in one object,
+    is an error, so a second value of a key never hides the first one."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+    except (OSError, ValueError) as exc:
+        raise NoiseVaultError(f"could not read {what} from {path} ({exc})") from None
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """One JSON object, or ValueError when the object names one key twice."""
+    found: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError(f"the key {key!r} occurs twice in one object")
+        found[key] = value
+    return found
 
 
 def profile_for(path: Path, counts: MeasuredCounts) -> Profile:
@@ -478,9 +497,7 @@ def build(
     present = folder is not None and folder.is_dir()
     paths = counts_files(folder) if present else []
     disk_attempts = (
-        [json.loads(p.read_text(encoding="utf-8")) for p in attempt_files(folder)]
-        if present
-        else []
+        [_read_json(p, "an attempt record") for p in attempt_files(folder)] if present else []
     )
     # Every original copy of every attempt record stays a source of permissions and links. A
     # merge keeps only one counts digest of copies that disagree, so it is for display only.
@@ -578,11 +595,13 @@ def build(
 
     # Every record of one run keeps the most restrictive permission of every copy and attempt,
     # so a saved early row never outlives a later restriction of the same run. Lineage records
-    # link the counts that ``select`` or ``split`` made to their root.
-    lineage = [{"counts": sha, "run_counts": roots[sha]} for sha in sorted(loaded)]
+    # link the counts that ``select`` or ``split`` made to their root, with the permission and
+    # the unique attempt id that each counts file records.
+    lineage = [_counts_link(sha, roots[sha], loaded[sha]) for sha in sorted(loaded)]
     sources = [*raw_attempts, *lineage]
     links = [_run_record(r, origin) for r, origin in zip(rows, origins, strict=True)]
-    reconciled = reconcile_publication([*links, *(dict(r) for r in early_rows)], sources)
+    saved = [_with_digests(r) for r in early_rows]
+    reconciled = reconcile_publication([*links, *saved], sources)
     for r, found_row in zip(rows, reconciled, strict=False):
         if found_row.get("publication_permitted") is not None:
             r["publication_permitted"] = found_row["publication_permitted"]
@@ -602,6 +621,33 @@ def build(
     if early_list:
         table["early_rows"] = early_list
     return table
+
+
+def _counts_link(sha: str, root: str, counts: MeasuredCounts) -> dict[str, Any]:
+    """The record that links one loaded counts file to its root counts.
+
+    It holds the publication permission and the unique attempt id that the counts record, so a
+    restriction in counts that ``select`` or ``split`` made also restricts its run.
+    """
+    options = counts.execution.options
+    link: dict[str, Any] = {"counts": sha, "run_counts": root}
+    if options.get("publication_permitted") is not None:
+        link["publication_permitted"] = options["publication_permitted"]
+    unique = _unique_attempt_id(options)
+    if unique is not None:
+        link["attempt_id"] = unique
+    return link
+
+
+def _with_digests(r: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of a saved row in which each counts digest has the form ``sha256:`` and 64
+    lowercase hex digits."""
+    copy = dict(r)
+    for key in ("counts", "run_counts"):
+        digest = _digest(copy.get(key))
+        if digest is not None:
+            copy[key] = digest
+    return copy
 
 
 def _run_record(row: Mapping[str, Any], origin: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -628,21 +674,22 @@ def _without_saved(
 ) -> list[dict[str, Any]]:
     """The rows that no saved early row already holds, so each attempt counts once.
 
-    A saved early row holds a row of its run unless both name different unique attempt ids. So
-    a second attempt that claims the same counts stays in the inventory. A counts row whose
-    counts a saved row of another attempt holds gives way to an attempt row of its own attempt.
+    A saved early row with a unique attempt id holds the rows of that id, and the rows of its run
+    without a unique id. A saved early row without a unique id holds at most one row of its run,
+    so each other known attempt of the run stays in the inventory. A counts row whose counts a
+    saved row of another attempt holds gives way to an attempt row of its own attempt.
     """
     groups = run_groups([*links, *saved, *sources])
     by_group: dict[int, list[Mapping[str, Any]]] = {}
     for group, early in zip(groups[len(rows) :], saved, strict=False):
         by_group.setdefault(group, []).append(early)
+    held = _held_rows(rows, groups, by_group)
     saved_keys = {_row_key(r) for r in saved}
     kept: list[dict[str, Any]] = []
-    for r, origin, group in zip(rows, origins, groups, strict=False):
-        own = _unique_attempt_id(r)
-        holders = by_group.get(group, [])
-        if any(own is None or _unique_attempt_id(e) in (None, own) for e in holders):
+    for index, (r, origin, group) in enumerate(zip(rows, origins, groups, strict=False)):
+        if index in held:
             continue
+        holders = by_group.get(group, [])
         digest = _digest(r.get("run_counts"))
         if digest is not None and any(_digest(e.get("run_counts")) == digest for e in holders):
             if origin is not None:
@@ -654,6 +701,47 @@ def _without_saved(
         if _row_key(r) not in saved_keys:
             kept.append(r)
     return kept
+
+
+def _held_rows(
+    rows: Sequence[Mapping[str, Any]],
+    groups: Sequence[int],
+    by_group: Mapping[int, Sequence[Mapping[str, Any]]],
+) -> set[int]:
+    """The index of each row that a saved early row of its run holds.
+
+    A saved row with a unique attempt id holds each row of that id. When the run has such a saved
+    row, it also holds each row without a unique id. Each saved row without a unique id holds
+    one other row. It takes a row without a unique id first, then a row of its own counts, in
+    an order that does not depend on the input order.
+    """
+    held: set[int] = set()
+    for group, holders in by_group.items():
+        named = {_unique_attempt_id(e) for e in holders} - {None}
+        anonymous = [e for e in holders if _unique_attempt_id(e) is None]
+        free: list[int] = []
+        for index, (r, own_group) in enumerate(zip(rows, groups, strict=False)):
+            if own_group != group:
+                continue
+            own = _unique_attempt_id(r)
+            if own in named or (own is None and named):
+                held.add(index)
+            else:
+                free.append(index)
+        digests = {_digest(e.get("run_counts")) for e in anonymous} - {None}
+        ranked = sorted(
+            [
+                (
+                    _unique_attempt_id(rows[index]) is not None,
+                    _digest(rows[index].get("run_counts")) not in digests,
+                    _canonical(rows[index]),
+                    index,
+                )
+                for index in free
+            ]
+        )
+        held.update(item[-1] for item in ranked[: len(anonymous)])
+    return held
 
 
 def _unique_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -787,7 +875,8 @@ def _series_locked(counts: MeasuredCounts, attempt: Mapping[str, Any] | None = N
     and the permutation and its inverse are the ones that the order seed gives. The recorded
     ``planned_circuits`` hold exactly the logical circuits, in the order of submission that the
     permutation gives. Counts of only some planned circuits stay a partial run. An ``attempt``
-    must record the same series.
+    must record the same series, and any ``planned_circuits`` that it records must be in the
+    same order.
     """
     options = counts.execution.options
     series = options.get("series")
@@ -838,12 +927,17 @@ def _series_locked(counts: MeasuredCounts, attempt: Mapping[str, Any] | None = N
     if list(permutation) != list(expected) or list(inverse) != list(expected_inverse):
         return False
     # The submitted plan holds exactly the logical circuits, in the order of the permutation.
-    if _planned_names(options.get("planned_circuits")) != [logical[i] for i in permutation]:
+    expected_plan = [logical[i] for i in permutation]
+    if _planned_names(options.get("planned_circuits")) != expected_plan:
         return False
 
     if attempt is not None:
         recorded = attempt.get("series")
         if not isinstance(recorded, Mapping) or series_conflict(series, recorded):
+            return False
+        # The plan that the attempt records must be the same order of submission.
+        plan = attempt.get("planned_circuits")
+        if plan is not None and _planned_names(plan) != expected_plan:
             return False
     return True
 
@@ -870,9 +964,11 @@ def _legacy_planned(attempt: Mapping[str, Any]) -> list[str] | None:
 
 
 def _digest(value: Any) -> str | None:
-    if isinstance(value, str) and _SAFE_DIGEST.fullmatch(value):
-        return value if value.startswith("sha256:") else f"sha256:{value}"
-    return None
+    """``sha256:`` and 64 lowercase hex digits, or None when ``value`` is no SHA-256 digest."""
+    if not isinstance(value, str):
+        return None
+    found = _SAFE_DIGEST.fullmatch(value.strip().lower())
+    return None if found is None else f"sha256:{found.group(1)}"
 
 
 def _attempt_counts(attempt: Mapping[str, Any]) -> str | None:
@@ -945,6 +1041,13 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
         if len({item.get(key) is True for item in group}) > 1:
             _flag(base, "contradictory_attempt")
     if _series_differ(group):
+        _flag(base, "contradictory_attempt")
+    plans = {
+        _canonical(_planned_names(item["planned_circuits"]))
+        for item in group
+        if item.get("planned_circuits") is not None
+    }
+    if len(plans) > 1:
         _flag(base, "contradictory_attempt")
     role, _ = _resolve_role(*(item.get("scheduled_role") for item in group))
     if any(item.get("scheduled_role") is not None for item in group):
@@ -1269,10 +1372,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def load_early_rows(path: Path) -> list[dict[str, Any]]:
     """The early rows of ``path``: a list of rows, or a table JSON with an ``early_rows`` key."""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise NoiseVaultError(f"could not read early rows from {path} ({exc})") from None
+    data = _read_json(path, "early rows")
     rows = data.get("early_rows", []) if isinstance(data, dict) else data
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
         raise NoiseVaultError(
@@ -1330,9 +1430,11 @@ def _rounded(value: float | None) -> float | None:
 
 
 def _row_key(r: Mapping[str, Any]) -> tuple[Any, ...]:
+    """The key of the run of a row: its counts digest in one form, its attempt id, or its
+    device, date and run time."""
     digest = r.get("run_counts") or r.get("counts") or r.get("attempt_id")
     if digest:
-        return ("id", digest)
+        return ("id", _digest(digest) or digest)
     return ("meta", r.get("device"), r.get("date"), r.get("run_at"))
 
 

@@ -1215,3 +1215,122 @@ def _recording(collect: Any, saved: list[bytes]) -> Any:
         return collect(tasks, submitted, keep, previous)
 
     return wrapped
+
+
+# Round 5: a restriction in selected counts, an unidentified task and the attempt's plan -------
+
+
+def test_a_hardware_task_that_returns_no_task_id_gives_no_credit(
+    plan: Plan, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = _ProviderTask.__init__
+
+    def unnamed(self: _ProviderTask, task_id: str, result: Any, response: dict[str, Any]) -> None:
+        original(self, task_id, result, response)
+        del self.id
+
+    monkeypatch.setattr(_ProviderTask, "__init__", unnamed)
+    saved: list[bytes] = []
+    monkeypatch.setattr(
+        braket_runner, "collect", _recording(braket_runner.collect, saved), raising=True
+    )
+    with pytest.raises(braket_runner.NoiseVaultError, match="the provider returned no task id"):
+        acquire(plan, tmp_path)
+    raw = json.loads(saved[-1])
+    (task,) = raw["tasks"]
+    assert task["task"] == TASK and task["returned_task_ids"] == []
+    response = task["provider_response"]
+    assert response["available"] is True and "taskMetadata" not in response["parsed"]
+    assert hashlib.sha256(response["raw_text"].encode("utf-8")).hexdigest() == response["sha256"]
+    assert not (tmp_path / "run.counts.json").exists()
+    assert _summary(table_script.build(tmp_path)) == (0, 0)
+    private = table_script.build(tmp_path, include_unpermitted=True)
+    assert _summary(private) == (0, 0)
+    assert private["summary"]["per_device"]["iqm_garnet"]["acquired"] == 0
+
+
+def test_an_attempt_that_records_another_order_of_submission_earns_no_count_2(
+    positive: Positive, tmp_path: Path
+) -> None:
+    planned = positive.run.attempt["planned_circuits"]
+    edited = dict(positive.run.attempt, planned_circuits=list(reversed(planned)))
+    assert not table_script._series_locked(positive.run.counts, edited)
+    table = _rebuilt(positive, tmp_path, planned_circuits=list(reversed(planned)))
+    _assert_blocked(table, "unreconciled_attempt")
+    assert _summary(table) == (1, 0)
+
+
+@pytest.mark.parametrize("edited_first", [False, True], ids=["original_first", "edited_first"])
+def test_copies_of_an_attempt_with_different_orders_of_submission_earn_no_count_2(
+    positive: Positive, tmp_path: Path, edited_first: bool
+) -> None:
+    folder = tmp_path / "run"
+    folder.mkdir()
+    positive.run.counts.save(folder / "run.counts.json")
+    (folder / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    original = dict(positive.run.attempt)
+    edited = dict(original, planned_circuits=list(reversed(original["planned_circuits"])))
+    pair = [edited, original] if edited_first else [original, edited]
+    table = table_script.build(folder, attempts=pair)
+    row = _assert_blocked(table, "contradictory_attempt")
+    assert row["interval_eligible"] is False
+    assert _summary(table) == (1, 0)
+
+
+def _early_garnet(positive: Positive, folder: Path) -> tuple[MeasuredCounts, dict[str, Any]]:
+    """The positive control as a permitted early run in ``folder``, and its attempt record."""
+    folder.mkdir(parents=True, exist_ok=True)
+    root = _changed(positive.run.counts, scheduled_role="early", publication_permitted=True)
+    attempt = dict(positive.run.attempt) | {
+        "scheduled_role": "early",
+        "publication_permitted": True,
+        "counts_sha256": root.sha256,
+    }
+    root.save(folder / "run.counts.json")
+    (folder / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    (folder / "run.attempt.json").write_text(json.dumps(attempt), encoding="utf-8")
+    return root, attempt
+
+
+def _shown(table: dict[str, Any]) -> bool:
+    """True when the Markdown or the site status names IQM Garnet."""
+    build_site = _load_script("build_site")
+    page = build_site.status_html(build_site.hardware_status(table))
+    return "iqm_garnet" in table_script.markdown(table, "Table") or "iqm_garnet" in page
+
+
+def test_a_denial_in_selected_counts_restricts_the_saved_row_and_the_root_run(
+    positive: Positive, tmp_path: Path
+) -> None:
+    root, _ = _early_garnet(positive, tmp_path / "root")
+    (saved,) = table_script.build(tmp_path / "root")["rows"]
+    assert saved["scheduled_role"] == "early" and saved["publication_permitted"] is True
+    part = _changed(root.select(["readout"]), publication_permitted=False)
+    assert part.execution.options["attempt_id"] == root.execution.options["attempt_id"]
+
+    # The selected counts alone restrict a saved row of their root run.
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    part.save(alone / "part.counts.json")
+    public = table_script.build(alone, early_rows=[saved])
+    assert public["rows"] == [] and "early_rows" not in public
+    assert public["summary"]["count_1_vendors"] == 0 and not _shown(public)
+    private = table_script.build(alone, early_rows=[saved], include_unpermitted=True)
+    (kept,) = private["early_rows"]
+    assert kept["publication_permitted"] is False
+    stats = private["summary"]["per_device"]["iqm_garnet"]
+    assert (stats["attempted"], stats["acquired"]) == (1, 1)
+
+    # Beside the root counts and its permitted attempt, the selected counts restrict the root.
+    part.save(tmp_path / "root" / "part.counts.json")
+    public = table_script.build(tmp_path / "root")
+    assert public["rows"] == [] and public["summary"]["count_1_vendors"] == 0
+    assert not _shown(public)
+    private = table_script.build(tmp_path / "root", include_unpermitted=True)
+    (row,) = private["rows"]
+    assert row["publication_permitted"] is False
+    stats = private["summary"]["per_device"]["iqm_garnet"]
+    assert (stats["attempted"], stats["acquired"]) == (1, 1)
+    # A saved row of the run beside them stays restricted too.
+    public = table_script.build(tmp_path / "root", early_rows=[saved])
+    assert public["rows"] == [] and "early_rows" not in public and not _shown(public)

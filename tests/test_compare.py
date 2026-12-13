@@ -18,7 +18,15 @@ import pytest
 import noisevault as nv
 from noisevault import compare as fit
 from noisevault.compare import CircuitScore, Comparison, NoEstimate, compare
-from noisevault.counts import MeasuredCounts, PlannedCircuit, load_counts, plan, simulate
+from noisevault.counts import (
+    MeasuredCounts,
+    PlannedCircuit,
+    _flipped_partition_sha256,
+    circuit_counts_hash,
+    load_counts,
+    plan,
+    simulate,
+)
 from noisevault.errors import CountsError, NoiseVaultError, UnsupportedEffect
 from noisevault.metrics import scale_readout
 from noisevault.profile import ErrorFactor, Profile
@@ -1750,7 +1758,12 @@ def test_a_fit_on_one_part_of_a_split_records_the_split() -> None:
     assert saved.split_id == counts_lineage(train)["split_id"]
     assert saved.split_partition == "first"
     assert saved.split_counts == train.sha256
-    assert compare(profile, full).fitted_profile().unmodeled_error.fit.split_counts is None
+    assert saved.split_other_counts == _flipped_partition_sha256(train)
+    unsplit = compare(profile, full).fitted_profile().unmodeled_error.fit
+    assert unsplit.split_counts is None and unsplit.split_other_counts is None
+    assert unsplit.fit_shots == tuple(
+        c.shots for c in full.circuits if c.name in unsplit.fit_circuits
+    )
 
 
 def test_a_held_out_circuit_with_a_training_program_is_not_scored() -> None:
@@ -1903,9 +1916,24 @@ def test_a_fit_on_a_selection_of_a_split_part_records_the_split() -> None:
         recorded = profile.unmodeled_error.fit
         assert (recorded.split_id, recorded.split_partition) == (split_id, partition)
         assert recorded.split_counts == half.sha256
+        assert recorded.split_other_counts == _flipped_partition_sha256(half)
+        used = [next(c for c in fitted.circuits if c.name == n) for n in recorded.fit_circuits]
+        assert recorded.fit_shots == tuple(c.shots for c in used)
+        assert recorded.fit_counts_hashes == tuple(circuit_counts_hash(c) for c in used)
 
-    # A selection that records no valid split digest gives a fit without one.
-    data = first.select(["readout", "readout_1", "deep_d24_s0"]).to_dict()
-    data["execution"]["options"]["lineage"]["split_counts_sha256"] = "sha256:short"
-    recorded = base.compare(MeasuredCounts.model_validate(data)).fitted_profile().unmodeled_error
-    assert recorded.fit.split_id == split_id and recorded.fit.split_counts is None
+    # A selection with an invalid split digest or split parameter gives a fit with no split.
+    for key, value in (
+        ("split_counts_sha256", "sha256:short"),
+        ("split_other_partition_sha256", "sha256:" + "0" * 64),
+        ("split_seed", 4),
+        ("split_fraction", True),
+        ("split_id", "sha256:" + "0" * 64),
+    ):
+        data = first.select(["readout", "readout_1", "deep_d24_s0"]).to_dict()
+        lineage = data["execution"]["options"]["lineage"]
+        if key == "split_other_partition_sha256":
+            value = lineage["split_counts_sha256"]
+        lineage[key] = value
+        fit = base.compare(MeasuredCounts.model_validate(data)).fitted_profile().unmodeled_error
+        assert (fit.fit.split_id, fit.fit.split_counts, fit.fit.split_other_counts) == (None,) * 3
+        assert fit.fit.fit_shots is not None and fit.fit.fit_counts_hashes is not None

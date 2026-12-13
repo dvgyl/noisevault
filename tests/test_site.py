@@ -323,3 +323,63 @@ def test_copies_of_one_saved_early_row_count_as_one_run_on_the_page() -> None:
     status = SITE.hardware_status(table([], [old, dict(old)]))
     assert status["early"] == 1
     assert "lists 1 early hardware run as" in SITE.status_html(status)
+
+
+# Round 5: duplicate keys, an anonymous saved row, and digest case ------------------------------
+
+
+def _garnet_claim(old: dict[str, Any], attempt_id: str) -> dict[str, Any]:
+    claim = {k: old[k] for k in ("device", "vendor", "route", "scheduled_role", "date")}
+    claim.update(status="collected", attempt_id=attempt_id, counts_sha256=old["run_counts"])
+    return claim
+
+
+@pytest.mark.parametrize("order", ["false,true", "true,false"])
+@pytest.mark.parametrize("source", ["attempt", "early_rows"])
+def test_a_record_that_names_its_permission_twice_never_reaches_the_page(
+    tmp_path: Path, order: str, source: str
+) -> None:
+    old = _saved_early_garnet()
+    first, second = order.split(",")
+    tail = f',"publication_permitted":{first},"publication_permitted":{second}}}'
+    if source == "attempt":
+        path = tmp_path / "run.attempt.json"
+        path.write_text(json.dumps(_garnet_claim(old, "att_" + "a" * 16))[:-1] + tail)
+    else:
+        row = {k: v for k, v in old.items() if k != "publication_permitted"}
+        path = tmp_path / "early.json"
+        path.write_text("[" + json.dumps(row)[:-1] + tail + "]")
+    with pytest.raises(nv.NoiseVaultError, match="occurs twice") as caught:
+        if source == "attempt":
+            TABLES.build(tmp_path, early_rows=[old])
+        else:
+            TABLES.load_early_rows(path)
+    assert str(path) in caught.value.message
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["first_claim_first", "second_first"])
+def test_an_anonymous_saved_row_keeps_each_other_known_attempt_on_the_page(reverse: bool) -> None:
+    old = _saved_early_garnet()
+    claims = [
+        _garnet_claim(old, "att_" + "a" * 16) | {"publication_permitted": True},
+        _garnet_claim(old, "att_" + "c" * 16) | {"publication_permitted": True},
+    ]
+    built = TABLES.build(None, attempts=claims[::-1] if reverse else claims, early_rows=[old])
+    stats = built["summary"]["per_device"]["iqm_garnet"]
+    assert (stats["attempted"], stats["acquired"]) == (2, 1)
+    assert built["summary"]["count_1_vendors"] == 1
+    status = SITE.hardware_status(built)
+    assert status["early"] == 1 and "lists 1 early hardware run as" in SITE.status_html(status)
+
+
+@pytest.mark.parametrize("prefix", ["sha256:", ""], ids=["prefixed", "bare"])
+def test_a_saved_row_with_an_uppercase_digest_counts_as_the_same_run(prefix: str) -> None:
+    old = _saved_early_garnet()
+    upper = prefix + old["run_counts"][7:].upper()
+    built = TABLES.build(None, early_rows=[old, dict(old, counts=upper, run_counts=upper)])
+    (kept,) = built["early_rows"]
+    assert kept["run_counts"] == old["run_counts"]
+    stats = built["summary"]["per_device"]["iqm_garnet"]
+    assert (stats["attempted"], stats["acquired"]) == (1, 1)
+    status = SITE.hardware_status(built)
+    assert status["early"] == 1 and "lists 1 early hardware run as" in SITE.status_html(status)

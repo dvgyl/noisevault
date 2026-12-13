@@ -199,18 +199,28 @@ Fitted blocks written by `nv compare -o` also include confidence intervals and a
 | `gates`, `readout` | Each holds `factor >= 0`, plus `low`, `high`, and optional `bound` (`"lower"` or `"upper"`) on fitted profiles. |
 | `fit` | Holds `counts` (`sha256:...`), `source`, `qubits`, `run_at`, `calibration` (64-hex uncorrected fingerprint), `p_value`, and `impossible_shots`. |
 
-A fit record can also hold six optional lineage fields.
+A fit record can also hold nine optional lineage fields.
 A saved file leaves out each one that has no value.
 `qubits` lists the qubits of the fitted circuits only.
 
 | Field | Content |
 | --- | --- |
 | `root_counts` | The `sha256` of the original run when the fit used a split or a selection, or of the fitted run itself. |
-| `split_id` | The `split_id` of the lineage record when the fit used one half of a split. |
+| `split_id` | The `split_id` of the lineage record when the fit used one half of a split or a selection of that half. |
 | `split_partition` | `first` or `second`, the half of the split that the fit used. |
 | `split_counts` | The `sha256` of the split half that the fit came from, also when the fit used a selection of that half. |
+| `split_other_counts` | The `sha256` of that split half with the other `partition` label. |
 | `fit_circuits` | The names of the fitted circuits, in order. |
 | `fit_programs` | The physical program hash of each fitted circuit. |
+| `fit_shots` | The number of shots of each fitted circuit. |
+| `fit_counts_hashes` | The hash of the name, program hash, shots, and histogram of each fitted circuit. |
+
+`split_counts` and `split_other_counts` need `split_id` and `split_partition`.
+`fit_programs`, `fit_shots`, and `fit_counts_hashes` give one value for each name in `fit_circuits`.
+A fit records the four split fields only when the split parameters in the lineage of the fitted counts give their `split_id`, and both split digests are valid and different.
+Otherwise the fit records no split, and `nv score` withholds the test on every fitted program.
+This version still reads a fit record without the three newest fields, `split_other_counts`, `fit_shots`, and `fit_counts_hashes`.
+`nv score` then withholds the test on every fitted program, while circuits of other programs keep their test.
 
 `nv score` uses these fields to detect a score on shots that the fit saw ([Counts format](counts-format.md#lineage-of-a-split-or-a-selection)).
 
@@ -466,9 +476,9 @@ Each reader rejects unknown keys, so an additive field can still break forward r
 | Counts 1.1 (`measured`) | Reads it | Reads it | Rejects it |
 | Counts with `execution.options["lineage"]` | Reads it | Reads it | Reads it |
 
-`nv compare -o` and `fitted_profile()` in this version always write `root_counts`, `fit_circuits`, and `fit_programs`.
+`nv compare -o` and `fitted_profile()` in this version always write `root_counts`, `fit_circuits`, `fit_programs`, `fit_shots`, and `fit_counts_hashes`.
 So NoiseVault 0.5.0 cannot load a profile that this version fits.
-To share a fitted profile with an older reader, delete the five lineage fields from `unmodeled_error.fit`.
+To share a fitted profile with an older reader, delete every lineage field from `unmodeled_error.fit`.
 The fingerprint then changes.
 `nv score` then detects reuse only on the exact training file, and it warns that the overlap is unknown on other counts of the same calibration.
 

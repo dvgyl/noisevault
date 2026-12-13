@@ -143,7 +143,7 @@ ibm_kingston@2026-04-15 against fitted.json:
 ```
 
 A fitted profile from an older release can hold the seven original fit fields, such as `counts` and `run_at`.
-It does not hold the five newer lineage fields, such as `root_counts` and `fit_programs`.
+It does not hold the nine newer lineage fields, such as `root_counts` and `fit_programs`.
 NoiseVault still finds reuse when the scored counts have the `counts` digest of the fit.
 For other counts of the same calibration or device, it prints a warning that the overlap is unknown.
 A profile with no fit record, such as a calibration profile, gets no overlap check.

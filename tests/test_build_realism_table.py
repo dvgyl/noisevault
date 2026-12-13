@@ -1851,3 +1851,151 @@ def test_only_a_unique_submission_id_links_a_direct_row_to_its_run(
     )
     assert built["interval_eligible"] is linked, built["ineligible_reasons"]
     assert ("unreconciled_attempt" in built["ineligible_reasons"]) is not linked
+
+
+# Round 5: duplicate keys, an anonymous saved row, digest case and the attempt's plan ----------
+
+
+def _duplicated(record: dict[str, Any], key: str, first: Any, second: Any) -> str:
+    """The JSON of ``record`` with ``key`` twice, first as ``first`` and then as ``second``."""
+    text = json.dumps({k: v for k, v in record.items() if k != key})
+    name = json.dumps(key)
+    return f"{text[:-1]}, {name}: {json.dumps(first)}, {name}: {json.dumps(second)}}}"
+
+
+@pytest.mark.parametrize("values", [(False, True), (True, False)], ids=["deny_first", "deny_last"])
+def test_an_attempt_record_that_names_a_key_twice_is_an_error(
+    tmp_path: Path, values: tuple[bool, bool]
+) -> None:
+    old = _saved_early(attempt_id=None)
+    claim = _claim(old, attempt_id=AID, counts_sha256=old["run_counts"])
+    path = tmp_path / "run.attempt.json"
+    path.write_text(_duplicated(claim, "publication_permitted", *values), encoding="utf-8")
+    with pytest.raises(NoiseVaultError, match="publication_permitted") as caught:
+        script.build(tmp_path, early_rows=[old])
+    assert str(path) in caught.value.message
+
+
+def test_an_attempt_record_that_is_not_json_is_an_error(tmp_path: Path) -> None:
+    path = tmp_path / "run.attempt.json"
+    path.write_text("{", encoding="utf-8")
+    with pytest.raises(NoiseVaultError, match="could not read an attempt record") as caught:
+        script.build(tmp_path)
+    assert str(path) in caught.value.message
+
+
+@pytest.mark.parametrize("values", [(False, True), (True, False)], ids=["deny_first", "deny_last"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["list", "table"])
+def test_early_rows_that_name_a_key_twice_are_an_error(
+    tmp_path: Path, values: tuple[bool, bool], wrapped: bool
+) -> None:
+    row = _duplicated(_saved_early(), "publication_permitted", *values)
+    text = '{"early_rows": [' + row + "]}" if wrapped else "[" + row + "]"
+    path = tmp_path / "early.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(NoiseVaultError, match="publication_permitted") as caught:
+        script.load_early_rows(path)
+    assert str(path) in caught.value.message
+    assert script.main(["--early-rows", str(path), "-o", str(tmp_path / "table")]) == 1
+    assert not (tmp_path / "table.json").exists()
+
+
+def _stats(table: dict[str, Any], device: str) -> tuple[int, int]:
+    stats = table["summary"]["per_device"][device]
+    return stats["attempted"], stats["acquired"]
+
+
+@pytest.mark.parametrize("saved_id", [AID, None], ids=["saved_first_id", "saved_no_id"])
+def test_an_anonymous_saved_row_holds_one_attempt_of_shared_counts(
+    tmp_path: Path, bound_run: MeasuredCounts, saved_id: str | None
+) -> None:
+    early = _with_options(bound_run, scheduled_role="early")
+    _save(tmp_path, early, "run.counts.json")
+    claims = [
+        _collected(early, attempt_id=AID, publication_permitted=True),
+        _collected(early, attempt_id=OTHER_AID, publication_permitted=False),
+    ]
+    (saved,) = script.build(tmp_path, attempts=claims[:1])["rows"]
+    saved = saved | {"attempt_id": saved_id}
+    tables = [
+        script.build(tmp_path, attempts=attempts, early_rows=[saved], include_unpermitted=True)
+        for attempts in (claims, list(reversed(claims)))
+    ]
+    for private in tables:
+        assert _stats(private, "line") == (2, 1)
+        (other,) = private["rows"]
+        assert other["run_counts"] is None and other["attempt_id"] == OTHER_AID
+        assert len(private["early_rows"]) == 1
+    assert tables[0] == tables[1]
+    public = script.build(tmp_path, attempts=claims, early_rows=[saved])
+    assert public["rows"] == [] and "early_rows" not in public
+
+
+@pytest.mark.parametrize("saved_id", [AID, None], ids=["saved_first_id", "saved_no_id"])
+def test_an_anonymous_saved_row_without_counts_files_keeps_each_other_known_attempt(
+    saved_id: str | None,
+) -> None:
+    old = _saved_early(attempt_id=saved_id)
+    claims = [
+        _claim(old, attempt_id=AID, counts_sha256=old["run_counts"], publication_permitted=True),
+        _claim(
+            old, attempt_id=OTHER_AID, counts_sha256=old["run_counts"], publication_permitted=True
+        ),
+    ]
+    tables = [
+        script.build(None, attempts=attempts, early_rows=[old])
+        for attempts in (claims, list(reversed(claims)))
+    ]
+    for public in tables:
+        assert _stats(public, "iqm_garnet") == (2, 1)
+        (kept,) = public["early_rows"]
+        assert kept["run_counts"] == old["run_counts"]
+        (other,) = public["rows"]
+        assert other["run_counts"] is None
+        assert other["attempt_id"] == OTHER_AID
+        assert public["summary"]["distinct_runs"] == 1
+    assert tables[0] == tables[1]
+    # A single attempt of the run stays the one attempt of the anonymous saved row.
+    alone = script.build(None, attempts=claims[:1], early_rows=[old])
+    assert _stats(alone, "iqm_garnet") == (1, 1) and alone["rows"] == []
+
+
+def test_an_anonymous_saved_row_holds_one_of_two_attempts_without_an_id() -> None:
+    old = _saved_early(attempt_id=None)
+    claims = [
+        _claim(old, counts_sha256=old["run_counts"], publication_permitted=True, slot_id=slot)
+        for slot in ("A", "B")
+    ]
+    for attempts in (claims, list(reversed(claims))):
+        public = script.build(None, attempts=attempts, early_rows=[old])
+        assert _stats(public, "iqm_garnet") == (2, 1)
+        assert len(public["rows"]) == 1 and len(public["early_rows"]) == 1
+
+
+@pytest.mark.parametrize("prefix", ["sha256:", ""], ids=["prefixed", "bare"])
+def test_copies_of_a_saved_row_with_digests_in_another_case_give_one_row(prefix: str) -> None:
+    old = _saved_early(attempt_id=None)
+    upper = prefix + old["run_counts"][7:].upper()
+    for copies in ([old, dict(old, counts=upper, run_counts=upper)], [dict(old, run_counts=upper)]):
+        built = script.build(None, early_rows=copies)
+        (kept,) = built["early_rows"]
+        assert kept["run_counts"] == kept["counts"] == old["run_counts"]
+        assert _stats(built, "iqm_garnet") == (1, 1)
+        assert built["summary"]["distinct_runs"] == 1
+    assert script._row_key(old) == script._row_key(dict(old, counts=upper, run_counts=upper))
+    assert script._digest(" " + upper + " ") == old["run_counts"]
+    assert script._digest("sha256:" + "a" * 63) is None
+
+
+@pytest.mark.parametrize("reversed_first", [False, True], ids=["original_first", "reversed_first"])
+def test_copies_of_an_attempt_with_different_planned_orders_are_contradictory(
+    reversed_first: bool,
+) -> None:
+    planned = [{"name": name, "program_hash": "0" * 64} for name in ("a", "b", "c")]
+    original = {"attempt_id": AID, "status": "collected", "planned_circuits": planned}
+    edited = original | {"planned_circuits": list(reversed(planned))}
+    pair = [edited, original] if reversed_first else [original, edited]
+    (merged,) = script._distinct_attempts(pair)
+    assert "contradictory_attempt" in merged["ineligible_reasons"]
+    (same,) = script._distinct_attempts([original, dict(original)])
+    assert "ineligible_reasons" not in same

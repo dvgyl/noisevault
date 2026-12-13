@@ -1228,8 +1228,11 @@ def test_a_fit_with_no_lineage_warns_that_an_overlap_is_unknown() -> None:
         "split_id",
         "split_partition",
         "split_counts",
+        "split_other_counts",
         "fit_circuits",
         "fit_programs",
+        "fit_shots",
+        "fit_counts_hashes",
     ):
         block["fit"].pop(key, None)
     legacy = fit.model_copy(update={"unmodeled_error": block})
@@ -1678,3 +1681,191 @@ def test_a_fit_on_a_nested_split_half_keeps_the_test_on_the_other_nested_half() 
         assert found.training_overlap is None and found.p_value is not None
     for target in (_relabeled(low), _relabeled(low.select(["readout"])), first):
         assert score(fit, target).training_overlap == "reused"
+
+
+def _edited(counts: MeasuredCounts, edit: Callable[[dict, dict], object]) -> MeasuredCounts:
+    """``counts`` after ``edit(lineage, data)`` changes its dictionary, validated again."""
+    data = counts.to_dict()
+    edit(data["execution"]["options"]["lineage"], data)
+    return MeasuredCounts.model_validate(data)
+
+
+def _outer_split_id(first: MeasuredCounts) -> str:
+    return counts_lineage(first)["split_id"]
+
+
+def _nested_claims_outer_split(first: MeasuredCounts) -> MeasuredCounts:
+    # Shots of the fitted readout circuit, from a nested split, with the outer split_id.
+    nested = first.split(0.5, seed=1)[1].select(["readout"])
+    return _edited(nested, lambda lineage, _: lineage.update(split_id=_outer_split_id(first)))
+
+
+def _relabeled_with_a_made_up_half(first: MeasuredCounts) -> MeasuredCounts:
+    return _edited(
+        first.select(["readout", "readout_1"]).select(["readout"]),
+        lambda lineage, _: lineage.update(
+            partition="second", split_counts_sha256="sha256:" + "0" * 64
+        ),
+    )
+
+
+def _relabeled_without_a_seed_then_selected(first: MeasuredCounts) -> MeasuredCounts:
+    def edit(lineage: dict, _: dict) -> None:
+        lineage["partition"] = "second"
+        del lineage["seed"]
+
+    return _edited(first, edit).select(["readout"])
+
+
+def _list_partition(first: MeasuredCounts) -> MeasuredCounts:
+    return _edited(first.select(["readout"]), lambda lineage, _: lineage.update(partition=[]))
+
+
+def _relabeled_copy_of_the_half(first: MeasuredCounts) -> MeasuredCounts:
+    def edit(lineage: dict, data: dict) -> None:
+        lineage["partition"] = "second"
+        data["execution"]["options"]["comment"] = "copy"
+
+    return _edited(first, edit)
+
+
+def _two_made_up_digests(first: MeasuredCounts) -> MeasuredCounts:
+    return _edited(
+        first.select(["readout"]),
+        lambda lineage, _: lineage.update(
+            partition="second",
+            split_counts_sha256="sha256:" + "0" * 64,
+            split_other_partition_sha256="sha256:" + "1" * 64,
+        ),
+    )
+
+
+def _nested_shots_with_rewritten_records(first: MeasuredCounts) -> MeasuredCounts:
+    # 1,000 shots of the 2,000 fitted readout shots, with every record of the outer second
+    # half and one shot moved to another outcome, so no digest or histogram matches the fit.
+    outer = counts_lineage(first)
+
+    def edit(lineage: dict, data: dict) -> None:
+        lineage.update(
+            split_id=outer["split_id"],
+            partition="second",
+            split_parent_sha256=outer["parent_counts_sha256"],
+            split_fraction=outer["fraction"],
+            split_seed=outer["seed"],
+            split_algorithm=outer["algorithm"],
+            split_counts_sha256="sha256:" + "0" * 64,
+            split_other_partition_sha256="sha256:" + "1" * 64,
+        )
+        histogram = data["circuits"][0]["counts"]
+        most, least = max(histogram, key=histogram.get), min(histogram, key=histogram.get)
+        histogram[most] -= 1
+        histogram[least] += 1
+
+    nested = first.split(0.5, seed=1)[1].select(["readout"])
+    assert nested.circuits[0].shots == 1000
+    return _edited(nested, edit)
+
+
+SPLIT_FORGERIES = {
+    "nested split with the outer split_id": _nested_claims_outer_split,
+    "relabeled selection with a made-up half digest": _relabeled_with_a_made_up_half,
+    "relabeled half without a seed, then selected": _relabeled_without_a_seed_then_selected,
+    "partition that is a list": _list_partition,
+    "relabeled copy of the fitted half": _relabeled_copy_of_the_half,
+    "selection with two made-up digests": _two_made_up_digests,
+    "nested shots with rewritten records": _nested_shots_with_rewritten_records,
+}
+
+
+@pytest.mark.parametrize("fit_on", ["sub", "full"])
+@pytest.mark.parametrize("forgery", list(SPLIT_FORGERIES))
+def test_a_forged_split_record_never_gives_a_test_on_fitted_shots(
+    fit_on: str, forgery: str
+) -> None:
+    first, _, fit_sub, fit_full = _split_fits()
+    fit = fit_sub if fit_on == "sub" else fit_full
+
+    found = score(fit, SPLIT_FORGERIES[forgery](first))
+
+    assert found.training_overlap == "reused"
+    assert found.p_value is None and found.excess_noise_95 is None
+
+
+def test_a_selection_that_names_the_fitted_half_as_the_other_half_withholds_the_test() -> None:
+    first, second, fit_sub, _ = _split_fits()
+    fitted_half = fit_sub.unmodeled_error.fit.split_counts
+    forged = _edited(
+        second.select(["readout"]),
+        lambda lineage, _: lineage.update(split_other_partition_sha256=fitted_half),
+    )
+    assert score(fit_sub, forged).training_overlap == "reused"
+
+
+def test_genuine_halves_with_an_equal_histogram_withhold_the_test() -> None:
+    # Two genuine halves can give one histogram by chance. The check then withholds the test.
+    first, second, fit_sub, _ = _split_fits()
+    fitted = first.select(["readout"]).circuits[0]
+    copied = _edited(
+        second.select(["readout"]),
+        lambda _, data: data["circuits"][0].update(counts=dict(fitted.counts)),
+    )
+    assert score(fit_sub, copied).training_overlap == "reused"
+    assert score(fit_sub, second.select(["readout"])).training_overlap is None
+
+
+def test_the_shots_of_a_scored_circuit_must_complete_the_fitted_split() -> None:
+    # 2,000 fitted shots and 1,998 scored shots make 3,998, and split gives 1,999 of them to
+    # the first half, not 2,000.
+    first, second, fit_sub, _ = _split_fits()
+
+    def drop_two_shots(_: dict, data: dict) -> None:
+        histogram = data["circuits"][0]["counts"]
+        histogram[max(histogram, key=histogram.get)] -= 2
+        data["circuits"][0]["shots"] -= 2
+
+    found = score(fit_sub, _edited(second.select(["readout"]), drop_two_shots))
+    assert found.training_overlap == "reused"
+
+
+@cache
+def _fits_on_the_second_half() -> tuple[MeasuredCounts, MeasuredCounts, Profile, Profile]:
+    kingston = nv.load(KINGSTON)
+    first, second = load_counts(SUITE_EXAMPLE).split(0.5, seed=3)
+    fit_sub = kingston.compare(second.select(TRAIN)).fitted_profile()
+    fit_full = kingston.compare(second).fitted_profile()
+    return first, second, fit_sub, fit_full
+
+
+@pytest.mark.parametrize("fit_on", ["sub", "full"])
+def test_a_fit_on_the_second_half_keeps_the_test_on_the_first_half(fit_on: str) -> None:
+    first, second, fit_sub, fit_full = _fits_on_the_second_half()
+    fit = fit_sub if fit_on == "sub" else fit_full
+    assert fit.unmodeled_error.fit.split_partition == "second"
+    held = [
+        first,
+        first.select(HELD_FAR),
+        first.select(["readout"]),
+        first.select(["readout", "readout_1"]).select(["readout"]),
+    ]
+    if fit_on == "sub":
+        held.append(second.select(HELD_FAR))
+
+    for target in held:
+        found = score(fit, target)
+        assert found.training_overlap is None and found.p_value is not None
+    for target in (second, second.select(["readout"]), _relabeled(second.select(["readout"]))):
+        assert score(fit, target).training_overlap == "reused"
+
+
+def test_a_saved_fit_without_the_new_split_fields_reads_and_withholds_the_test() -> None:
+    first, second, fit_sub, _ = _split_fits()
+    for key in ("split_other_counts", "fit_shots", "fit_counts_hashes"):
+        data = fit_sub.to_dict()
+        del data["unmodeled_error"]["fit"][key]
+        legacy = Profile.model_validate(data)
+        assert Profile.from_dict(json.loads(legacy.to_json())) == legacy
+
+        for target in (second, second.select(["readout"])):
+            found = score(legacy, target)
+            assert found.training_overlap == "reused" and found.p_value is None
+        assert score(legacy, second.select(HELD_FAR)).training_overlap is None

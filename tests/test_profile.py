@@ -1566,8 +1566,11 @@ LINEAGE = {
     "split_id": "sha256:" + "b" * 64,
     "split_partition": "first",
     "split_counts": "sha256:" + "e" * 64,
+    "split_other_counts": "sha256:" + "f" * 64,
     "fit_circuits": ["readout", "deep_d4_s0"],
     "fit_programs": ["sha256:" + "c" * 64, "sha256:" + "d" * 64],
+    "fit_shots": [2000, 1000],
+    "fit_counts_hashes": ["sha256:" + "1" * 64, "sha256:" + "2" * 64],
 }
 
 
@@ -1590,7 +1593,10 @@ def test_a_fit_with_lineage_saves_and_reads_each_optional_field() -> None:
     reread = Profile.from_dict(json.loads(fitted.to_json()))
     assert reread.unmodeled_error.fit.split_partition == "first"
     assert reread.unmodeled_error.fit.split_counts == LINEAGE["split_counts"]
+    assert reread.unmodeled_error.fit.split_other_counts == LINEAGE["split_other_counts"]
     assert reread.unmodeled_error.fit.fit_circuits == ("readout", "deep_d4_s0")
+    assert reread.unmodeled_error.fit.fit_shots == (2000, 1000)
+    assert reread.unmodeled_error.fit.fit_counts_hashes == tuple(LINEAGE["fit_counts_hashes"])
     assert reread.fingerprint == fitted.fingerprint
     _, root_only = _fitted(root_counts=LINEAGE["root_counts"])
     assert "split_id" not in root_only.to_dict()["unmodeled_error"]["fit"]
@@ -1619,6 +1625,22 @@ def test_a_fit_with_lineage_saves_and_reads_each_optional_field() -> None:
             },
             "pattern",
         ),
+        (
+            {"split_other_counts": LINEAGE["split_other_counts"]},
+            "split_other_counts requires split_id and split_partition",
+        ),
+        (
+            {"fit_circuits": ["readout"], "fit_shots": LINEAGE["fit_shots"]},
+            "fit_shots needs one shot count for each of fit_circuits",
+        ),
+        (
+            {"fit_circuits": ["readout"], "fit_counts_hashes": LINEAGE["fit_counts_hashes"]},
+            "fit_counts_hashes needs one histogram hash for each of fit_circuits",
+        ),
+        ({"fit_shots": [0]}, "greater than or equal to 1"),
+        ({"fit_shots": [True]}, "valid integer"),
+        ({"fit_shots": []}, "at least 1 item"),
+        ({"fit_counts_hashes": ["sha256:abc"]}, "pattern"),
     ],
 )
 def test_a_fit_with_inconsistent_lineage_is_refused(fit: dict, message: str) -> None:

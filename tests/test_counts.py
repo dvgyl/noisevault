@@ -28,12 +28,14 @@ from noisevault.counts import (
     MeasuredCircuit,
     MeasuredCounts,
     PlannedCircuit,
+    circuit_counts_hash,
     counts_lineage,
     is_analytical_subset,
     load_counts,
     plan,
     program_hash,
     simulate,
+    split_params,
 )
 from noisevault.profile import Profile
 from noisevault.reference import Op, probabilities
@@ -1067,6 +1069,117 @@ def test_a_selection_of_a_split_half_keeps_the_digests_of_that_half_at_every_dep
     )
     # A selection of a run without a split records no split digest.
     assert "split_counts_sha256" not in counts_lineage(whole.select(["mirror"]))
+
+
+def test_a_selection_of_a_split_half_carries_the_split_parameters_at_every_depth() -> None:
+    whole = load_counts(EXAMPLES / "kingston-suite-simulated.counts.json")
+    first, _ = whole.split(0.5, seed=3)
+    expected = (whole.sha256, 0.5, 3, "multivariate_hypergeometric_v1")
+    assert split_params(counts_lineage(first)) == expected
+
+    picked = first.select(["readout", "readout_1"])
+    for part in (picked, picked.select(["readout"])):
+        lineage = counts_lineage(part)
+        assert (
+            lineage["split_parent_sha256"],
+            lineage["split_fraction"],
+            lineage["split_seed"],
+            lineage["split_algorithm"],
+        ) == expected
+        assert split_params(lineage) == expected
+    # A nested split records the parameters of the nested split.
+    low, _ = first.split(0.5, seed=1)
+    assert split_params(counts_lineage(low.select(["readout"]))) == (
+        first.sha256,
+        0.5,
+        1,
+        expected[3],
+    )
+
+
+def _edited_lineage(counts: MeasuredCounts, **changes: object) -> MeasuredCounts:
+    """``counts`` with ``changes`` in its lineage. A value of None deletes the key."""
+    data = counts.to_dict()
+    lineage = data["execution"]["options"]["lineage"]
+    for key, value in changes.items():
+        if value is None:
+            del lineage[key]
+        else:
+            lineage[key] = value
+    return MeasuredCounts.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"seed": None},
+        {"seed": 4},
+        {"seed": True},
+        {"seed": 3.0},
+        {"fraction": 0.4},
+        {"fraction": 1.5},
+        {"fraction": True},
+        {"fraction": "0.5"},
+        {"algorithm": ""},
+        {"algorithm": None},
+        {"parent_counts_sha256": "sha256:short"},
+        {"split_id": "sha256:" + "0" * 64},
+        {"partition": []},
+        {"partition": "third"},
+    ],
+)
+def test_a_selection_of_a_half_with_invalid_split_parameters_records_no_split(
+    changes: dict[str, object],
+) -> None:
+    first, _ = load_counts(EXAMPLES / "kingston-suite-simulated.counts.json").split(0.5, seed=3)
+    edited = _edited_lineage(first, **changes)
+    assert split_params(counts_lineage(edited)) is None
+
+    lineage = counts_lineage(edited.select(["readout"]))
+
+    split_keys = {"split_id", "partition", "split_parent_sha256", "split_counts_sha256"}
+    assert split_keys.isdisjoint(lineage)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"split_counts_sha256": "sha256:short"},
+        {"split_other_partition_sha256": None},
+        {"split_seed": 4},
+        {"split_id": "sha256:" + "0" * 64},
+    ],
+)
+def test_a_selection_of_a_selection_with_an_invalid_split_record_records_no_split(
+    changes: dict[str, object],
+) -> None:
+    first, _ = load_counts(EXAMPLES / "kingston-suite-simulated.counts.json").split(0.5, seed=3)
+    edited = _edited_lineage(first.select(["readout", "readout_1"]), **changes)
+
+    lineage = counts_lineage(edited.select(["readout"]))
+
+    assert {"split_id", "partition", "split_counts_sha256"}.isdisjoint(lineage)
+
+
+def test_a_selection_with_equal_split_digests_records_no_split() -> None:
+    first, _ = load_counts(EXAMPLES / "kingston-suite-simulated.counts.json").split(0.5, seed=3)
+    picked = first.select(["readout", "readout_1"])
+    half = counts_lineage(picked)["split_counts_sha256"]
+    edited = _edited_lineage(picked, split_other_partition_sha256=half)
+
+    assert "split_id" not in counts_lineage(edited.select(["readout"]))
+
+
+def test_circuit_counts_hash_changes_with_the_name_the_shots_and_the_histogram() -> None:
+    counts = load_counts(EXAMPLES / "kingston-suite-simulated.counts.json")
+    circuit = counts.circuits[0]
+    digest = circuit_counts_hash(circuit)
+    assert digest.startswith("sha256:") and len(digest) == 71
+    assert circuit_counts_hash(circuit.model_copy()) == digest
+    first, second = counts.split(0.5, seed=3)
+    assert circuit_counts_hash(first.circuits[0]) != circuit_counts_hash(second.circuits[0])
+    renamed = MeasuredCircuit.model_validate({**circuit.model_dump(mode="json"), "name": "other"})
+    assert circuit_counts_hash(renamed) != digest
 
 
 def test_the_workshop_split_keeps_its_published_hashes() -> None:
