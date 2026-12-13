@@ -191,9 +191,10 @@ def markdown(data: dict[str, Any]) -> str:
     lines.append("| --- | --- | --- | --- | --- | --- | --- |")
     for r in data["rows"]:
         for c in r["circuits"]:
+            noise_text = "-" if c["shot_noise_95"] is None else f"{c['shot_noise_95']:.4f}"
             lines.append(
                 f"| {r['profile_id']} | {r['run_at']} | {c['name']} | {c['shots']} |"
-                f" {c['tvd_profile']:.4f} | {c['tvd_fitted']:.4f} | {c['shot_noise_95']:.4f} |"
+                f" {c['tvd_profile']:.4f} | {c['tvd_fitted']:.4f} | {noise_text} |"
             )
     for failure in data["failures"]:
         lines += ["", f"Failed: {failure['error']} on the counts file {failure['file'][:19]}"]

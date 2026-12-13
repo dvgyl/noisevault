@@ -3,8 +3,15 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from noisevault.counts import PlannedCircuit
-from noisevault.design import Price, _variances, design, information
+from noisevault.counts import PlannedCircuit, program_hash
+from noisevault.design import (
+    Price,
+    _variances,
+    design,
+    information,
+    permute_circuits,
+    select_paid_tests,
+)
 from noisevault.errors import NoiseVaultError
 from noisevault.profile import Profile
 from noisevault.reference import Op
@@ -208,3 +215,84 @@ def test_full_training_set_identifies_both_factors_and_records_factor_circuits(d
     rank1 = design(one, (xs,), budget=50.0, price=price, tests=0)
     assert rank1.gate_error is None and rank1.readout_error is None
     assert not rank1.identified
+
+
+@pytest.fixture(scope="module")
+def fresh(device: Profile) -> tuple:
+    return suite(device, fresh=7)
+
+
+def test_paid_tests_are_the_middle_fixed_test_and_the_fresh_test_of_the_same_depth(circuits, fresh):
+    fixed, new = select_paid_tests(circuits, fresh)
+
+    deep = sorted(
+        (c for c in circuits if c.name.startswith("deep_") and c.name.endswith("_s2")),
+        key=lambda c: int(c.name.split("_d")[1].split("_")[0]),
+    )
+    assert fixed == deep[(len(deep) - 1) // 2]
+    assert new.name == fixed.name.replace("_s2", "_f7")
+    assert len(new.qubits) == len(fixed.qubits)
+    assert program_hash(new) != program_hash(fixed)
+    assert select_paid_tests(circuits, fresh) == (fixed, new)
+
+
+def test_a_fresh_test_with_the_fixed_program_is_rejected_for_the_next_depth(circuits, fresh):
+    fixed, same_depth = select_paid_tests(circuits, fresh)
+    assert (fixed.name, same_depth.name) == ("deep_d24_s2", "deep_d24_f7")
+    # Depths 16 and 32 are one step from 24 on the grid. The copy of the fixed program at 24
+    # does not qualify, and of the two steps the shallower one wins.
+    renamed = {
+        "deep_d24_f7": fixed.model_copy(update={"name": "deep_d24_f7"}),
+        "deep_d12_f7": next(c for c in fresh if c.name == "deep_d12_f7"),
+        "deep_d48_f7": next(c for c in fresh if c.name == "deep_d48_f7"),
+    }
+    changed = (
+        renamed["deep_d24_f7"],
+        renamed["deep_d48_f7"].model_copy(update={"name": "deep_d32_f7"}),
+        renamed["deep_d12_f7"].model_copy(update={"name": "deep_d16_f7"}),
+    )
+
+    _, new = select_paid_tests(circuits, changed)
+
+    assert new.name == "deep_d16_f7"
+    with pytest.raises(NoiseVaultError, match="with another program"):
+        select_paid_tests(circuits, changed[:1])
+
+
+def test_a_fresh_test_more_than_one_depth_step_away_does_not_qualify(circuits, fresh):
+    fixed, _ = select_paid_tests(circuits, fresh)
+    far = tuple(c for c in fresh if not c.name.endswith("_f7") or c.name == "deep_d48_f7")
+    assert fixed.name == "deep_d24_s2"
+
+    with pytest.raises(NoiseVaultError, match="no deep test on 2 qubits within one depth step"):
+        select_paid_tests(circuits, far)
+
+
+def test_a_tie_of_depth_goes_to_the_first_circuit_name(circuits, fresh):
+    _, new = select_paid_tests(circuits, fresh)
+    other = new.model_copy(update={"name": new.name.replace("_f7", "_f3")})
+
+    _, chosen = select_paid_tests(circuits, (*fresh, other))
+
+    assert chosen.name == other.name
+
+
+def test_paid_tests_need_a_fixed_test_of_the_width(circuits, fresh):
+    with pytest.raises(NoiseVaultError, match="no test circuit of seed 2 on 3 qubits"):
+        select_paid_tests(circuits, fresh, width=3)
+    no_fixed = tuple(c for c in circuits if not c.name.endswith("_s2"))
+    with pytest.raises(NoiseVaultError, match="no test circuit of seed 2"):
+        select_paid_tests(no_fixed, fresh)
+
+
+def test_a_permutation_of_circuits_is_reproducible_and_reversible(circuits):
+    permuted, permutation, inverse = permute_circuits(circuits, 11)
+
+    assert sorted(permutation) == list(range(len(circuits)))
+    assert permuted == tuple(circuits[i] for i in permutation)
+    assert tuple(permuted[inverse[j]] for j in range(len(circuits))) == tuple(circuits)
+    assert permute_circuits(circuits, 11) == (permuted, permutation, inverse)
+    assert permute_circuits(circuits, 12)[1] != permutation
+    assert permute_circuits((), 1) == ((), (), ())
+    with pytest.raises(NoiseVaultError, match="seed -1 is negative"):
+        permute_circuits(circuits, -1)

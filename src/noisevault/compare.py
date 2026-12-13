@@ -5,7 +5,7 @@ import math
 import re
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias
@@ -15,7 +15,7 @@ import numpy as np
 from . import gates, metrics
 from .channels import gate_channels
 from .conversion import resolve_op
-from .counts import outcome_probabilities, refuse_wide
+from .counts import counts_lineage, outcome_probabilities, program_hash, refuse_wide
 from .errors import (
     CountsError,
     DisabledGateError,
@@ -28,10 +28,10 @@ from .errors import (
     qubit_loci,
 )
 from .profile import POOR_FIT_P_VALUE, Bound, ErrorFactor, UnmodeledError, iso_z, ref_on_day
-from .qualification import ClassBAttestation, Qualification, qualify_run
+from .qualification import ClassBAttestation, Qualification, finalize_qualification, qualify_run
 from .reference import MAX_QUBITS, charged_as, outcome_bits
 from .report import Report
-from .suite import role, train_names
+from .suite import ideal_result, role, train_names
 from .table import GateNoise, refuse_disabled, unscaled_phrases
 
 if TYPE_CHECKING:
@@ -145,6 +145,19 @@ class HeldOutCircuit:
 
 @dataclass(frozen=True)
 class HeldOutSummary:
+    """The held-out circuits, scored on the unchanged calibration and on the fixed fit.
+
+    The ``_profile`` values score the unchanged calibration: the supplied profile without its
+    ``unmodeled_error`` factors. ``supplied_corrected`` is True when the supplied profile had
+    such factors. ``log_gain`` is the unchanged log loss minus the fitted log loss, in nats per
+    shot over all held-out shots, and None when a forecast gives a measured shot probability 0.
+    ``quadratic_gain`` is the fitted quadratic score minus the unchanged one, per shot.
+    ``worst_ideal_error`` is the largest absolute difference between the measured and the
+    fitted probability of the one ideal result of a circuit, on ``worst_ideal_circuit``. Both
+    are None when no held-out circuit has one ideal result. ``circuits_scored`` counts the
+    distinct physical programs scored.
+    """
+
     circuits: tuple[HeldOutCircuit, ...]
     mean_tvd_profile: float
     mean_tvd_fitted: float
@@ -152,10 +165,23 @@ class HeldOutSummary:
     mean_log_loss_fitted: float | None
     mean_brier_profile: float
     mean_brier_fitted: float
+    log_gain: float | None = None
+    quadratic_gain: float = 0.0
+    worst_ideal_error: float | None = None
+    worst_ideal_circuit: str | None = None
+    circuits_scored: int = 0
+    supplied_corrected: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "circuits": [c.to_dict() for c in self.circuits],
+            "baseline": "unchanged_calibration",
+            "supplied_corrected": self.supplied_corrected,
+            "circuits_scored": self.circuits_scored,
+            "log_gain": self.log_gain,
+            "quadratic_gain": self.quadratic_gain,
+            "worst_ideal_error": self.worst_ideal_error,
+            "worst_ideal_circuit": self.worst_ideal_circuit,
             "mean_tvd_profile": self.mean_tvd_profile,
             "mean_tvd_fitted": self.mean_tvd_fitted,
             "mean_log_loss_profile": self.mean_log_loss_profile,
@@ -172,7 +198,7 @@ class CircuitScore:
     shots: int
     tvd_profile: float
     tvd_fitted: float
-    shot_noise_95: float
+    shot_noise_95: float | None
     impossible: int
 
 
@@ -193,6 +219,8 @@ class Comparison:
     held_out: HeldOutSummary | None = None
     qualification: Qualification | None = None
     unresolved_shots: int = 0
+    held_out_overlap: tuple[str, ...] = ()
+    held_out_too_wide: tuple[str, ...] = ()
 
     @property
     def impossible_shots(self) -> int:
@@ -230,14 +258,25 @@ class Comparison:
         block: dict[str, Any] = {"gates": _saved(self.gates)}
         if isinstance(self.readout, ErrorFactor):
             block["readout"] = _saved(self.readout)
+        names = {s.name for s in self.circuits}
+        fitted = [c for c in self.counts.circuits if c.name in names]
+        lineage = counts_lineage(self.counts)
+        split = lineage is not None and lineage.get("op") == "split"
         block["fit"] = {
             "counts": self.counts.sha256,
             "source": self.counts.source,
-            "qubits": list(self.counts.qubits),
+            "qubits": list(dict.fromkeys(q for c in fitted for q in c.measured_qubits)),
             "run_at": self.counts.run_at,
             "calibration": base.fingerprint,
             "p_value": self.p_value,
             "impossible_shots": self.impossible_shots,
+            "root_counts": (
+                self.counts.sha256 if lineage is None else lineage["root_counts_sha256"]
+            ),
+            "split_id": lineage["split_id"] if split else None,
+            "split_partition": lineage["partition"] if split else None,
+            "fit_circuits": [c.name for c in fitted],
+            "fit_programs": [program_hash(c) for c in fitted],
         }
         return base.model_copy(update={"unmodeled_error": block})
 
@@ -305,6 +344,8 @@ class Comparison:
             "fit_on": self.fit_on,
             "split_note": self.split_note,
             "held_out": None if self.held_out is None else self.held_out.to_dict(),
+            "held_out_overlap": list(self.held_out_overlap),
+            "held_out_too_wide": list(self.held_out_too_wide),
             "qualification": None if self.qualification is None else self.qualification.to_dict(),
             "ruled_out": list(self.ruled_out),
             "notes": [note.full for note in self.notes],
@@ -399,23 +440,45 @@ class Comparison:
                     ],
                 )
             )
-            detail = f"Brier {h.mean_brier_profile:.4f} -> {h.mean_brier_fitted:.4f}"
-            if h.mean_log_loss_profile is not None and h.mean_log_loss_fitted is not None:
-                detail += (
-                    f", log loss {h.mean_log_loss_profile:.4f} -> {h.mean_log_loss_fitted:.4f}"
-                )
+            gain = (
+                "unavailable (a forecast gives a measured shot probability 0)"
+                if h.log_gain is None
+                else f"{h.log_gain:+.4f} nats per shot"
+            )
+            worst = (
+                "unavailable (no held-out circuit has one ideal result)"
+                if h.worst_ideal_error is None
+                else f"{h.worst_ideal_error:.4f} on {h.worst_ideal_circuit}"
+            )
+            baseline = "unchanged calibration" + (
+                " (the supplied profile without its factors)" if h.supplied_corrected else ""
+            )
             entries.append(
                 (
                     "held-out",
                     [
-                        f"profile TVD {h.mean_tvd_profile:.4f} -> fitted TVD"
+                        f"log gain {gain} against the {baseline}",
+                        f"quadratic gain {h.quadratic_gain:+.4f} per shot",
+                        f"worst ideal-result error {worst}",
+                        f"calibration TVD {h.mean_tvd_profile:.4f} -> fitted TVD"
                         f" {h.mean_tvd_fitted:.4f}",
-                        detail,
                     ],
                 )
             )
         elif self.split_note is not None:
             entries.append(("split", [self.split_note]))
+        skipped = []
+        if self.held_out_overlap:
+            skipped.append(
+                f"{joined(list(self.held_out_overlap))} not scored: the same program as a"
+                " training circuit"
+            )
+        if self.held_out_too_wide:
+            skipped.append(
+                f"{joined(list(self.held_out_too_wide))} not scored: more than {MAX_QUBITS} qubits"
+            )
+        if skipped:
+            entries.append(("not held out", skipped))
         if _SAME_WAY in (gate_reason, readout_reason):
             entries.append(("next", list(NEXT_READOUT)))
         if self.notes:
@@ -484,24 +547,38 @@ def compare(
 ) -> Comparison:
     """Score ``profile`` on ``counts`` and fit its gate and readout factors.
 
-    When ``counts`` carry suite circuit names, the fit uses only ``train`` circuits and scores
-    held-out circuits on the fixed forecast. Files without a suite split keep an all-circuit fit
-    labelled "no held-out split". Hardware Class C counts keep descriptive values only and
-    suppress inferential intervals and multinomial p-values.
+    When ``counts`` carry suite circuit names, the fit uses only ``train`` circuits. The
+    held-out circuits (``test_near`` and ``test_far``) that the reference simulator can run, and
+    whose physical program is not a training program, are scored on the unchanged calibration
+    and on the fixed fit. Files without a suite split keep an all-circuit fit labelled "no
+    held-out split". Hardware Class C counts keep descriptive values only and suppress
+    inferential intervals, multinomial p-values and shot-noise references.
+
+    Raises CountsError for suite counts with no ``train`` circuit: a fit never uses test or
+    probe circuits.
     """
     base = _bind(profile, counts)
     names = [c.name for c in counts.circuits]
     train = train_names(names)
-    if train:
+    held_overlap: tuple[str, ...] = ()
+    too_wide: tuple[str, ...] = ()
+    if train is not None:
+        if not train:
+            raise CountsError(
+                "the counts hold suite circuits but no train circuit, and a fit never uses test"
+                " or probe circuits",
+                hint="score the fixed profile on these counts with nv score",
+            )
         train_set = set(train)
         circuits = tuple(c for c in counts.circuits if c.name in train_set)
-        held_circuits = tuple(
-            c
-            for c in counts.circuits
-            if role(c.name) in ("test_near", "test_far") and len(c.qubits) <= MAX_QUBITS
-        )
+        trained = {program_hash(c) for c in circuits}
+        held = [c for c in counts.circuits if role(c.name) in ("test_near", "test_far")]
+        too_wide = tuple(c.name for c in held if len(c.qubits) > MAX_QUBITS)
+        scorable = [c for c in held if len(c.qubits) <= MAX_QUBITS]
+        held_overlap = tuple(c.name for c in scorable if program_hash(c) in trained)
+        held_circuits = tuple(c for c in scorable if c.name not in held_overlap)
         fit_on: Literal["train", "all"] = "train"
-        split_note: str | None = None if held_circuits else "no held-out split"
+        split_note: str | None = None if held else "no held-out split"
     else:
         circuits = counts.circuits
         held_circuits = ()
@@ -531,12 +608,12 @@ def compare(
     dispersion = _dispersion(deviance, dof)
     surface, values, peaks = surface.refined(observed, CHI2_95 * dispersion, values, peaks)
 
-    fit_sha = (
-        counts.sha256
+    fitted_counts = (
+        counts
         if len(circuits) == len(counts.circuits)
-        else counts.select([c.name for c in circuits]).sha256
+        else counts.select([c.name for c in circuits])
     )
-    seed = int(fit_sha[7:23], 16)
+    seed = int(_without_lineage(fitted_counts).sha256[7:23], 16)
     fit = _Fit(surface, values, observed, estimate, peaks, shots, dispersion, seed)
     results = {axis: unfitted[axis] or fit.interval(axis) for axis in _AXES}
 
@@ -558,11 +635,7 @@ def compare(
     factors_identified = isinstance(results["gate"], ErrorFactor) and isinstance(
         results["readout"], ErrorFactor
     )
-    qualification = qualify_run(
-        counts,
-        attestation=attestation,
-        factors_identified=factors_identified,
-    )
+    qualification = qualify_run(counts, attestation=attestation)
     if qualification.suppress_inference:
         for axis in _AXES:
             est = results[axis]
@@ -574,7 +647,10 @@ def compare(
     scores = []
     for c, part, n in zip(circuits, surface.slices, shots, strict=True):
         frequencies = measured[part] / c.shots
-        if n:
+        noise_95: float | None
+        if qualification.suppress_inference:
+            noise_95 = None
+        elif n:
             noise = 0.5 * np.abs(draws[part].T / n - refits[:, part]).sum(axis=1)
             noise_95 = float(np.percentile(noise, 100 * LEVEL))
         else:
@@ -597,7 +673,14 @@ def compare(
         fixed_readout = (
             results["readout"].factor if isinstance(results["readout"], ErrorFactor) else None
         )
-        held_out = _score_held_out(profile, base, held_circuits, fixed_gate, fixed_readout)
+        held_out = _score_held_out(base, held_circuits, fixed_gate, fixed_readout)
+        held_out = replace(held_out, supplied_corrected=profile.unmodeled_error is not None)
+    qualification = finalize_qualification(
+        qualification,
+        factors_identified=factors_identified,
+        held_out_scored=0 if held_out is None else held_out.circuits_scored,
+        held_out_overlap=bool(held_overlap),
+    )
 
     notes = list(_notes(base, circuits))
     if unresolved_shots:
@@ -623,7 +706,20 @@ def compare(
         held_out=held_out,
         qualification=qualification,
         unresolved_shots=unresolved_shots,
+        held_out_overlap=held_overlap,
+        held_out_too_wide=too_wide,
     )
+
+
+def _without_lineage(counts: MeasuredCounts) -> MeasuredCounts:
+    """``counts`` without the lineage that select or split records, so that the fit seed
+    depends only on the fitted circuits and their shots."""
+    options = counts.execution.options
+    if "lineage" not in options:
+        return counts
+    kept = {k: v for k, v in options.items() if k != "lineage"}
+    execution = counts.execution.model_copy(update={"options": kept})
+    return counts.model_copy(update={"execution": execution})
 
 
 class _Surface:
@@ -1923,23 +2019,23 @@ def _brier(frequencies: np.ndarray, probs: np.ndarray) -> float:
 
 
 def _score_held_out(
-    profile: Profile,
     base: Profile,
     held_circuits: Sequence[Any],
     gate: float | None,
     readout: float | None,
 ) -> HeldOutSummary:
-    as_given = _exact(profile, held_circuits, None, None)
+    unchanged = _exact(base, held_circuits, None, None)
     fitted = _exact(base, held_circuits, gate, readout)
     rounding = _rounding(held_circuits)
     sizes = [2**c.width for c in held_circuits]
     starts = np.cumsum([0, *sizes])
     slices = [slice(int(a), int(b)) for a, b in zip(starts[:-1], starts[1:], strict=True)]
     scored: list[HeldOutCircuit] = []
+    worst: tuple[float, str] | None = None
     for c, part in zip(held_circuits, slices, strict=True):
         vec = c.vector().astype(float)
         freq = vec / c.shots
-        p_prof = np.maximum(as_given[part], 0.0)
+        p_prof = np.maximum(unchanged[part], 0.0)
         p_fit = np.maximum(fitted[part], 0.0)
         circuit_role = role(c.name)
         assert circuit_role in ("test_near", "test_far")
@@ -1959,6 +2055,11 @@ def _score_held_out(
                 unresolved_shots=int(vec[(p_fit > 0.0) & (p_fit <= rounding[part])].sum()),
             )
         )
+        index = _ideal_index(c)
+        if index is not None:
+            error = abs(float(freq[index] - p_fit[index]))
+            if worst is None or error > worst[0]:
+                worst = (error, c.name)
     total_shots = sum(c.shots for c in scored)
     mean_tvd_profile = sum(c.shots * c.tvd_profile for c in scored) / total_shots
     mean_tvd_fitted = sum(c.shots * c.tvd_fitted for c in scored) / total_shots
@@ -1976,6 +2077,11 @@ def _score_held_out(
         mean_log_loss_fitted = (
             sum(c.shots * (c.log_loss_fitted or 0.0) for c in scored) / total_shots
         )
+    log_gain = (
+        None
+        if mean_log_loss_profile is None or mean_log_loss_fitted is None
+        else mean_log_loss_profile - mean_log_loss_fitted
+    )
     return HeldOutSummary(
         circuits=tuple(scored),
         mean_tvd_profile=mean_tvd_profile,
@@ -1984,7 +2090,24 @@ def _score_held_out(
         mean_log_loss_fitted=mean_log_loss_fitted,
         mean_brier_profile=mean_brier_profile,
         mean_brier_fitted=mean_brier_fitted,
+        log_gain=log_gain,
+        quadratic_gain=mean_brier_profile - mean_brier_fitted,
+        worst_ideal_error=None if worst is None else worst[0],
+        worst_ideal_circuit=None if worst is None else worst[1],
+        circuits_scored=len({program_hash(c) for c in held_circuits}),
     )
+
+
+def _ideal_index(circuit: Any) -> int | None:
+    """The index of the one ideal result of ``circuit`` in its outcome vector, or None when
+    the circuit has no certain result."""
+    try:
+        ideal = ideal_result(circuit)
+    except NoiseVaultError:
+        return None
+    if circuit.measured is not None:
+        ideal = "".join(ideal[i] for i in circuit.measured)
+    return int(ideal, 2)
 
 
 def _evidence_text(qualification: Qualification) -> str:
@@ -2021,6 +2144,8 @@ def _factor_dict(result: FactorResult) -> dict[str, Any]:
 
 
 def _beyond_noise(score: CircuitScore) -> bool:
+    if score.shot_noise_95 is None:
+        return False
     return round(score.tvd_fitted, _TVD_DIGITS) > round(score.shot_noise_95, _TVD_DIGITS)
 
 

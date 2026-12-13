@@ -1267,6 +1267,7 @@ def layout(result: Comparison) -> list[str]:
         "evidence",
         "split",
         "held-out",
+        "not held out",
         "next",
         "note",
         "",
@@ -1573,7 +1574,8 @@ def test_suite_counts_fit_train_only_and_score_held_out_separately() -> None:
 
     lines = layout(res_full)
     assert any(line.startswith("split           train fit") for line in lines)
-    assert any(line.startswith("held-out        profile TVD ") for line in lines)
+    assert any(line.startswith("held-out        log gain ") for line in lines)
+    assert any(line.strip().startswith("calibration TVD ") for line in lines)
 
 
 def test_hardware_class_c_suppresses_intervals_and_p_value_while_simulator_runs_normally() -> None:
@@ -1603,6 +1605,8 @@ def test_hardware_class_c_suppresses_intervals_and_p_value_while_simulator_runs_
     assert isinstance(res_c.readout, ErrorFactor)
     assert (res_c.readout.low, res_c.readout.high, res_c.readout.bound) == (None, None, None)
     assert res_c.p_value is None
+    assert all(s.shot_noise_95 is None for s in res_c.circuits)
+    assert all(c["shot_noise_95"] is None for c in res_c.to_dict()["circuits"])
 
     text = str(res_c)
     assert "descriptive only (hardware class C)" in text
@@ -1647,6 +1651,166 @@ def test_suite_counts_with_wide_clifford_held_out_still_fit_train_and_score_simu
     assert res.held_out is not None
     assert "clifford_n20_d4" not in [c.name for c in res.held_out.circuits]
     assert len(res.held_out.circuits) >= 2
+
+
+def _suite_pair() -> Profile:
+    return Profile.uniform(
+        "suite-pair",
+        technology="superconducting",
+        num_qubits=2,
+        one_qubit_error=0.002,
+        two_qubit_error=0.02,
+        readout_error=0.02,
+        one_qubit_ns=30,
+        two_qubit_ns=60,
+        connectivity=[(0, 1)],
+    )
+
+
+def test_suite_counts_with_no_train_circuit_refuse_a_fit_and_point_to_nv_score() -> None:
+    from noisevault.suite import suite
+
+    profile = _suite_pair()
+    full = simulate(profile, suite(profile), shots=200, seed=3, run_at=RUN_AT)
+    names = [
+        c.name
+        for c in full.circuits
+        if (c.name.startswith("deep_") and c.name.endswith("_s2")) or c.name == "axis_d64"
+    ]
+    assert "axis_d64" in names and len(names) > 1
+
+    with pytest.raises(CountsError, match="no train circuit") as caught:
+        compare(profile, full.select(names))
+    assert "nv score" in (caught.value.hint or "")
+
+
+def test_held_out_values_compare_the_unchanged_calibration_with_the_fit() -> None:
+    from noisevault.counts import program_hash
+    from noisevault.suite import ideal_result, role, suite
+
+    profile = _suite_pair()
+    full = simulate(scaled(profile, 2.0, 1.5), suite(profile), shots=2000, seed=5, run_at=RUN_AT)
+
+    res = compare(profile, full)
+    h = res.held_out
+
+    assert h is not None and h.circuits_scored == len(h.circuits) >= 2
+    assert h.log_gain == pytest.approx(h.mean_log_loss_profile - h.mean_log_loss_fitted)
+    assert h.log_gain > 0
+    assert h.quadratic_gain == pytest.approx(h.mean_brier_profile - h.mean_brier_fitted)
+    assert h.quadratic_gain > 0
+    gate, readout = res.gates.factor, res.readout.factor
+    errors = {}
+    for c in full.circuits:
+        if role(c.name) not in ("test_near", "test_far"):
+            continue
+        try:
+            ideal = ideal_result(c)
+        except NoiseVaultError:
+            continue
+        fitted = fit._exact(profile, [c], gate, readout)
+        errors[c.name] = abs(c.counts.get(ideal, 0) / c.shots - fitted[int(ideal, 2)])
+    worst = max(errors, key=errors.__getitem__)
+    assert h.worst_ideal_circuit == worst
+    assert h.worst_ideal_error == pytest.approx(errors[worst], abs=1e-12)
+    data = res.to_dict()["held_out"]
+    assert data["baseline"] == "unchanged_calibration" and data["supplied_corrected"] is False
+    assert data["log_gain"] == h.log_gain and data["worst_ideal_circuit"] == worst
+    text = str(res)
+    assert f"log gain {h.log_gain:+.4f} nats per shot against the unchanged calibration" in text
+    assert f"worst ideal-result error {h.worst_ideal_error:.4f} on {worst}" in text
+    qual = res.qualification
+    assert qual.factors_identified is True and "fit_not_run" not in qual.ineligible_reasons
+    assert qual.split_valid and qual.interval_eligible
+
+    corrected = compare(scaled(profile, 1.3, 1.1), full)
+    assert corrected.held_out.supplied_corrected is True
+    assert corrected.held_out.mean_log_loss_profile == pytest.approx(h.mean_log_loss_profile)
+    assert "the supplied profile without its factors" in " ".join(str(corrected).split())
+
+    saved = res.fitted_profile().unmodeled_error.fit
+    trained = [c for c in full.circuits if role(c.name) == "train"]
+    assert saved.fit_circuits == tuple(c.name for c in trained)
+    assert saved.fit_programs == tuple(program_hash(c) for c in trained)
+    assert saved.root_counts == full.sha256 and saved.split_id is None
+    assert saved.qubits == tuple(dict.fromkeys(q for c in trained for q in c.measured_qubits))
+
+
+def test_a_fit_on_one_part_of_a_split_records_the_split() -> None:
+    from noisevault.counts import counts_lineage
+    from noisevault.suite import suite
+
+    profile = _suite_pair()
+    full = simulate(scaled(profile, 2.0, 1.5), suite(profile), shots=2000, seed=5, run_at=RUN_AT)
+    train, _ = full.split(0.5, seed=1)
+
+    saved = compare(profile, train).fitted_profile().unmodeled_error.fit
+
+    assert saved.counts == train.sha256 and saved.root_counts == full.sha256
+    assert saved.split_id == counts_lineage(train)["split_id"]
+    assert saved.split_partition == "first"
+
+
+def test_a_held_out_circuit_with_a_training_program_is_not_scored() -> None:
+    from noisevault.suite import role, suite
+
+    profile = _suite_pair()
+    circuits = list(suite(profile))
+    trained = next(c for c in circuits if role(c.name) == "train" and c.ops)
+    circuits.append(trained.model_copy(update={"name": "qubits_copy"}))
+    counts = simulate(profile, circuits, shots=500, seed=2, run_at=RUN_AT)
+
+    res = compare(profile, counts)
+
+    assert res.held_out_overlap == ("qubits_copy",)
+    assert res.held_out is not None
+    assert "qubits_copy" not in [c.name for c in res.held_out.circuits]
+    assert "held_out_overlap" in res.qualification.ineligible_reasons
+    assert not res.qualification.split_valid and not res.qualification.interval_eligible
+    assert res.to_dict()["held_out_overlap"] == ["qubits_copy"]
+    assert "qubits_copy not scored: the same program as a training circuit" in " ".join(
+        str(res).split()
+    )
+
+
+def test_wide_test_circuits_that_no_exact_score_runs_leave_the_split_unscored() -> None:
+    from noisevault.suite import role, suite
+
+    pair = _suite_pair()
+    line = Profile.uniform(
+        "line-20",
+        technology="superconducting",
+        num_qubits=20,
+        one_qubit_error=0.002,
+        two_qubit_error=0.02,
+        readout_error=0.02,
+        one_qubit_ns=30,
+        two_qubit_ns=60,
+        connectivity=[(q, q + 1) for q in range(19)],
+    )
+    trained = [c for c in suite(pair) if role(c.name) == "train"]
+    data = simulate(scaled(line, 2.0, 1.5), trained, shots=1000, seed=3, run_at=RUN_AT).to_dict()
+    for name in ("clifford_a", "clifford_b"):
+        data["circuits"].append(
+            {
+                "name": name,
+                "qubits": list(range(20)),
+                "ops": [],
+                "shots": 1000,
+                "counts": {"0" * 20: 1000},
+            }
+        )
+    counts = MeasuredCounts.model_validate(data)
+
+    res = compare(line, counts)
+
+    assert res.held_out is None and res.held_out_too_wide == ("clifford_a", "clifford_b")
+    qual = res.qualification
+    assert "held_out_not_scored" in qual.ineligible_reasons
+    assert not qual.split_valid and not qual.interval_eligible
+    assert "more than 10 qubits" in " ".join(str(res).split())
+    saved = res.fitted_profile().unmodeled_error.fit
+    assert set(saved.qubits) <= {0, 1} and len(counts.qubits) == 20
 
 
 if __name__ == "__main__":

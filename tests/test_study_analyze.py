@@ -160,7 +160,8 @@ def test_two_factor_beats_the_calibration_when_the_device_has_more_gate_error(
 ) -> None:
     row = _row(result)
     test = _test(row, "two_factor", "calibration", "test_near")
-    assert test["winner"] == "two_factor"
+    assert test["winner"] is None
+    assert test["log"]["difference"] > 0 and test["log"]["p_value"] < 0.05
     assert row["fits"]["two_factor"]["gates"]["factor"] == pytest.approx(2.0, rel=0.15)
     assert row["fits"]["readout_measured"]["gates"] == pytest.approx(2.0, rel=0.15)
     assert (
@@ -269,7 +270,7 @@ def test_the_output_holds_no_counts_and_no_path(result: dict[str, Any]) -> None:
     assert str(root) not in text
     assert "best-deep" not in text
     assert ".json" not in text
-    assert "| two_factor | calibration | test_near | two_factor |" in text
+    assert "| two_factor | calibration | test_near | neither |" in text
 
 
 def test_the_command_line_skips_a_tree_with_no_deep_run(tmp_path: Path) -> None:
@@ -568,8 +569,9 @@ def test_the_clifford_block_ranks_two_factor_above_the_calibration(clifford_resu
         for t in block["paired"]
         if (t["a"], t["b"], t["circuits"]) == ("two_factor", "calibration", "all")
     )
-    assert together["winner"] == "two_factor"
-    assert together["qubit"]["log"]["better"] == "a"
+    assert together["winner"] is None
+    assert together["qubit"]["log"]["better"] == "neither"
+    assert together["qubit"]["log"]["difference"] > 0 and together["qubit"]["log"]["p_value"] < 0.05
     assert 0 < together["qubit"]["sampling_ratio"] < 1
     assert together["wrong"]["sampling_ratio"] > 0
     # The score of the ideal bit string and the quadratic wrong-bit score are values only.
@@ -1001,4 +1003,6 @@ def test_the_model_before_takes_the_factors_of_the_run_5_to_9_days_before(
     row = copy.deepcopy(_row(result))
     analyze._add_before(row, [older, row], path)
     assert row["before"]["factors"] == {"gates": 5.0, "readout": 1.0}
-    assert _test(row, "two_factor_before", "two_factor", "test4")["winner"] == "two_factor"
+    before_test = _test(row, "two_factor_before", "two_factor", "test4")
+    assert before_test["winner"] is None
+    assert before_test["log"]["difference"] < 0 and before_test["log"]["p_value"] < 0.05

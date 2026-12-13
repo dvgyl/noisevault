@@ -1460,7 +1460,7 @@ def score(
             if ranking is not None:
                 for line in ranking.summary(counts_file=counts, width=out.width).splitlines():
                     out.print(Text(line), soft_wrap=True)
-            elif measured.source == "hardware":
+            elif measured.source == "hardware" and wide_report is None:
                 from .qualification import qualify_run
                 from .score import _evidence_text
 

@@ -33,6 +33,7 @@ from noisevault.compare import NOTE as COMPARE_NOTE
 from noisevault.counts import PlannedCircuit, plan, simulate
 from noisevault.errors import SourceDataError, SourceUnavailable, install_hint
 from noisevault.profile import Profile
+from noisevault.reference import Op
 
 runner = CliRunner()
 
@@ -2220,6 +2221,7 @@ def _layout(lines: list[str]) -> None:
         "evidence",
         "split",
         "held-out",
+        "not held out",
         "next",
         "note",
         "",
@@ -2293,6 +2295,7 @@ def test_a_narrow_terminal_gets_compare_lines_that_fit_and_break_between_words(
         "evidence",
         "split",
         "held-out",
+        "not held out",
         "next",
         "note",
         "",
@@ -2366,7 +2369,9 @@ def test_compare_cli_suppresses_class_c_intervals_and_reports_suite_held_out(
     suite_lines = _unstyled(suite_res.stdout).splitlines()
     _layout(suite_lines)
     assert any(line.startswith("split           train fit") for line in suite_lines)
-    assert any(line.startswith("held-out        profile TVD ") for line in suite_lines)
+    assert any(line.startswith("held-out        log gain ") for line in suite_lines)
+    assert any("against the unchanged calibration" in line for line in suite_lines)
+    assert any(line.strip().startswith("worst ideal-result error ") for line in suite_lines)
 
 
 def _pair(folder: Path) -> tuple[str, str]:
@@ -2642,3 +2647,46 @@ if __name__ == "__main__":
         assert result.exit_code == 0, result.output
         (FITS / f"{name}.txt").write_text(_unstyled(result.stdout), encoding="utf-8")
         print(f"wrote tests/fixtures/compare/{name}.txt")
+
+
+def test_nv_score_of_a_profile_fitted_on_the_counts_shows_the_training_improvement_only(
+    tmp_path: Path,
+) -> None:
+    toy = Profile.uniform(
+        "toy", technology="superconducting", num_qubits=1, one_qubit_error=0.01, readout_error=0.02
+    )
+    truth = toy.model_copy(
+        update={"unmodeled_error": {"gates": {"factor": 3.0}, "readout": {"factor": 2.0}}}
+    )
+    flips = PlannedCircuit(name="flips", qubits=(0,), ops=(Op("x", (0,)),) * 9)
+    run_at = datetime(2026, 4, 16, 9, 30, tzinfo=UTC)
+    data = simulate(truth, (flips, *plan(toy)), shots=20_000, seed=4, run_at=run_at)
+    train, held = data.split(0.5, seed=1)
+    paths = {
+        "toy": toy.save(tmp_path / "toy.json"),
+        "fit": toy.compare(data).fitted_profile().save(tmp_path / "fit.json"),
+        "train_fit": toy.compare(train).fitted_profile().save(tmp_path / "train_fit.json"),
+        "data": data.save(tmp_path / "data.counts.json"),
+        "held": held.save(tmp_path / "held.counts.json"),
+    }
+
+    def run(fit: str, counts: str, *extra: str) -> Result:
+        args = ["score", str(paths[fit]), str(paths["toy"]), str(paths[counts]), *extra]
+        return runner.invoke(app, args, env={"COLUMNS": "100"})
+
+    reused = json.loads(run("fit", "data", "--json").stdout)
+    (test,) = reused["paired"]
+    assert test["reason"] == "training_reuse" and test["better"] == "neither"
+    assert test["log"]["p_value"] is test["log"]["z"] is test["log"]["standard_error"] is None
+    assert test["log"]["difference"] is not None
+    by_ref = {m["ref"]: m for m in reused["models"]}
+    assert by_ref[str(paths["fit"])]["training_overlap"] == "reused"
+    text = " ".join(run("fit", "data").stdout.split())
+    assert f"note on {paths['fit']}: the profile was fitted on shots of these counts" in text
+    assert "training improvement only" in text and "p =" not in text
+
+    independent = json.loads(run("train_fit", "held", "--json").stdout)
+    (test,) = independent["paired"]
+    assert test["log"]["outcome"] == "tested" and test["log"]["p_value"] is not None
+    assert test["log"]["diagnostic"] == "approximate_normal" and test["better"] == "neither"
+    assert all(m["training_overlap"] is None for m in independent["models"])

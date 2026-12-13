@@ -31,6 +31,7 @@ become smaller with more shots. The tests of the bit score and of the count scor
 the sampling variance of both forecasts to the shot variance (see :func:`compare`). A test gives
 no verdict when its sampling variance is larger than its shot variance. A test also gives no
 verdict when a forecast has fewer than ``MIN_SAMPLES`` samples where the variance needs them.
+In this version no test names a better model: the normal values are approximate diagnostics.
 
 This module needs Stim (the ``stim`` extra) for :func:`score_wide` and :func:`score_detectors`.
 """
@@ -54,8 +55,23 @@ from .conversion import UnknownGates
 from .counts import COUNTS_FORMAT, Execution, MeasuredCounts, ProfileBinding
 from .errors import CountsError, NoiseVaultError, joined, plural
 from .profile import Profile, ref_on_day
+from .qualification import ClassBAttestation, Qualification, more_restrictive, qualify_run
 from .reference import MAX_QUBITS
-from .score import LEVEL, Choice, RuleTest, _columns, _log, _number, rule_test
+from .score import (
+    _NO_WINNER,
+    LEVEL,
+    Outcome,
+    RuleTest,
+    TestReason,
+    TrainingOverlap,
+    _columns,
+    _evidence_text,
+    _log,
+    _number,
+    overlap_note,
+    rule_test,
+    training_overlap,
+)
 
 if TYPE_CHECKING:
     from .counts import MeasuredCircuit, PlannedCircuit
@@ -387,9 +403,10 @@ def with_sampling(
     """``test`` over ``shots`` shots, with the sampling ``variance`` added to the variance of its
     summed difference.
 
-    The test gives no verdict when ``variance`` is larger than the shot variance. It also gives
-    no verdict when ``few`` says that a marginal or a cell has too few samples. A test with no
-    value stays as it is.
+    The result never names a better model: its normal values are approximate diagnostics (see
+    ``noisevault.score.RuleTest``). The reason is "insufficient_evidence" when the p-value is
+    at or above ``LEVEL``, when ``variance`` is larger than the shot variance, or when ``few``
+    says that a marginal or a cell has too few samples. A test with no value stays as it is.
     """
     if test.outcome != "tested" or test.difference is None or test.standard_error is None:
         return test, Sampling(variance, 0.0, "few_samples" if few else None)
@@ -399,15 +416,25 @@ def with_sampling(
     if error == 0:
         # No shot variance and no sampling variance: no test, but the difference stays.
         reason: NoVerdict = "few_samples" if few else "no_variance"
-        found = RuleTest(test.rule, "tested", test.difference, 0.0, None, None, "neither")
+        found = RuleTest(
+            test.rule, "tested", test.difference, None, None, None, "neither", "numerical_failure"
+        )
         return found, Sampling(variance, shot_variance, reason)
     z = total / error
     p_value = math.erfc(abs(z) / math.sqrt(2))
     too_large = variance > shot_variance
     why: NoVerdict | None = "few_samples" if few else "sampling_variance" if too_large else None
     sampling = Sampling(variance, shot_variance, why)
-    better: Choice = "neither" if p_value >= LEVEL or why else "a" if z > 0 else "b"
-    found = RuleTest(test.rule, "tested", test.difference, error / shots, z, p_value, better)
+    verdict: TestReason
+    if why is not None or p_value >= LEVEL:
+        verdict = "insufficient_evidence"
+    elif test.reason == "pooling_sensitive":
+        verdict = "pooling_sensitive"
+    else:
+        verdict = "diagnostic_only"
+    found = RuleTest(
+        test.rule, "tested", test.difference, error / shots, z, p_value, "neither", verdict
+    )
     return found, sampling
 
 
@@ -453,6 +480,11 @@ class ModelScore:
     forecast share of shots with
     no event. ``few_samples`` is True when a bit or a measured count cell has fewer than
     ``MIN_SAMPLES`` samples. Then a test with this model can give no verdict.
+
+    On hardware Class C counts the score holds no inferential value: ``rate_p`` and ``errors``
+    are empty, ``events_error`` and ``events_shot_error`` are None, and ``events_margin`` is
+    infinite. ``training_overlap`` is "reused" when the profile was fitted on shots of the
+    scored counts, and "unknown" when its fit records no lineage.
     """
 
     name: str
@@ -462,19 +494,21 @@ class ModelScore:
     errors: tuple[float, ...] = field(repr=False)
     rate_p: tuple[float, ...] = field(repr=False)
     events: float
-    events_error: float
-    events_shot_error: float
+    events_error: float | None
+    events_shot_error: float | None
     events_sampled: float
     events_margin: float
     none: float
     scores: Scores
     few_samples: bool
+    training_overlap: TrainingOverlap | None = None
 
 
 @dataclass(frozen=True)
 class EventTest:
-    """The paired test of model ``a`` (the best) against model ``b`` on the bit score and on
-    the count score. The bit score decides ``better``."""
+    """The paired comparison of model ``a`` (first by bit score) and model ``b`` on the bit
+    score and on the count score. ``better`` follows the bit score, which names no better
+    model in this version (see ``noisevault.score.RuleTest``)."""
 
     a: str
     b: str
@@ -499,6 +533,10 @@ class EventScore:
 
     The bit score treats the bits as independent, so it does not see a correlation between bits.
     The count score sees a part of the correlations, through the spread of the number of events.
+
+    ``qualification`` is the qualification of the counts of a wide score, or None. On hardware
+    Class C counts, the report keeps descriptive values only: ``events_error`` is None and no
+    test holds a normal value.
     """
 
     kind: Kind
@@ -507,16 +545,23 @@ class EventScore:
     shots: int
     bits: tuple[Bit, ...] = field(repr=False)
     events: float
-    events_error: float
+    events_error: float | None
     none: float
     models: tuple[ModelScore, ...]
     tests: tuple[EventTest, ...]
+    qualification: Qualification | None = None
+
+    @property
+    def _suppressed(self) -> bool:
+        return self.qualification is not None and self.qualification.suppress_inference
 
     def summary(self, *, width: int = _WIDTH) -> str:
         """The report as text: the measured events, the forecast of each model, the bits with
         the largest differences, and the paired tests."""
         prose = min(width, _WIDTH)
         lines = _wrap(self._head(), prose, "  ")
+        if self.qualification is not None and self.qualification.device_type == "qpu":
+            lines += _wrap(f"evidence {_evidence_text(self.qualification)}", prose, "  ")
         measured = (
             f"measured: {_count(self.events)} events per shot,"
             f" no event in {_share(self.none)} of the shots"
@@ -541,6 +586,9 @@ class EventScore:
             if shown:
                 text = f"largest differences, forecast against measured: {shown}"
                 lines += ["  " + part for part in _wrap(text, prose - 2, "  ")]
+            note = overlap_note(m.training_overlap)
+            if note is not None:
+                lines += ["  " + part for part in _wrap(f"note: {note}", prose - 2, "  ")]
         for test in self.tests:
             lines += ["", f"{test.b} against {test.a}:"]
             for name, rule, sampling, few in (
@@ -566,6 +614,10 @@ class EventScore:
             "circuits": list(self.circuits),
             "shots": self.shots,
             "level": LEVEL,
+            "evidence_class": (
+                None if self.qualification is None else self.qualification.evidence_class
+            ),
+            "qualification": (None if self.qualification is None else self.qualification.to_dict()),
             "measured": {
                 "events_per_shot": self.events,
                 "events_error": self.events_error,
@@ -585,6 +637,7 @@ class EventScore:
                     "events_verdict": self.events_verdict(m),
                     "no_event": m.none,
                     "few_samples": m.few_samples,
+                    "training_overlap": m.training_overlap,
                     "scores": {
                         "bit": m.scores.bit_log,
                         "count": m.scores.count_log,
@@ -613,7 +666,11 @@ class EventScore:
                     "shots": bit.shots,
                     "measured": bit.measured,
                     "forecast": {n: m.rates[i] for n, m in zip(names, self.models, strict=True)},
-                    "error": {n: m.errors[i] for n, m in zip(names, self.models, strict=True)},
+                    "error": (
+                        None
+                        if self._suppressed
+                        else {n: m.errors[i] for n, m in zip(names, self.models, strict=True)}
+                    ),
                 }
                 for i, bit in enumerate(self.bits)
             ],
@@ -651,7 +708,7 @@ class EventScore:
             if ratio == "-":
                 return "no proved difference in the number of events"
             return f"{ratio} times the measured number of events, no proved difference"
-        error = math.hypot(m.events_shot_error, m.events_error)
+        error = math.hypot(m.events_shot_error or 0.0, m.events_error or 0.0)
         z = (m.events_sampled - self.events) / error if error > 0 else None
         size = "" if z is None else f" (z = {z:.1f})"
         return f"{side} events{times}{size}"
@@ -659,6 +716,8 @@ class EventScore:
     def _different_bits(self, m: ModelScore) -> str:
         """The bits whose forecast rate differs most from the measured rate. Each difference
         must be more than chance after a Bonferroni correction for the number of bits."""
+        if not m.rate_p:
+            return ""
         f, q, p = np.array([b.measured for b in self.bits]), np.array(m.rates), m.rate_p
         chosen = [i for i in np.argsort(p, kind="stable") if p[i] < LEVEL / len(self.bits)]
         many = len(self.circuits) > 1
@@ -729,6 +788,8 @@ def score_wide(
     circuits: Iterable[str] | None = None,
     samples: int = SAMPLES,
     seed: int = 0,
+    attestation: ClassBAttestation | None = None,
+    qualification: Qualification | None = None,
 ) -> EventScore:
     """Score each model on the wide Clifford circuits of ``counts``, from Stim samples.
 
@@ -739,6 +800,11 @@ def score_wide(
     each model for each circuit. The same counts, models, ``samples`` and ``seed`` give the same
     report.
 
+    The qualification comes from the counts and ``attestation``. A ``qualification`` can only
+    make it more restrictive. Hardware Class C counts keep descriptive values only, with no
+    p-value, z, standard error, interval or verdict. A model fitted on shots of these counts
+    gives the training improvement only.
+
     Raises ImportError with the install command when Stim is missing. Raises CountsError for an
     unknown circuit name or for no wide circuit. Raises NoiseVaultError for a gate outside
     ``noisevault.wide.CLIFFORD`` and for a circuit with no certain result.
@@ -746,6 +812,7 @@ def score_wide(
     wide.stim_module()
     _check_samples(samples)
     named = _named(models)
+    qual = more_restrictive(qualify_run(counts, attestation=attestation), qualification)
     chosen = _wide_circuits(counts, circuits)
     groups = []
     for c in chosen:
@@ -771,7 +838,8 @@ def score_wide(
             except NoiseVaultError as exc:
                 raise type(exc)(f"model {name}: {exc.message}", hint=exc.hint) from None
         forecasts[name] = (profile, found)
-    return _report("wide", counts.sha256, groups, forecasts)
+    overlaps = {name: training_overlap(profile, counts) for name, profile in named.items()}
+    return _report("wide", counts.sha256, groups, forecasts, qualification=qual, overlaps=overlaps)
 
 
 def score_detectors(
@@ -902,7 +970,12 @@ def _report(
     counts: str | None,
     groups: Sequence[tuple[str | None, Events, list[Bit]]],
     forecasts: Mapping[str, tuple[Profile | None, list[Sampled]]],
+    *,
+    qualification: Qualification | None = None,
+    overlaps: Mapping[str, TrainingOverlap | None] | None = None,
 ) -> EventScore:
+    suppress = qualification is not None and qualification.suppress_inference
+    overlaps = overlaps or {}
     measured = [events for _, events, _ in groups]
     shots = sum(m.shots for m in measured)
     hist = [_histogram(m) for m in measured]
@@ -943,19 +1016,26 @@ def _report(
                 profile=profile,
                 samples=max(f.samples for f in found),
                 rates=tuple(map(float, rates)),
-                errors=tuple(map(float, np.sqrt(rates * (1 - rates) / samples))),
-                rate_p=tuple(
-                    two_sample_p_value(round(b.measured * b.shots), b.shots, int(k), int(n))
-                    for b, k, n in zip(bits, sampled, samples, strict=True)
+                errors=(
+                    () if suppress else tuple(map(float, np.sqrt(rates * (1 - rates) / samples)))
+                ),
+                rate_p=(
+                    ()
+                    if suppress
+                    else tuple(
+                        two_sample_p_value(round(b.measured * b.shots), b.shots, int(k), int(n))
+                        for b, k, n in zip(bits, sampled, samples, strict=True)
+                    )
                 ),
                 events=forecast_events / shots,
-                events_error=math.sqrt(forecast_spread) / shots,
-                events_shot_error=math.sqrt(shot_spread) / shots,
+                events_error=None if suppress else math.sqrt(forecast_spread) / shots,
+                events_shot_error=None if suppress else math.sqrt(shot_spread) / shots,
                 events_sampled=sampled_events / shots,
-                events_margin=margin / shots,
+                events_margin=math.inf if suppress else margin / shots,
                 none=sum(m.shots * f.none for m, f in zip(measured, found, strict=True)) / shots,
                 scores=scores(measured, found),
                 few_samples=few,
+                training_overlap=overlaps.get(name),
             )
         )
     models.sort(key=lambda m: -m.scores.bit_log)
@@ -964,15 +1044,15 @@ def _report(
     tests = []
     for other in models[1:]:
         result = compare(measured, by_name[best], by_name[other.name])
+        bit, count = result.bit_log, result.count_log
+        if suppress:
+            bit = _without_inference(bit, "descriptive", "class_c_hardware")
+            count = _without_inference(count, "descriptive", "class_c_hardware")
+        elif "reused" in (overlaps.get(best), overlaps.get(other.name)):
+            bit = _without_inference(bit, "training_reuse", "training_reuse")
+            count = _without_inference(count, "training_reuse", "training_reuse")
         tests.append(
-            EventTest(
-                best,
-                other.name,
-                result.bit_log,
-                result.count_log,
-                result.bit_sampling,
-                result.count_sampling,
-            )
+            EventTest(best, other.name, bit, count, result.bit_sampling, result.count_sampling)
         )
     return EventScore(
         kind=kind,
@@ -981,11 +1061,19 @@ def _report(
         shots=shots,
         bits=bits,
         events=float(events),
-        events_error=math.sqrt(spread) / shots,
+        events_error=None if suppress else math.sqrt(spread) / shots,
         none=sum(float(h[0]) for h in hist) / shots,
         models=tuple(models),
         tests=tuple(tests),
+        qualification=qualification,
     )
+
+
+def _without_inference(test: RuleTest, outcome: Outcome, reason: TestReason) -> RuleTest:
+    difference = (
+        test.difference if test.difference is not None and math.isfinite(test.difference) else None
+    )
+    return RuleTest(test.rule, outcome, difference, None, None, None, "neither", reason)
 
 
 def _named(models: Models) -> dict[str, Profile]:
@@ -1120,10 +1208,19 @@ def _test_phrase(test: RuleTest, sampling: Sampling, a: str, b: str, few: str) -
     """One test in words. ``few`` says where a forecast can have too few samples."""
     if test.outcome == "identical":
         return "no difference (the forecasts give the same scores)"
+    if test.outcome in ("descriptive", "training_reuse"):
+        why = (
+            "hardware class C, no test"
+            if test.outcome == "descriptive"
+            else "training improvement only, a profile was fitted on these shots"
+        )
+        if test.difference is None:
+            return f"descriptive only ({why})"
+        return f"mean difference {_number(test.difference)} per shot ({why})"
     stats = (
         ""
         if test.z is None or test.p_value is None
-        else f" (z = {test.z:.2f}, p = {test.p_value:.2g})"
+        else f" (approximate normal diagnostic z = {test.z:.2f}, p = {test.p_value:.2g})"
     )
     if sampling.reason == "few_samples":
         return (
@@ -1137,10 +1234,9 @@ def _test_phrase(test: RuleTest, sampling: Sampling, a: str, b: str, few: str) -
         )
     if test.difference is None or test.z is None:
         return "no test, because the score difference is the same in each shot"
-    if test.better == "neither":
-        return f"no difference at the 5% level{stats}"
-    winner, loser = (a, b) if test.better == "a" else (b, a)
-    return f"{winner} is better by {_number(abs(test.difference))} per shot than {loser}{stats}"
+    lead = "equal scores" if test.difference == 0 else f"{a if test.difference > 0 else b} higher"
+    why = _NO_WINNER.get(test.reason or "", "no winner")
+    return f"mean difference {_number(test.difference)} per shot, {lead}{stats}; {why}"
 
 
 def _count(value: float) -> str:
@@ -1259,8 +1355,8 @@ def _shot_test(sets: list[tuple[np.ndarray, np.ndarray, np.ndarray]]) -> RuleTes
 
     The outcome is ``identical`` only when each difference is 0. Each shot can have the same
     difference that is not 0. Then the shot variance is 0, and the result keeps the difference
-    with the standard error 0 and no z. :func:`with_sampling` then adds the sampling variance
-    and decides on the test."""
+    with the standard error 0 and no z. :func:`with_sampling` then adds the sampling variance.
+    The result names no better model."""
     total, variance, shots, scale = 0.0, 0.0, 0.0, 0.0
     for times, score_a, score_b in sets:
         d = score_a - score_b
@@ -1273,10 +1369,10 @@ def _shot_test(sets: list[tuple[np.ndarray, np.ndarray, np.ndarray]]) -> RuleTes
         scale += n * float(np.abs(d).max())
     error = math.sqrt(variance)
     if scale == 0:
-        return RuleTest("log", "identical", 0.0, 0.0, None, None, "neither")
+        return RuleTest("log", "identical", 0.0, 0.0, None, None, "neither", "identical_forecasts")
     if error <= 1e-12 * scale:
         return RuleTest("log", "tested", total / shots, 0.0, None, None, "neither")
     z = total / error
     p_value = math.erfc(abs(z) / math.sqrt(2))
-    better: Choice = "neither" if p_value >= LEVEL else "a" if z > 0 else "b"
-    return RuleTest("log", "tested", total / shots, error / shots, z, p_value, better)
+    reason: TestReason = "insufficient_evidence" if p_value >= LEVEL else "diagnostic_only"
+    return RuleTest("log", "tested", total / shots, error / shots, z, p_value, "neither", reason)

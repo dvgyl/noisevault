@@ -265,7 +265,7 @@
     },
     "CountsFit": {
       "additionalProperties": false,
-      "description": "The counts that the fit used. Every field is required, ``p_value`` included.",
+      "description": "The counts that the fit used. The first seven fields are required, ``p_value`` included.\n\nThe optional fields record the lineage of the fitted shots: the root counts, the split and\nits part, and the name and physical program hash of each fitted circuit. A file leaves out\nan optional field that is None.",
       "properties": {
         "counts": {
           "pattern": "^sha256:[0-9a-f]{64}$",
@@ -316,6 +316,81 @@
           "minimum": 0,
           "title": "Impossible Shots",
           "type": "integer"
+        },
+        "root_counts": {
+          "anyOf": [
+            {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Root Counts"
+        },
+        "split_id": {
+          "anyOf": [
+            {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Split Id"
+        },
+        "split_partition": {
+          "anyOf": [
+            {
+              "enum": [
+                "first",
+                "second"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Split Partition"
+        },
+        "fit_circuits": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fit Circuits"
+        },
+        "fit_programs": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fit Programs"
         }
       },
       "required": [

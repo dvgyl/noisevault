@@ -112,7 +112,9 @@ def noisy_circuit(profile: Profile, circuit: PlannedCircuit) -> tuple[Any, np.nd
     The Stim circuit measures every circuit qubit at the end, circuit qubit i into record i,
     with no readout error. The array has one row for each circuit qubit: P(1 | 0) and P(0 | 1).
     A gate with no calibration on its qubits raises MissingCalibrationError, as for
-    ``simulate``. An op that is not in ``CLIFFORD`` raises NoiseVaultError.
+    ``simulate``. An op that is not in ``CLIFFORD`` raises NoiseVaultError. The forecast models
+    no effect of ``profile.effects``, so an effect with ``allow`` "exact" or "approximate"
+    raises UnsupportedEffect.
     """
     if circuit.measured is not None:
         raise NoiseVaultError(
@@ -123,6 +125,7 @@ def noisy_circuit(profile: Profile, circuit: PlannedCircuit) -> tuple[Any, np.nd
     stim = stim_module()
     table, physical = profile.table, circuit.qubits
     report = Report.start(profile, "reference", None, unknown_gates="error")
+    report.record_effects(profile.effects)
     twirls: dict[tuple[Any, ...], tuple[float, ...] | None] = {}
     out = stim.Circuit()
     for op in circuit.ops:

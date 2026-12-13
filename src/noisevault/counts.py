@@ -570,10 +570,18 @@ class MeasuredCounts(_Model):
         chosen = [c for c in self.circuits if c.name in wanted]
         if len(chosen) == len(self.circuits):
             return self
-        lineage = {
+        lineage: dict[str, Any] = {
             **self._lineage_base("select", chosen),
             "selected_circuits": [c.name for c in chosen],
         }
+        parent = counts_lineage(self)
+        if (
+            parent is not None
+            and isinstance(parent.get("split_id"), str)
+            and parent.get("partition") in ("first", "second")
+        ):
+            lineage["split_id"] = parent["split_id"]
+            lineage["partition"] = parent["partition"]
         return self._derived([c.model_dump(mode="json") for c in chosen], lineage)
 
     def split(self, fraction: float, seed: int) -> tuple[MeasuredCounts, MeasuredCounts]:

@@ -182,16 +182,29 @@ def unseen_check(
     }
 
 
+def _diagnostic_direction(test: Any) -> Choice:
+    if test.p_value is None or test.difference is None or test.p_value >= LEVEL:
+        return "neither"
+    if test.difference > 0:
+        return "a"
+    if test.difference < 0:
+        return "b"
+    return "neither"
+
+
 def hidden_check(
     jobs: int = HIDDEN_JOBS, shots: int = HIDDEN_SHOTS, seed: int = HIDDEN_SEED
 ) -> dict[str, Any]:
-    """The verdicts of the three forms of the test on ``jobs`` simulated jobs of the hidden case.
+    """The verdicts and approximate normal diagnostics on ``jobs`` simulated jobs of the
+    hidden case.
 
-    ``verdicts`` gives, for each form, the fraction of jobs with a verdict for a and for b.
+    ``verdicts`` records ``RuleTest.better`` (descriptive default). ``diagnostic_verdicts``
+    records the normal-diagnostic side at ``p < LEVEL``.
     """
     a, b, truth = hidden_model(A_RARE), hidden_model(B_RARE), hidden_truth()
     difference = np.log(a) - np.log(b)
     found: dict[str, list[Choice]] = {form: [] for form in HIDDEN_FORMS}
+    diagnostic: dict[str, list[Choice]] = {form: [] for form in HIDDEN_FORMS[:2]}
     occurred = 0
     rng = np.random.default_rng(seed)
     for _ in range(jobs):
@@ -200,6 +213,7 @@ def hidden_check(
         for form, group_rare in zip(HIDDEN_FORMS[:2], (True, False), strict=True):
             test = rule_test("log", [(counts, a, b)], np.log, group_rare=group_rare)
             found[form].append(test.better)
+            diagnostic[form].append(_diagnostic_direction(test))
         found["no step"].append(natural_verdict(counts, difference))
     return {
         "jobs": jobs,
@@ -213,6 +227,10 @@ def hidden_check(
         "verdicts": {
             form: {"a": choices.count("a") / jobs, "b": choices.count("b") / jobs}
             for form, choices in found.items()
+        },
+        "diagnostic_verdicts": {
+            form: {"a": choices.count("a") / jobs, "b": choices.count("b") / jobs}
+            for form, choices in diagnostic.items()
         },
     }
 

@@ -527,7 +527,12 @@ class ErrorFactor(_Model):
 
 
 class CountsFit(_Model):
-    """The counts that the fit used. Every field is required, ``p_value`` included."""
+    """The counts that the fit used. The first seven fields are required, ``p_value`` included.
+
+    The optional fields record the lineage of the fitted shots: the root counts, the split and
+    its part, and the name and physical program hash of each fitted circuit. A file leaves out
+    an optional field that is None.
+    """
 
     counts: Sha256
     source: CountsSource
@@ -536,6 +541,11 @@ class CountsFit(_Model):
     calibration: Fingerprint
     p_value: Probability | None
     impossible_shots: Annotated[int, Strict(), Field(ge=0)]
+    root_counts: Sha256 | None = None
+    split_id: Sha256 | None = None
+    split_partition: Literal["first", "second"] | None = None
+    fit_circuits: Annotated[tuple[str, ...], Field(min_length=1)] | None = None
+    fit_programs: Annotated[tuple[Sha256, ...], Field(min_length=1)] | None = None
 
     @model_validator(mode="after")
     def _consistent(self) -> CountsFit:
@@ -544,12 +554,24 @@ class CountsFit(_Model):
             raise ValueError(f"qubit {repeated[0]} is listed twice")
         if self.impossible_shots and self.p_value != 0:
             raise ValueError(f"impossible_shots is {self.impossible_shots}, so p_value must be 0")
+        if (self.split_id is None) != (self.split_partition is None):
+            raise ValueError("give split_id and split_partition together")
+        circuits, programs = self.fit_circuits, self.fit_programs
+        if circuits is not None and programs is not None and len(circuits) != len(programs):
+            raise ValueError("fit_programs needs one program hash for each of fit_circuits")
         return self
 
     @model_serializer(mode="wrap")
     def _keep_nulls(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data = handler(self)
-        return {name: data.get(name) for name in type(self).model_fields}
+        return {
+            name: data.get(name)
+            for name in type(self).model_fields
+            if name not in _FIT_LINEAGE or data.get(name) is not None
+        }
+
+
+_FIT_LINEAGE = ("root_counts", "split_id", "split_partition", "fit_circuits", "fit_programs")
 
 
 class UnmodeledError(_Model):

@@ -8,9 +8,9 @@ from conftest import require
 
 stim = require("stim")
 
-from noisevault import check, gates  # noqa: E402
+from noisevault import check, events, gates  # noqa: E402
 from noisevault.counts import PlannedCircuit  # noqa: E402
-from noisevault.errors import NoiseVaultError  # noqa: E402
+from noisevault.errors import NoiseVaultError, UnsupportedEffect  # noqa: E402
 from noisevault.profile import Profile  # noqa: E402
 from noisevault.reference import Op, probabilities  # noqa: E402
 from noisevault.wide import CLIFFORD, counts, ideal_bits, noisy_circuit, sample  # noqa: E402
@@ -147,3 +147,78 @@ def test_an_op_outside_the_clifford_table_is_refused_by_name() -> None:
 
     with pytest.raises(NoiseVaultError, match=r"circuit t: rz\(0.785398\) is not a Clifford"):
         noisy_circuit(_line(None, 40.0), circuit)
+
+
+LEAKAGE = {"type": "leakage", "gate": "cx", "prob": 1e-4}
+# A mirror circuit with one certain result, 0100.
+MIRROR = (
+    Op("x", (1,)),
+    Op("cx", (0, 1)),
+    Op("cx", (0, 1)),
+    Op("cx", (2, 3)),
+    Op("cx", (2, 3)),
+)
+
+
+def _with_effect(profile: Profile, allow: str) -> Profile:
+    return Profile.model_validate(profile.to_dict() | {"effects": [{**LEAKAGE, "allow": allow}]})
+
+
+def _chain(n: int) -> Profile:
+    data = Profile.uniform(
+        f"chain_{n}",
+        technology="superconducting",
+        num_qubits=n,
+        connectivity=[(q, q + 1) for q in range(n - 1)],
+        one_qubit_error=1e-3,
+        two_qubit_error=1e-2,
+        readout_error=2e-2,
+        one_qubit_ns=32.0,
+        two_qubit_ns=68.0,
+    ).to_dict()
+    data["gates"] = {k: v for k, v in data["gates"].items() if k in ("rz", "sx", "x", "cx")}
+    return Profile.model_validate(data)
+
+
+@pytest.mark.parametrize("allow", ["exact", "approximate"])
+def test_an_effect_that_asks_for_more_than_omit_is_refused_by_every_stabilizer_caller(
+    allow: str,
+) -> None:
+    from noisevault.suite import _clifford_circuits
+
+    plain = _line(None, 40.0)
+    strict = _with_effect(plain, allow)
+    circuit = PlannedCircuit(name="mix", qubits=QUBITS, ops=MIRROR)
+    counts = events.simulate_wide(plain, [circuit], shots=200, seed=1)
+    refused = f"effect leakage on cx asks for allow={allow!r}"
+
+    with pytest.raises(UnsupportedEffect, match=refused):
+        noisy_circuit(strict, circuit)
+    with pytest.raises(UnsupportedEffect, match=refused):
+        sample(strict, circuit, 10, seed=1)
+    with pytest.raises(UnsupportedEffect, match=refused):
+        events.simulate_wide(strict, [circuit], shots=10, seed=1)
+    with pytest.raises(UnsupportedEffect, match=refused):
+        events.score_wide(strict, counts, circuits=["mix"], samples=1000)
+    chain = _chain(24)
+    with pytest.raises(UnsupportedEffect, match=refused):
+        _clifford_circuits(chain, _with_effect(chain, allow), 0)
+
+
+def test_an_effect_with_allow_omit_leaves_the_stabilizer_forecast_as_it_was() -> None:
+    from noisevault.suite import _clifford_circuits
+
+    plain = _line(None, 40.0)
+    omitted = _with_effect(plain, "omit")
+    circuit = PlannedCircuit(name="mix", qubits=QUBITS, ops=MIRROR)
+
+    assert str(noisy_circuit(omitted, circuit)[0]) == str(noisy_circuit(plain, circuit)[0])
+    assert np.array_equal(
+        sample(omitted, circuit, 500, seed=2), sample(plain, circuit, 500, seed=2)
+    )
+    counts = events.simulate_wide(omitted, [circuit], shots=200, seed=1)
+    report = events.score_wide(omitted, counts, circuits=["mix"], samples=1000)
+    assert report.circuits == ("mix",)
+    chain = _chain(24)
+    built = _clifford_circuits(chain, _with_effect(chain, "omit"), 0)
+    assert [c.name for c in built] == [c.name for c in _clifford_circuits(chain, chain, 0)]

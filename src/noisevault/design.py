@@ -7,22 +7,27 @@ estimates under the profile with assumed factors.
 
 The result holds the readout circuits and the requested test circuits. Every circuit gets
 the same number of shots.
+
+:func:`select_paid_tests` and :func:`permute_circuits` are pure helpers for a paid series of
+runs: the choice of two test circuits, and a recorded order of submission that can be undone.
 """
 
 from __future__ import annotations
 
 import math
+import operator
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from .counts import PlannedCircuit, outcome_probabilities
+from .counts import PlannedCircuit, outcome_probabilities, program_hash
 from .errors import NoiseVaultError
 from .metrics import METRIC_KEYS
 from .reference import MAX_QUBITS
-from .suite import ASSUMED_GATE_FACTOR, role
+from .suite import ASSUMED_GATE_FACTOR, DEPTHS, TEST_SEED, role
 
 if TYPE_CHECKING:
     from .profile import Profile
@@ -32,6 +37,8 @@ _STEP = 1e-3
 # The finite differences of a rank-1 matrix leave 1 - correlation**2 near 1e-10.
 _RANK_TOLERANCE = 1e-6
 _READOUT = ("readout", "readout_1")
+_FIXED_TEST = re.compile(rf"(?P<family>[a-z]+)_d(?P<depth>\d+)_s{TEST_SEED}")
+_FRESH_TEST = re.compile(r"(?P<family>[a-z]+)_d(?P<depth>\d+)_f\d+")
 
 
 @dataclass(frozen=True)
@@ -303,3 +310,86 @@ def _better(found: Design, best: Design) -> bool:
     if found.identified != best.identified:
         return found.identified
     return _below(found.gate_error, best.gate_error)
+
+
+def select_paid_tests(
+    fixed_suite: Sequence[PlannedCircuit],
+    fresh_suite: Sequence[PlannedCircuit],
+    *,
+    width: int | None = None,
+) -> tuple[PlannedCircuit, PlannedCircuit]:
+    """The two test circuits of one run of a paid series: a fixed-stream test and a fresh one.
+
+    The fixed-stream tests are the ``test_near`` circuits ``{family}_d{depth}_s2`` of
+    ``fixed_suite``, which every run of the series repeats. The result takes the middle one by
+    depth, and the shallower one of two middle ones. The fresh-stream tests are the circuits
+    ``{family}_d{depth}_f{n}`` of ``fresh_suite``, from a random stream of this run only. The
+    result takes the one of the same family and width whose depth is closest to the fixed test
+    on the grid ``noisevault.suite.DEPTHS``: the same depth or one step from it. Ties go to the
+    shallower depth, then to the first circuit name. ``width`` keeps only circuits on that
+    number of qubits. Each test runs on the reference simulator, so it has at most
+    ``MAX_QUBITS`` qubits.
+
+    Raises NoiseVaultError when no fixed-stream test or no fresh-stream test qualifies. A
+    fresh-stream test with the same physical program as the fixed test does not qualify.
+    """
+    fixed = sorted(
+        _stream(fixed_suite, _FIXED_TEST, width), key=lambda found: (found[2], found[0].name)
+    )
+    if not fixed:
+        raise NoiseVaultError(
+            f"the fixed suite holds no test circuit of seed {TEST_SEED}"
+            + ("" if width is None else f" on {width} qubits"),
+            hint="give the circuits of noisevault.suite.suite",
+        )
+    chosen, family, depth = fixed[(len(fixed) - 1) // 2]
+    chosen_hash = program_hash(chosen)
+    candidates = [
+        (abs(DEPTHS.index(d) - DEPTHS.index(depth)), d, c.name, c)
+        for c, f, d in _stream(fresh_suite, _FRESH_TEST, len(chosen.qubits))
+        if f == family
+        and abs(DEPTHS.index(d) - DEPTHS.index(depth)) <= 1
+        and program_hash(c) != chosen_hash
+    ]
+    if not candidates:
+        raise NoiseVaultError(
+            f"the fresh suite holds no {family} test on {len(chosen.qubits)} qubits within one"
+            f" depth step of {chosen.name} with another program",
+            hint="give the circuits of noisevault.suite.suite with fresh=",
+        )
+    return chosen, min(candidates, key=lambda found: found[:3])[3]
+
+
+def permute_circuits(
+    circuits: Sequence[PlannedCircuit], seed: int
+) -> tuple[tuple[PlannedCircuit, ...], tuple[int, ...], tuple[int, ...]]:
+    """``circuits`` in a random order of submission, the permutation and its inverse.
+
+    ``permuted[i]`` is ``circuits[permutation[i]]``, and ``circuits[j]`` is
+    ``permuted[inverse[j]]``. The same circuits and ``seed`` give the same order.
+    """
+    seed = operator.index(seed)
+    if seed < 0:
+        raise NoiseVaultError(f"seed {seed} is negative", hint="give a seed of 0 or more")
+    order = np.random.default_rng(seed).permutation(len(circuits))
+    permutation = tuple(int(i) for i in order)
+    inverse = [0] * len(circuits)
+    for position, index in enumerate(permutation):
+        inverse[index] = position
+    return tuple(circuits[i] for i in permutation), permutation, tuple(inverse)
+
+
+def _stream(
+    circuits: Sequence[PlannedCircuit], pattern: re.Pattern[str], width: int | None
+) -> list[tuple[PlannedCircuit, str, int]]:
+    """Each circuit whose name ``pattern`` matches, with its family and depth. The circuit must
+    be a ``test_near`` circuit on at most ``MAX_QUBITS`` qubits with a depth of ``DEPTHS``."""
+    found = []
+    for c in circuits:
+        named = pattern.fullmatch(c.name)
+        if named is None or role(c.name) != "test_near" or len(c.qubits) > MAX_QUBITS:
+            continue
+        depth = int(named["depth"])
+        if depth in DEPTHS and (width is None or len(c.qubits) == width):
+            found.append((c, named["family"], depth))
+    return found

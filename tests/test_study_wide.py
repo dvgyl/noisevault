@@ -60,8 +60,8 @@ def test_the_model_of_the_truth_scores_above_the_calibration_on_each_score(
     result = wide.paired(_factor(line_24, TRUE_FACTOR), line_24, counts)
 
     tests = [result.wrong_log, result.qubit_log]
-    assert [t.better for t in tests] == ["a"] * 2
-    assert all(t.outcome == "tested" and t.p_value < 0.05 for t in tests)
+    assert [t.better for t in tests] == ["neither"] * 2
+    assert all(t.outcome == "tested" and t.difference > 0 and t.p_value < 0.05 for t in tests)
     assert result.a.success_log > result.b.success_log
     assert result.a.wrong_log > result.b.wrong_log
     assert result.a.qubit_log > result.b.qubit_log
@@ -296,7 +296,12 @@ def test_a_marginal_or_a_cell_with_few_samples_gives_no_verdict(line_24: Profile
     clear = wide.compare([circuit], many[:1], many[1:])
     lost = wide.compare([circuit], few[:1], few[1:])
 
-    assert clear.qubit_log.better == "a" and clear.qubit_sampling.reason is None
+    assert (
+        clear.qubit_log.better == "neither"
+        and clear.qubit_log.difference > 0
+        and clear.qubit_log.p_value < 0.05
+        and clear.qubit_sampling.reason is None
+    )
     assert int(np.minimum(few[1].qubit_samples, 400 - few[1].qubit_samples).min()) < 100
     assert lost.qubit_log.better == "neither"
     assert lost.qubit_sampling.reason == "few_samples"
@@ -336,7 +341,7 @@ def test_a_test_with_more_sampling_variance_than_shot_variance_gives_no_verdict(
     kept, small = wide.with_sampling(clear, 0.5 * (0.001 * 1000) ** 2, 1000)
     lost, large = wide.with_sampling(clear, 1.5 * (0.001 * 1000) ** 2, 1000)
 
-    assert small.ratio == pytest.approx(0.5) and kept.better == "a"
+    assert small.ratio == pytest.approx(0.5) and kept.better == "neither" and kept.difference > 0
     assert kept.z == pytest.approx(10 / np.sqrt(1.5))
     assert large.ratio == pytest.approx(1.5) and lost.better == "neither"
     assert lost.z == pytest.approx(10 / np.sqrt(2.5)) and lost.p_value < 0.05

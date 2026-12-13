@@ -27,10 +27,14 @@ def test_the_hidden_device_gives_the_two_models_the_same_expected_score() -> Non
 
 def test_step_2_holds_the_level_and_step_1_takes_it_away(hidden: dict) -> None:
     verdicts = hidden["verdicts"]
-    # With no shot of R, step 1 hides R and the usual result favors model b.
-    assert verdicts["steps 1 and 2"]["b"] > 0.8
+    diagnostic = hidden["diagnostic_verdicts"]
+    # With no shot of R, step 1 hides R in the normal diagnostic,
+    # while descriptive default declares zero winners.
+    assert diagnostic["steps 1 and 2"]["b"] > 0.8
+    assert verdicts["steps 1 and 2"] == {"a": 0.0, "b": 0.0}
     assert verdicts["no step"]["b"] > 0.8
     assert verdicts["step 2 only"] == {"a": 0.0, "b": 0.0}
+    assert diagnostic["step 2 only"] == {"a": 0.0, "b": 0.0}
     assert hidden["difference_rare"] == pytest.approx(math.log(0.0004 / 1e-12))
 
 

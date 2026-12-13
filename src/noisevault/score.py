@@ -2,9 +2,10 @@
 
 A noise model gives a probability to each outcome of a circuit. A proper scoring rule rewards
 the model that gives the measured outcomes the most probability. :func:`score` applies the log
-rule and the quadratic rule to one profile. :func:`paired` tests which of two profiles scores
-better on the same counts. :func:`probe_report` shows the probe circuits of the deep circuit set,
-which a score leaves out because no noise model from a calibration can forecast them.
+rule and the quadratic rule to one profile. :func:`paired` compares two profiles shot by shot
+on the same counts, as a description with no winner. :func:`probe_report` shows the probe
+circuits of the deep circuit set, which a score leaves out because no noise model from a
+calibration can forecast them.
 """
 
 from __future__ import annotations
@@ -14,15 +15,21 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import numpy as np
 
 from .compare import _duration, _wrap
-from .counts import outcome_probabilities, refuse_wide
+from .counts import counts_lineage, outcome_probabilities, program_hash, refuse_wide
 from .errors import CountsError, NoiseVaultError, did_you_mean, joined, plural, qubit_loci
 from .profile import iso_z, ref_on_day
-from .qualification import ClassBAttestation, EvidenceClass, Qualification, qualify_run
+from .qualification import (
+    ClassBAttestation,
+    EvidenceClass,
+    Qualification,
+    more_restrictive,
+    qualify_run,
+)
 from .reference import MAX_QUBITS
 from .suite import ideal_result, role
 
@@ -39,8 +46,35 @@ _DROPPABLE = ("fingerprint", "noise 95%", "age")
 
 Rule = Literal["log", "quadratic"]
 Choice = Literal["a", "b", "neither"]
-Outcome = Literal["tested", "identical", "ruled_out", "both_ruled_out", "unbounded", "descriptive"]
+Outcome = Literal[
+    "tested",
+    "identical",
+    "ruled_out",
+    "both_ruled_out",
+    "unbounded",
+    "descriptive",
+    "training_reuse",
+]
 Reason = Literal["probe", "too_wide", "no_ideal_result"]
+# Why a paired test names no better forecast. In this version no test names one: the normal
+# values are approximate diagnostics, and an observed zero rules a forecast out but does not show
+# that the other forecast is accurate.
+TestReason = Literal[
+    "identical_forecasts",
+    "insufficient_evidence",
+    "support_conflict",
+    "pooling_sensitive",
+    "numerical_failure",
+    "diagnostic_only",
+    "training_reuse",
+    "class_c_hardware",
+    "a_ruled_out",
+    "b_ruled_out",
+    "both_ruled_out",
+]
+# How the scored counts relate to the counts that fitted the profile. "reused" means that they
+# share shots. "unknown" means that the fit records no lineage, so an overlap cannot be excluded.
+TrainingOverlap = Literal["reused", "unknown"]
 # The most names that a "left out" line shows. A run of the deep circuit set leaves out 3 of
 # each kind.
 _SHOWN_NAMES = 4
@@ -87,7 +121,9 @@ class Forecast:
 
     ``p_value`` compares ``excess`` with the excess of counts drawn from the profile itself. It
     is 0 when the profile rules out a shot. ``left_out`` holds each circuit of the counts that
-    the default selection of :func:`score` did not score.
+    the default selection of :func:`score` did not score. ``training_overlap`` is "reused" when
+    the profile was fitted on shots of these counts, and "unknown" when its fit records no
+    lineage and could share shots with them (see :func:`training_overlap`).
     """
 
     profile: Profile
@@ -103,6 +139,7 @@ class Forecast:
     p_value: float | None
     left_out: tuple[LeftOut, ...] = ()
     qualification: Qualification | None = None
+    training_overlap: TrainingOverlap | None = None
 
     @property
     def evidence_class(self) -> EvidenceClass | None:
@@ -144,7 +181,13 @@ class Forecast:
         if not wanted:
             raise CountsError("select names no circuit", hint="give at least one circuit name")
         kept = [c for c in self.circuits if c.name in wanted]
-        return _total(self.profile, self.counts, kept, qualification=self.qualification)
+        return _total(
+            self.profile,
+            self.counts,
+            kept,
+            qualification=self.qualification,
+            training_overlap=self.training_overlap,
+        )
 
     def summary(self, *, width: int = _WIDTH) -> str:
         """The scores as text, one row for each circuit and one row for the total."""
@@ -198,6 +241,9 @@ class Forecast:
             top = max(self.circuits, key=lambda c: (c.ruled_out, c.excess))
             lines.append(f"largest excess {top.name} ({_number(top.excess)})")
         lines += _left_out_lines(self.left_out, min(width, _WIDTH))
+        note = overlap_note(self.training_overlap)
+        if note is not None:
+            lines += ["", *_wrap(f"note: {note}", min(width, _WIDTH), "  ")]
         return "\n".join(lines)
 
     __str__ = summary
@@ -224,6 +270,7 @@ class Forecast:
             "draws": DRAWS,
             "evidence_class": self.evidence_class,
             "qualification": None if self.qualification is None else self.qualification.to_dict(),
+            "training_overlap": self.training_overlap,
             "circuits": [
                 {
                     "name": c.name,
@@ -242,14 +289,26 @@ class Forecast:
 
 @dataclass(frozen=True)
 class RuleTest:
-    """The paired test of one scoring rule.
+    """The paired comparison of one scoring rule.
 
-    ``difference`` is the mean score of model a minus the mean score of model b, per shot, and
-    ``standard_error`` is its standard error. ``outcome`` says why a value is None. "identical"
-    means both models give the same scores, and "ruled_out" or "both_ruled_out" marks probability
-    0 on a measured shot. "unbounded" applies to the log rule when one model gives probability 0
-    to an outcome that the other model expects. "descriptive" marks hardware Class C runs with
-    suppressed p-values.
+    ``difference`` is the mean score of model a minus the mean score of model b, per shot. A
+    positive difference favors model a. It is None when it is not defined, for example when a
+    model gives probability 0 to a measured shot.
+
+    ``standard_error``, ``z`` and ``p_value`` come from a normal approximation. They are
+    approximate diagnostics, not a decision. They are None on hardware Class C counts and when
+    a profile was fitted on the scored shots.
+
+    ``better`` is "neither" in each result of this version, and ``reason`` says why:
+    "identical_forecasts", "insufficient_evidence" (p at or above ``LEVEL``),
+    "support_conflict" (one model gives probability 0 to an outcome that the other expects),
+    "pooling_sensitive" (the result changes without the grouping of rare outcomes),
+    "numerical_failure" (no valid standard error), "diagnostic_only" (only the normal
+    approximation separates the models), "training_reuse", "class_c_hardware",
+    "a_ruled_out", "b_ruled_out" or "both_ruled_out" (an observed shot has probability 0).
+
+    ``outcome`` is "tested", "identical", "ruled_out", "both_ruled_out", "unbounded" (a support
+    conflict), "descriptive" (hardware Class C) or "training_reuse".
     """
 
     rule: Rule
@@ -259,6 +318,7 @@ class RuleTest:
     z: float | None
     p_value: float | None
     better: Choice
+    reason: TestReason | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -267,19 +327,24 @@ class RuleTest:
             "standard_error": self.standard_error,
             "z": self.z,
             "p_value": self.p_value,
+            "diagnostic": None if self.p_value is None else "approximate_normal",
             "better": self.better,
+            "reason": self.reason,
         }
 
 
 @dataclass(frozen=True)
 class PairedTest:
-    """Which of two forecasts of the same counts scores better, at the 5% level.
+    """Two forecasts of the same counts, compared shot by shot with the log rule and with the
+    quadratic rule.
 
-    The log rule decides. When both models rule out shots, or when the log rule is unbounded,
-    the quadratic rule decides. The test needs independent shots and enough shots for a normal
-    approximation. It is valid when both models were fixed before the counts were seen, or when
-    their parameters were fitted on other shots or other circuits. A model fitted on the same
-    counts has an advantage that the test does not correct.
+    The comparison is descriptive. ``better`` is the ``better`` of the log rule, which is
+    "neither" in this version. The quadratic rule stays a separate statistic and never decides
+    for the log rule.
+
+    The normal values need independent shots and both models fixed before the counts were
+    seen, or fitted on other shots or other circuits. When a profile was fitted on the scored
+    shots, the result shows the training improvement only, with no normal values.
     """
 
     a: Forecast = field(repr=False)
@@ -289,19 +354,16 @@ class PairedTest:
 
     @property
     def better(self) -> Choice:
-        if self.log.outcome in ("both_ruled_out", "unbounded"):
-            return self.quadratic.better
         return self.log.better
 
     def summary(self, names: tuple[str, str] | None = None, *, width: int = _WIDTH) -> str:
-        """The test as text. ``names`` names model a and model b."""
+        """The comparison as text. ``names`` names model a and model b."""
         a, b = names or _names(self.a.profile, self.b.profile)
         lines = []
         for test in (self.log, self.quadratic):
             text = f"{test.rule} score: {rule_phrase(test, self, a, b)}"
             lines += _wrap(text, min(width, _WIDTH), "  ")
-        verdict = {"a": f"{a} is better", "b": f"{b} is better", "neither": "no verdict"}
-        lines.append(f"verdict: {verdict[self.better]}")
+        lines += _wrap(f"verdict: {verdict_phrase(self, a, b)}", min(width, _WIDTH), "  ")
         return "\n".join(lines)
 
     __str__ = summary
@@ -315,6 +377,7 @@ class PairedTest:
             "log": self.log.to_dict(),
             "quadratic": self.quadratic.to_dict(),
             "better": self.better,
+            "reason": self.log.reason,
         }
 
 
@@ -337,7 +400,8 @@ def score(
     Named ``circuits`` are scored as named, a probe circuit too.
 
     Hardware Class C counts keep descriptive scores only and suppress multinomial p-values.
-    Simulated counts run normally.
+    Simulated counts run normally. A ``qualification`` can only make the qualification that the
+    counts give more restrictive, never less.
 
     Raises CountsError for an unknown circuit name, for a circuit that the profile cannot
     simulate, and when the default selection leaves no circuit. A named circuit on more qubits
@@ -345,9 +409,69 @@ def score(
     """
     chosen, left_out = _chosen(counts, circuits)
     refuse_wide(chosen, "score can simulate")
-    qual = qualify_run(counts, attestation=attestation) if qualification is None else qualification
+    qual = more_restrictive(qualify_run(counts, attestation=attestation), qualification)
     forecasts = [_circuit(c, _probabilities(profile, c), c.vector()) for c in chosen]
-    return _total(profile, counts, forecasts, left_out, qualification=qual)
+    return _total(
+        profile,
+        counts,
+        forecasts,
+        left_out,
+        qualification=qual,
+        training_overlap=training_overlap(profile, counts),
+    )
+
+
+def training_overlap(profile: Profile, counts: MeasuredCounts) -> TrainingOverlap | None:
+    """How ``counts`` relate to the counts that fitted ``profile``.
+
+    "reused" when the scored counts can share shots with the fitted counts: the same
+    ``sha256``, or the same root run without the other part of the same split and with a
+    fitted program among the scored programs. Complementary parts of one split share no shot.
+    "unknown" when the fit records no lineage, and the counts ran on the same calibration or
+    device. None when the profile has no fit, or when the fit and the counts share no shot.
+    """
+    fit = None if profile.unmodeled_error is None else profile.unmodeled_error.fit
+    if fit is None:
+        return None
+    if fit.counts == counts.sha256:
+        return "reused"
+    lineage = counts_lineage(counts)
+    root = counts.sha256 if lineage is None else lineage["root_counts_sha256"]
+    if fit.root_counts is None:
+        if root == fit.counts:
+            return "reused"
+        same_run = fit.calibration == counts.profile.fingerprint
+        return "unknown" if same_run or profile.device.name == counts.backend else None
+    if fit.root_counts != root:
+        return None
+    if (
+        lineage is not None
+        and lineage.get("op") in ("split", "select")
+        and fit.split_id is not None
+        and lineage.get("split_id") == fit.split_id
+        and {fit.split_partition, lineage.get("partition")} == {"first", "second"}
+    ):
+        return None
+    if fit.fit_programs is not None:
+        scored = {program_hash(c) for c in counts.circuits}
+        if scored.isdisjoint(fit.fit_programs):
+            return None
+    return "reused"
+
+
+def overlap_note(overlap: TrainingOverlap | None) -> str | None:
+    """The note that a summary shows for a ``training_overlap`` value, or None."""
+    if overlap == "reused":
+        return (
+            "the profile was fitted on shots of these counts, so the scores show the training"
+            " improvement only, with no test"
+        )
+    if overlap == "unknown":
+        return (
+            "the fit of the profile records no lineage, so an overlap of its fitted shots with"
+            " these counts is unknown. The scores are not an independent validation"
+        )
+    return None
 
 
 def _total(
@@ -357,6 +481,7 @@ def _total(
     left_out: Sequence[LeftOut] = (),
     *,
     qualification: Qualification | None = None,
+    training_overlap: TrainingOverlap | None = None,
 ) -> Forecast:
     """The forecast of the circuits in ``forecasts``, with the shot-noise reference of its
     excess. The draws depend only on the counts and on these circuits."""
@@ -392,26 +517,29 @@ def _total(
         p_value=p_value,
         left_out=tuple(left_out),
         qualification=qual,
+        training_overlap=training_overlap,
     )
 
 
 def paired(a: Forecast, b: Forecast) -> PairedTest:
-    """Test whether forecast ``a`` or forecast ``b`` scores better on their counts.
+    """Compare forecast ``a`` and forecast ``b`` shot by shot on their counts.
 
-    For each rule, the test sums the per-shot score differences over all shots and divides the
-    sum by its standard error. The two-sided p-value comes from the standard normal
-    distribution. The variance of the difference in each circuit comes from the measured
-    frequencies, plus a part for the outcomes that no shot showed. For the log rule, the test
-    first combines the rare outcomes of a circuit into one outcome. An outcome is rare when no
-    shot showed it and each model expects it under once.
+    For each rule, the comparison gives the mean score difference per shot. The normal values
+    divide the summed difference by its standard error, with a two-sided p-value from the
+    standard normal distribution. The variance of the difference in each circuit comes from the
+    measured frequencies, plus a part for the outcomes that no shot showed. For the log rule, the
+    test first combines the rare outcomes of a circuit into one outcome, and it repeats the test
+    without this grouping as a check. An outcome is rare when no shot showed it and each model
+    expects it under once.
 
-    No test of this kind is safe against every possible device. A device can have an outcome
-    that both models call almost impossible, with a very large score difference. The part for
-    the outcomes that no shot showed limits this risk, and it makes the test careful.
+    The normal values are approximate diagnostics. A two-outcome case with 2,000 shots and equal
+    expected log scores gives a false decision at the 5% level in about 13% of runs, so no
+    result names a better model (see :class:`RuleTest`). A measured shot with probability 0 rules
+    out that model on these data. It does not show that the other model is accurate.
 
-    The test needs independent shots. It is valid when both models were fixed before the counts
-    were seen, or when their parameters were fitted on other shots or other circuits. A model
-    fitted on the same counts has an advantage that the test does not correct.
+    The normal values need independent shots. A profile fitted on the scored shots gives a
+    result of the training improvement only, and hardware Class C counts give descriptive
+    differences only.
 
     Raises CountsError when the forecasts score different counts or different circuits.
     """
@@ -427,23 +555,26 @@ def paired(a: Forecast, b: Forecast) -> PairedTest:
             hint="give both forecasts the same circuits=",
         )
     if a._suppressed or b._suppressed:
-        log_diff = None if a.ruled_out or b.ruled_out else _finite(a.log_score - b.log_score)
-        log = RuleTest("log", "descriptive", log_diff, None, None, None, "neither")
-        quad_diff = _finite(a.quadratic_score - b.quadratic_score)
-        quadratic = RuleTest("quadratic", "descriptive", quad_diff, None, None, None, "neither")
-        return PairedTest(a=a, b=b, log=log, quadratic=quadratic)
+        return _without_inference(a, b, "descriptive", "class_c_hardware")
+    if "reused" in (a.training_overlap, b.training_overlap):
+        return _without_inference(a, b, "training_reuse", "training_reuse")
     measured = {c.name: c.vector() for c in a.counts.circuits if c.name in names_a}
     pairs = [
         (measured[x.name], x.probabilities, y.probabilities)
         for x, y in zip(a.circuits, b.circuits, strict=True)
     ]
-    if a.ruled_out and b.ruled_out:
-        log = RuleTest("log", "both_ruled_out", None, None, None, None, "neither")
-    elif a.ruled_out or b.ruled_out:
-        log = RuleTest("log", "ruled_out", None, None, None, None, "b" if a.ruled_out else "a")
-    else:
-        log = rule_test("log", pairs, _log, group_rare=True)
+    log = rule_test("log", pairs, _log, group_rare=True)
     quadratic = rule_test("quadratic", pairs, _quadratic, group_rare=False)
+    return PairedTest(a=a, b=b, log=log, quadratic=quadratic)
+
+
+def _without_inference(
+    a: Forecast, b: Forecast, outcome: Outcome, reason: TestReason
+) -> PairedTest:
+    log_diff = None if a.ruled_out or b.ruled_out else _finite(a.log_score - b.log_score)
+    log = RuleTest("log", outcome, log_diff, None, None, None, "neither", reason)
+    quad_diff = _finite(a.quadratic_score - b.quadratic_score)
+    quadratic = RuleTest("quadratic", outcome, quad_diff, None, None, None, "neither", reason)
     return PairedTest(a=a, b=b, log=log, quadratic=quadratic)
 
 
@@ -472,11 +603,11 @@ def ranking_dict(
 
 @dataclass(frozen=True)
 class Ranking:
-    """Named forecasts of the same counts, best first, and the paired test of the best one
-    against each other one.
+    """Named forecasts of the same counts, first by score, and the paired comparison of the
+    first one with each other one.
 
     The order puts models with no ruled-out shot first, by log score. Ruled-out models follow,
-    by quadratic score.
+    by quadratic score. The order is descriptive: it is not a test.
     """
 
     models: tuple[tuple[str, Forecast], ...]
@@ -502,12 +633,18 @@ class Ranking:
         lines = [part for text in head for part in _wrap(text, prose, "  ")]
         lines += ["", *self._table(width)]
         lines += _left_out_lines(self.models[0][1].left_out, prose)
+        for name, forecast in self.models:
+            note = overlap_note(forecast.training_overlap)
+            if note is not None:
+                lines += ["", *_wrap(f"note on {name}: {note}", prose, "  ")]
         best = self.models[0][0]
         for (name, _), test in zip(self.models[1:], self.tests, strict=True):
             lines += ["", f"{name} against {best}:"]
             for rule in (test.log, test.quadratic):
                 text = f"{rule.rule} score: {rule_phrase(rule, test, best, name)}"
                 lines += ["  " + part for part in _wrap(text, prose - 2, "  ")]
+            text = f"verdict: {verdict_phrase(test, best, name)}"
+            lines += ["  " + part for part in _wrap(text, prose - 2, "  ")]
         return "\n".join(lines)
 
     __str__ = summary
@@ -556,7 +693,7 @@ class Ranking:
 
 
 def rank(models: Sequence[tuple[str, Forecast]]) -> Ranking:
-    """Order named forecasts of the same counts, best first, and test the best one against each
+    """Order named forecasts of the same counts by score, and compare the first one with each
     other one with :func:`paired`."""
     if not models:
         raise ValueError("rank needs at least one forecast")
@@ -861,37 +998,71 @@ def age_text(forecast: Forecast) -> str:
 def rule_phrase(test: RuleTest, pair: PairedTest, a: str, b: str) -> str:
     """One rule's result in words, with model a named ``a`` and model b named ``b``."""
     if test.outcome == "ruled_out":
-        out, kept = (b, a) if test.better == "a" else (a, b)
-        shots = pair.b.ruled_out if test.better == "a" else pair.a.ruled_out
-        return f"{out} is ruled out by {plural(shots, 'shot')}, so {kept} is better"
+        out, kept, shots = (
+            (a, b, pair.a.ruled_out) if test.reason == "a_ruled_out" else (b, a, pair.b.ruled_out)
+        )
+        return (
+            f"{out} is ruled out: it gives probability 0 to {plural(shots, 'measured shot')}."
+            f" This does not show that {kept} is accurate"
+        )
     if test.outcome == "both_ruled_out":
-        return "both models are ruled out, so the quadratic rule decides"
+        return (
+            f"both models are ruled out ({a} by {plural(pair.a.ruled_out, 'shot')}, {b} by"
+            f" {plural(pair.b.ruled_out, 'shot')}), so the difference is not defined"
+        )
     if test.outcome == "unbounded":
         return (
-            "no test (one model gives probability 0 to an outcome that the other model"
-            " expects), so the quadratic rule decides"
+            "no difference (one model gives probability 0 to an outcome that the other model"
+            " expects, a support conflict)"
         )
-    if test.outcome == "descriptive":
+    if test.outcome in ("descriptive", "training_reuse"):
+        why = (
+            "hardware class C, p-value suppressed"
+            if test.outcome == "descriptive"
+            else "training improvement only, the profile was fitted on these shots"
+        )
         if test.difference is None:
-            return "descriptive only (hardware class C, p-value suppressed)"
-        return (
-            f"mean difference {_number(test.difference)} per shot"
-            " (hardware class C, p-value suppressed)"
-        )
+            return f"descriptive only ({why})"
+        return f"mean difference {_number(test.difference)} per shot ({why})"
     if test.outcome == "identical":
         return "no difference (the models give the same scores)"
-    assert test.difference is not None and test.p_value is not None
-    if test.z is None:
-        stats = f"p = {test.p_value:.2g}, standard error {_number(test.standard_error or 0.0)}"
+    assert test.difference is not None
+    if test.difference == 0:
+        lead = "equal scores"
     else:
-        stats = (
-            f"z = {test.z:.2f}, p = {test.p_value:.2g},"
-            f" standard error {_number(test.standard_error or 0.0)}"
-        )
-    if test.better == "neither":
-        return f"no difference at the 5% level ({stats})"
-    winner, loser = (a, b) if test.better == "a" else (b, a)
-    return f"{winner} is better by {_number(abs(test.difference))} per shot than {loser} ({stats})"
+        lead = f"{a if test.difference > 0 else b} scores higher"
+    stats = []
+    if test.z is not None:
+        stats.append(f"z = {test.z:.2f}")
+    if test.p_value is not None:
+        stats.append(f"p = {test.p_value:.2g}")
+    if test.standard_error is not None:
+        stats.append(f"standard error {_number(test.standard_error)}")
+    diagnostic = f". Approximate normal diagnostic ({', '.join(stats)})" if stats else ""
+    why = _NO_WINNER.get(test.reason or "", "no winner")
+    return f"mean difference {_number(test.difference)} per shot, {lead}; {why}{diagnostic}"
+
+
+_NO_WINNER = {
+    "insufficient_evidence": "no winner, the evidence is insufficient",
+    "pooling_sensitive": "no winner, the result changes without the grouping of rare outcomes",
+    "numerical_failure": "no winner, no valid standard error",
+    "diagnostic_only": "no winner, the normal approximation alone cannot decide",
+}
+
+
+def verdict_phrase(pair: PairedTest, a: str, b: str) -> str:
+    """The verdict of a paired comparison in words. No comparison names a better model."""
+    reason = pair.log.reason
+    if reason == "class_c_hardware":
+        return "none, descriptive only (hardware class C)"
+    if reason == "training_reuse":
+        return "none, training improvement only (a profile was fitted on these shots)"
+    if reason in ("a_ruled_out", "b_ruled_out"):
+        return f"none, {a if reason == 'a_ruled_out' else b} is ruled out"
+    if reason == "both_ruled_out":
+        return "none, both models are ruled out"
+    return "none, the comparison is descriptive"
 
 
 def _chosen(
@@ -1031,19 +1202,79 @@ def rule_test(
     *,
     group_rare: bool,
 ) -> RuleTest:
-    """The paired test of one rule. Each circuit gives its counts and the outcome
-    probabilities of model a and of model b. No measured outcome has probability 0.
+    """The paired comparison of one rule. Each circuit gives its counts and the outcome
+    probabilities of model a and of model b.
 
     ``rule_score`` gives the score of each outcome from the probabilities, such as ``np.log``
-    for the log rule. With ``group_rare``, the test first takes the rare outcomes of a circuit
-    together as one outcome, as :func:`paired` does for the log rule. :func:`paired` calls this
-    function, and a study can call it on probabilities that no profile gives.
+    for the log rule. :func:`paired` calls this function, and a study can call it on
+    probabilities that no profile gives. The result never names a better model (see
+    :class:`RuleTest`).
+
+    The function first checks the original outcomes of each circuit. A measured outcome with a
+    score that is not finite, such as log 0, rules out that model. An outcome that no shot
+    showed, with a finite score under one model only, is a support conflict: the log difference
+    has no limit, so no normal value is given. With ``group_rare``, the normal values then take
+    the rare outcomes of a circuit together as one outcome, as :func:`paired` does for the log
+    rule. The same values without the grouping check that the grouping does not change the
+    result.
 
     The variance of the score difference in a circuit has two parts. The first part comes from
     the measured frequencies. The second part covers outcomes that no shot showed. It multiplies
-    their upper probability bound by their largest squared score-difference deviation. Without
-    that part, an unseen rare outcome adds no variance and causes false rejections.
+    their upper probability bound by their largest squared score-difference deviation.
     """
+    ruled_a = ruled_b = 0
+    conflict = False
+    for measured, probs_a, probs_b in circuits:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            bad_a = ~np.isfinite(rule_score(probs_a))
+            bad_b = ~np.isfinite(rule_score(probs_b))
+        seen = measured > 0
+        ruled_a += int(measured[seen & bad_a].sum())
+        ruled_b += int(measured[seen & bad_b].sum())
+        conflict = conflict or bool(np.any(~seen & (bad_a != bad_b)))
+    if ruled_a and ruled_b:
+        return RuleTest(rule, "both_ruled_out", None, None, None, None, "neither", "both_ruled_out")
+    if ruled_a or ruled_b:
+        reason: TestReason = "a_ruled_out" if ruled_a else "b_ruled_out"
+        return RuleTest(rule, "ruled_out", None, None, None, None, "neither", reason)
+    if conflict:
+        return RuleTest(rule, "unbounded", None, None, None, None, "neither", "support_conflict")
+    pooled = _normal(circuits, rule_score, group_rare=group_rare)
+    if pooled.identical:
+        return RuleTest(rule, "identical", 0.0, 0.0, None, None, "neither", "identical_forecasts")
+    difference = pooled.total / pooled.shots
+    if pooled.z is None or pooled.p_value is None:
+        reason = "insufficient_evidence" if pooled.no_difference else "numerical_failure"
+        return RuleTest(rule, "tested", difference, None, None, None, "neither", reason)
+    if pooled.p_value >= LEVEL:
+        reason = "insufficient_evidence"
+    elif group_rare and not _same_side(pooled, _normal(circuits, rule_score, group_rare=False)):
+        reason = "pooling_sensitive"
+    else:
+        reason = "diagnostic_only"
+    error = pooled.error / pooled.shots
+    return RuleTest(rule, "tested", difference, error, pooled.z, pooled.p_value, "neither", reason)
+
+
+class _Normal(NamedTuple):
+    total: float
+    error: float
+    shots: int
+    identical: bool
+    z: float | None
+    p_value: float | None
+    no_difference: bool = False
+
+
+def _normal(
+    circuits: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    rule_score: Callable[[np.ndarray], np.ndarray],
+    *,
+    group_rare: bool,
+) -> _Normal:
+    """The summed score difference, its standard error and the normal z and p-value. The
+    circuits have no ruled-out shot and no support conflict. ``z`` is None when the standard
+    error is not finite or is negligible."""
     total, variance, scale, shots = 0.0, 0.0, 0.0, 0
     raw_identical = True
     for measured, probs_a, probs_b in circuits:
@@ -1056,8 +1287,6 @@ def rule_test(
             difference = rule_score(probs_a) - rule_score(probs_b)
         seen = measured > 0
         unseen = ~seen & ((probs_a > 0) | (probs_b > 0))
-        if not np.all(np.isfinite(difference[unseen])):
-            return RuleTest(rule, "unbounded", None, None, None, None, "neither")
         d = difference[seen]
         frequency = measured[seen] / n
         mean = float(frequency @ d)
@@ -1068,18 +1297,21 @@ def rule_test(
         variance += n * spread
         scale += n * float(np.abs(difference[seen | unseen]).max())
         shots += n
-    error = math.sqrt(variance)
+    error = math.sqrt(variance) if variance >= 0 else math.nan
+    if not (math.isfinite(total) and math.isfinite(error)):
+        return _Normal(total, error, shots, False, None, None)
     if error <= 1e-12 * scale:
-        if abs(total) <= 1e-12 * scale:
-            if raw_identical:
-                return RuleTest(rule, "identical", 0.0, 0.0, None, None, "neither")
-            return RuleTest(rule, "tested", 0.0, 0.0, 0.0, 1.0, "neither")
-        better = "a" if total > 0 else "b"
-        return RuleTest(rule, "tested", total / shots, 0.0, None, 0.0, better)
+        flat = abs(total) <= 1e-12 * scale
+        return _Normal(total, error, shots, raw_identical and flat, None, None, flat)
     z = total / error
-    p_value = math.erfc(abs(z) / math.sqrt(2))
-    better = "neither" if p_value >= LEVEL else "a" if z > 0 else "b"
-    return RuleTest(rule, "tested", total / shots, error / shots, z, p_value, better)
+    return _Normal(total, error, shots, False, z, math.erfc(abs(z) / math.sqrt(2)))
+
+
+def _same_side(pooled: _Normal, unpooled: _Normal) -> bool:
+    """True when both tests reach ``LEVEL`` with the same sign of z."""
+    if unpooled.z is None or unpooled.p_value is None or pooled.z is None:
+        return False
+    return unpooled.p_value < LEVEL and (unpooled.z > 0) == (pooled.z > 0)
 
 
 def _scores_identical(

@@ -1561,6 +1561,57 @@ def test_a_fit_may_be_untestable_or_ruled_out(fit: dict) -> None:
     assert fitted.unmodeled_error.fit.p_value == fit["p_value"]
 
 
+LINEAGE = {
+    "root_counts": "sha256:" + "a" * 64,
+    "split_id": "sha256:" + "b" * 64,
+    "split_partition": "first",
+    "fit_circuits": ["readout", "deep_d4_s0"],
+    "fit_programs": ["sha256:" + "c" * 64, "sha256:" + "d" * 64],
+}
+
+
+def test_a_fit_without_lineage_keeps_the_seven_fields_of_format_1_0() -> None:
+    _, fitted = _fitted()
+    text = fitted.to_json()
+
+    saved = fitted.to_dict()["unmodeled_error"]["fit"]
+    assert list(saved) == list(FITTED["fit"])
+    reread = Profile.from_dict(json.loads(text))
+    assert reread.to_json() == text
+    assert reread.fingerprint == fitted.fingerprint
+
+
+def test_a_fit_with_lineage_saves_and_reads_each_optional_field() -> None:
+    _, fitted = _fitted(**LINEAGE)
+
+    saved = fitted.to_dict()["unmodeled_error"]["fit"]
+    assert {k: saved[k] for k in LINEAGE} == LINEAGE
+    reread = Profile.from_dict(json.loads(fitted.to_json()))
+    assert reread.unmodeled_error.fit.split_partition == "first"
+    assert reread.unmodeled_error.fit.fit_circuits == ("readout", "deep_d4_s0")
+    assert reread.fingerprint == fitted.fingerprint
+    _, root_only = _fitted(root_counts=LINEAGE["root_counts"])
+    assert "split_id" not in root_only.to_dict()["unmodeled_error"]["fit"]
+
+
+@pytest.mark.parametrize(
+    ("fit", "message"),
+    [
+        ({"split_id": LINEAGE["split_id"]}, "give split_id and split_partition together"),
+        ({"split_partition": "second"}, "give split_id and split_partition together"),
+        (
+            {"fit_circuits": ["readout"], "fit_programs": LINEAGE["fit_programs"]},
+            "fit_programs needs one program hash for each of fit_circuits",
+        ),
+        ({"split_id": LINEAGE["split_id"], "split_partition": "third"}, "'first' or 'second'"),
+        ({"root_counts": "sha256:abc"}, "pattern"),
+    ],
+)
+def test_a_fit_with_inconsistent_lineage_is_refused(fit: dict, message: str) -> None:
+    block = _block(Profile.model_validate(toy(readout={"error": 0.01})), **fit)
+    _invalid(toy(readout={"error": 0.01}, unmodeled_error=block), re.escape(message))
+
+
 def test_a_readout_factor_needs_readout_data() -> None:
     block = {"readout": {"factor": 1.5}}
     assert _first_error(toy(unmodeled_error=block)) == (

@@ -15,7 +15,7 @@ from conftest import require
 stim = require("stim")
 
 from noisevault import events  # noqa: E402
-from noisevault.counts import MeasuredCircuit, PlannedCircuit  # noqa: E402
+from noisevault.counts import MeasuredCircuit, MeasuredCounts, PlannedCircuit  # noqa: E402
 from noisevault.errors import (  # noqa: E402
     CountsError,
     MissingCalibrationError,
@@ -112,9 +112,11 @@ def test_the_package_gives_the_numbers_of_the_study_code_on_a_fixed_case() -> No
     assert result.b.bit_log == pytest.approx(-2.96578669315047, **exact)
     assert result.count_log.z == pytest.approx(7.406009749115345, **exact)
     assert result.count_log.better == "neither"
+    assert result.count_log.reason == "insufficient_evidence"
     assert result.bit_log.z == pytest.approx(3.6961267110943288, **exact)
     assert result.bit_log.p_value == pytest.approx(0.00021891374412477934, **exact)
-    assert result.bit_log.better == "a"
+    # The normal approximation alone separates the models, so the result names no winner.
+    assert result.bit_log.better == "neither" and result.bit_log.reason == "diagnostic_only"
     assert result.bit_sampling.variance == pytest.approx(123.47005455662966, **exact)
     assert result.bit_sampling.shot_variance == pytest.approx(469.42959195276603, **exact)
     assert result.count_sampling.variance == pytest.approx(53.6092427231064, **exact)
@@ -139,7 +141,8 @@ def test_the_paired_test_prefers_the_true_profile_on_detection_events(
 
     assert [m.name for m in report.models] == ["device", "calibration"]
     (test,) = report.tests
-    assert test.better == "device"
+    assert test.better is None and test.bit.reason == "diagnostic_only"
+    assert test.bit.difference > 0
     assert test.bit.p_value < 1e-6 and test.bit_sampling.reason is None
     # The calibration forecast has few samples in the cells of many events, so the count score
     # gives only a direction.
@@ -157,7 +160,10 @@ def test_the_paired_test_prefers_the_true_profile_on_detection_events(
         r"calibration: too few events",
         text,
     )
-    assert "device is better by" in text
+    joined = " ".join(text.split())
+    assert "bit score: mean difference" in joined and "device higher" in joined
+    assert "no winner, the normal approximation alone cannot decide" in joined
+    assert "is better" not in joined
 
 
 def test_the_report_gives_each_detector_and_each_test_to_programs(
@@ -175,18 +181,29 @@ def test_the_report_gives_each_detector_and_each_test_to_programs(
         "circuits",
         "shots",
         "level",
+        "evidence_class",
+        "qualification",
         "measured",
         "models",
         "paired",
         "bits",
     }
+    assert found["evidence_class"] is None and found["qualification"] is None
     assert found["kind"] == "detectors" and found["shots"] == 2000
     assert len(found["bits"]) == code.num_detectors
     bit = found["bits"][3]
     assert bit["measured"] == pytest.approx(measured[:, 3].mean())
     assert set(bit["forecast"]) == set(bit["error"]) == {"calibration", "device"}
     assert found["paired"][0]["best"] == found["models"][0]["name"]
-    assert set(found["paired"][0]["bit"]) >= {"z", "p_value", "sampling_ratio", "no_verdict"}
+    assert set(found["paired"][0]["bit"]) >= {
+        "z",
+        "p_value",
+        "diagnostic",
+        "reason",
+        "sampling_ratio",
+        "no_verdict",
+    }
+    assert found["paired"][0]["better"] is None
 
 
 def test_two_equal_models_give_no_verdict_on_one_set_of_samples(
@@ -214,7 +231,7 @@ def test_two_equal_models_give_a_verdict_in_about_the_share_of_the_level(
         report = events.score_detectors(
             {"one": line_9, "two": line_9}, small, measured, samples=200_000, seed=run
         )
-        verdicts += report.tests[0].better is not None
+        verdicts += report.tests[0].bit.reason == "diagnostic_only"
     # With a level of 5%, 7 or more verdicts in 40 runs has a probability of about 0.003.
     assert verdicts <= 6
 
@@ -490,7 +507,8 @@ def test_the_true_profile_scores_best_on_the_wide_circuits_of_a_counts_file(
     names = [m.name for m in report.models]
     assert names[0].startswith("line_14") and names[0] != names[1]
     assert report.models[0].profile is truth
-    assert report.tests[0].better == names[0]
+    assert report.tests[0].better is None
+    assert report.tests[0].bit.difference > 0 and report.tests[0].bit.reason == "diagnostic_only"
     assert report.circuits == ("clifford_n12_d3",)
     assert report.bits[1].name == "q1" and report.bits[1].circuit == "clifford_n12_d3"
     assert report.to_dict()["counts"] == counts.sha256
@@ -518,7 +536,7 @@ def test_samples_from_any_simulator_give_the_same_report() -> None:
     )
 
     assert [m.name for m in report.models] == ["right", "low"]
-    assert report.tests[0].better == "right"
+    assert report.tests[0].better is None and report.tests[0].bit.difference > 0
     assert report.models[1].profile is None
     assert "low: 0.74 times the measured number of events, no proved difference" in report.summary()
 
@@ -555,7 +573,7 @@ def test_one_80_qubit_circuit_of_the_circuit_set_scores_two_models_in_under_a_mi
     elapsed, used = time.perf_counter() - start, time.process_time() - cpu
 
     print(f"score_wide of one 80-qubit circuit, two models: {elapsed:.1f} s, {used:.1f} s of CPU")
-    assert report.tests[0].better == "device"
+    assert report.models[0].name == "device" and report.tests[0].better is None
     # A shared machine stretches the wall time, so the budget is on the CPU time of the process.
     assert used < 60
 
@@ -640,3 +658,126 @@ def test_nv_score_says_when_the_option_for_wide_circuits_has_no_effect(
     result = CliRunner().invoke(app, ["score", str(profile), str(counts), "--wide"])
     assert result.exit_code == 0, result.output
     assert "warning: --wide has no effect" in result.stderr
+
+
+_INFERENTIAL = {
+    "p_value",
+    "z",
+    "standard_error",
+    "events_error",
+    "events_shot_error",
+    "events_margin",
+    "events_verdict",
+    "error",
+    "diagnostic",
+}
+
+
+def _inference(found: object, path: str = "") -> list[str]:
+    """The path of each inferential value in JSON data: a p-value, z, standard error,
+    interval or verdict that is not empty, or a winner."""
+    hits = []
+    if isinstance(found, dict):
+        for key, value in found.items():
+            where = f"{path}.{key}"
+            if key in _INFERENTIAL and value is not None:
+                hits.append(where)
+            elif key == "better" and value not in (None, "neither"):
+                hits.append(where)
+            else:
+                hits += _inference(value, where)
+    elif isinstance(found, list):
+        for i, value in enumerate(found):
+            hits += _inference(value, f"{path}[{i}]")
+    return hits
+
+
+def _class_c(counts: MeasuredCounts) -> MeasuredCounts:
+    data = counts.to_dict()
+    data["source"] = "hardware"
+    data["execution"]["client"] = "unknown-runner 0.1"
+    data["execution"]["options"] = {}
+    return MeasuredCounts.model_validate(data)
+
+
+def test_class_c_wide_counts_give_no_winner_p_value_or_interval(
+    line_14: Profile, tmp_path: Path
+) -> None:
+    from typer.testing import CliRunner
+
+    from noisevault.cli import app
+    from noisevault.qualification import qualify_run
+
+    truth = _factor(line_14, 2.0)
+    simulated = events.simulate_wide(truth, [_mirror(12, 3)], shots=3000, seed=6, run_at=RUN_AT)
+    counts = _class_c(simulated)
+    permissive = qualify_run(simulated)
+
+    report = events.score_wide([line_14, truth], counts, samples=100_000, qualification=permissive)
+
+    assert report.qualification.suppress_inference
+    (test,) = report.tests
+    assert test.better is None
+    for rule in (test.bit, test.count):
+        assert rule.outcome == "descriptive" and rule.reason == "class_c_hardware"
+        assert rule.standard_error is rule.z is rule.p_value is None
+        assert rule.better == "neither"
+    assert test.bit.difference is not None
+    for m in report.models:
+        assert m.rate_p == () and m.errors == ()
+        assert m.events_error is None and m.events_shot_error is None
+        assert report.events_verdict(m) is None
+    assert report.events_error is None
+    assert _inference(report.to_dict()) == []
+    text = report.summary()
+    assert "evidence class C, descriptive only" in text
+    assert "hardware class C, no test" in text
+    for shown in ("p =", "z =", "is better", "too few", "too many", "largest differences"):
+        assert shown not in text
+
+    files = {name: tmp_path / f"{name}.json" for name in ("stated", "truth", "counts")}
+    line_14.save(files["stated"])
+    truth.save(files["truth"])
+    counts.save(files["counts"])
+    args = ["score", str(files["stated"]), str(files["truth"]), str(files["counts"]), "--wide"]
+    runner = CliRunner()
+    plain = runner.invoke(app, [*args, "--samples", "100000"], env={"COLUMNS": "200"})
+    assert plain.exit_code == 0, plain.output
+    assert plain.stdout.count("evidence class C, descriptive only") == 1
+    for shown in ("p =", "z =", "is better", "too few", "too many"):
+        assert shown not in plain.stdout
+    payload = json.loads(runner.invoke(app, [*args, "--samples", "100000", "--json"]).stdout)
+    assert payload["wide"]["evidence_class"] == "C"
+    assert _inference(payload) == []
+
+
+def test_a_profile_fitted_on_the_wide_counts_gives_the_training_improvement_only(
+    line_14: Profile,
+) -> None:
+    truth = _factor(line_14, 2.0)
+    counts = events.simulate_wide(truth, [_mirror(12, 3)], shots=500, seed=6, run_at=RUN_AT)
+    block = {
+        "gates": {"factor": 2.0, "low": 1.5, "high": 2.5},
+        "fit": {
+            "counts": counts.sha256,
+            "source": "simulated",
+            "qubits": list(range(12)),
+            "run_at": RUN_AT.isoformat(),
+            "calibration": line_14.fingerprint,
+            "p_value": 0.5,
+            "impossible_shots": 0,
+        },
+    }
+    fitted = line_14.model_copy(update={"unmodeled_error": block})
+
+    report = events.score_wide({"fit": fitted, "calibration": line_14}, counts, samples=20_000)
+
+    by_name = {m.name: m for m in report.models}
+    assert by_name["fit"].training_overlap == "reused"
+    assert by_name["calibration"].training_overlap is None
+    (test,) = report.tests
+    for rule in (test.bit, test.count):
+        assert rule.outcome == "training_reuse" and rule.reason == "training_reuse"
+        assert rule.standard_error is rule.z is rule.p_value is None
+    assert "training improvement only" in " ".join(report.summary().split())
+    assert report.to_dict()["paired"][0]["bit"]["reason"] == "training_reuse"
