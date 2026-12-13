@@ -46,10 +46,12 @@ import os
 import re
 import shlex
 import sys
+import time
+import uuid
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, NoReturn
@@ -69,6 +71,7 @@ from noisevault.counts import (  # noqa: E402
     MeasuredCounts,
     PlannedCircuit,
     plan,
+    program_hash,
 )
 from noisevault.design import MIN_SHOTS, Design, design  # noqa: E402
 from noisevault.design import Price as DesignPrice  # noqa: E402
@@ -92,6 +95,19 @@ PRICING = "https://aws.amazon.com/braket/pricing/"
 CONSOLE = "the Amazon Braket console"
 MANIFEST_SCHEMA = "nv_braket_manifest_1"
 ATTEMPT_SCHEMA = "nv_braket_attempt_1"
+ROLES = ("scheduled", "spare", "trial", "early")
+# Seconds to wait before each read of the device after the run.
+CAPTURE_DELAYS: tuple[float, ...] = (0.0, 30.0, 120.0)
+# How long after the end of the run a later collection may still read the device again.
+RECAPTURE_WINDOW = timedelta(hours=24)
+# Device parameter schemas that have no error mitigation field, so a run on them is unmitigated.
+NO_MITIGATION_SCHEMAS = frozenset(
+    {
+        "braket.device_schema.iqm.iqm_device_parameters",
+        "braket.device_schema.rigetti.rigetti_device_parameters",
+        "braket.device_schema.oqc.oqc_device_parameters",
+    }
+)
 
 GARNET = "arn:aws:braket:eu-north-1::device/qpu/iqm/Garnet"
 EMERALD = "arn:aws:braket:eu-north-1::device/qpu/iqm/Emerald"
@@ -127,6 +143,8 @@ MAX_NATIVE_GATES: Mapping[str, int] = {FORTE: 2_000}
 
 _MISSING = object()
 _HASH12 = re.compile(r"^[0-9a-f]{12}$")
+_SLOT_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MEASURE_ASSIGN = re.compile(r"=\s*measure\b")
 _NON_GATE_PREFIXES = frozenset(
     {
@@ -246,6 +264,7 @@ class Submitted:
     manifest_sha256: str | None = None
     pre_capture: Mapping[str, Any] | None = None
     attempt_path: Path | None = None
+    identity: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -797,6 +816,11 @@ def _executed_mapping(
 
 
 def _mitigation_status(task_metadata: Any, additional_metadata: Any) -> str:
+    """The error mitigation of one task: "off" only when the recorded request proves it.
+
+    The request proves it when its parameter schema has an error mitigation field that is
+    empty, or when its schema has no such field.
+    """
     params = _attr(task_metadata, "deviceParameters")
     error_mitigation = _attr(params, "errorMitigation")
     if error_mitigation:
@@ -804,7 +828,18 @@ def _mitigation_status(task_metadata: Any, additional_metadata: Any) -> str:
     ionq_meta = _attr(additional_metadata, "ionqMetadata")
     if _attr(ionq_meta, "sharpenedProbabilities"):
         return "sharpening"
-    return "off"
+    if params is None:
+        return "unknown"
+    if isinstance(params, Mapping):
+        has_field = "errorMitigation" in params
+    else:
+        model = type(params)
+        fields = getattr(model, "model_fields", None) or getattr(model, "__fields__", None) or {}
+        has_field = "errorMitigation" in fields or hasattr(params, "errorMitigation")
+    if has_field:
+        return "off"
+    header = _attr(_attr(params, "braketSchemaHeader"), "name")
+    return "off" if header in NO_MITIGATION_SCHEMAS else "unknown"
 
 
 def _entry_provenance(
@@ -973,8 +1008,83 @@ def _serialize_result(
     return payload
 
 
-def collect(tasks: Sequence[Any], submitted: Submitted) -> Ran:
+def _provider_response(task: Any) -> dict[str, Any]:
+    """The results JSON that the provider wrote for ``task``, as Braket stored it."""
+    session = getattr(task, "_aws_session", None)
+    if session is None:
+        return {"available": False, "reason": "the task has no AWS session"}
+    try:
+        metadata = task.metadata()
+        body = session.retrieve_s3_object_body(
+            metadata["outputS3Bucket"], metadata["outputS3Directory"] + "/results.json"
+        )
+    except Exception as exc:
+        return {"available": False, "reason": _reason(exc)}
+    text = body.decode("utf-8") if isinstance(body, bytes) else str(body)
+    try:
+        parsed: Any = json.loads(text)
+    except ValueError:
+        parsed = text
+    return {
+        "available": True,
+        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "body": parsed,
+    }
+
+
+def _raw_response_bytes(
+    fetched: Sequence[tuple[Any, str, tuple[str, ...], Any, str | None]], submitted: Submitted
+) -> bytes:
+    """The provider responses and SDK summaries of every task, before any parsing."""
+    records = []
+    for task, task_id, names, result, state in fetched:
+        summary: Any = None
+        if result is not None:
+            try:
+                summary = _serialize_result(
+                    result, task_id=task_id, names=names, program_set=submitted.program_set
+                )
+            except Exception as exc:
+                summary = {"error": _reason(exc)}
+        records.append(
+            {
+                "task": task_id,
+                "circuits": list(names),
+                "state": state,
+                "provider_response": _provider_response(task),
+                "sdk_summary": summary,
+            }
+        )
+    return _canonical_json(
+        {
+            "kind": "raw_provider_response",
+            "device": submitted.arn,
+            "route": _route(submitted.program_set),
+            "tasks": records,
+        }
+    )
+
+
+def collect(
+    tasks: Sequence[Any],
+    submitted: Submitted,
+    persist: Callable[[bytes], None] | None = None,
+) -> Ran:
+    """Collect the counts of ``tasks``. ``persist`` receives the raw responses before parsing."""
     from braket.aws import AwsQuantumTask
+
+    fetched: list[tuple[Any, str, tuple[str, ...], Any, str | None]] = []
+    for task, (task_id, names) in zip(tasks, submitted.tasks, strict=True):
+        result = task.result()
+        state = None
+        if result is None:
+            # result() also gives None when its wait ends before the task does.
+            state = str(task.state())
+            if state not in NO_RESULT:
+                raise NoiseVaultError(f"task {task_id} has no result yet ({state})")
+        fetched.append((task, task_id, names, result, state))
+    if persist is not None:
+        persist(_raw_response_bytes(fetched, submitted))
 
     counts: dict[str, dict[str, int]] = {}
     times: list[dict[str, Any]] = []
@@ -985,13 +1095,9 @@ def collect(tasks: Sequence[Any], submitted: Submitted) -> Ran:
     mapping_mismatches: list[str] = []
     planned = {c.name: c for c in submitted.planned}
     rigetti_ps = "/qpu/rigetti/" in submitted.arn and submitted.program_set and not submitted.local
-    for task, (task_id, names) in zip(tasks, submitted.tasks, strict=True):
-        result = task.result()
+    for task, task_id, names, result, state in fetched:
         if result is None:
-            # result() also gives None when its wait ends before the task does.
-            state = str(task.state())
-            if state not in NO_RESULT:
-                raise NoiseVaultError(f"task {task_id} has no result yet ({state})")
+            assert state is not None
             failed.extend({"circuit": name, "task": task_id, "reason": state} for name in names)
             times.append(_times(task_id, *_metadata_times(task)))
             raw_results.append(
@@ -1214,10 +1320,11 @@ def _attempt_record(
     pre_meta: Mapping[str, Any],
     pre_path: Path,
     planned_at: datetime,
+    identity: Mapping[str, Any],
 ) -> dict[str, Any]:
     return {
         "schema": ATTEMPT_SCHEMA,
-        "attempt_id": manifest_sha256,
+        **identity,
         "device": target.name,
         "device_arn": target.arn,
         "vendor": batch.profile.device.vendor,
@@ -1229,6 +1336,8 @@ def _attempt_record(
         "pre_capture_sha256": pre_meta["sha256"],
         "pre_capture_file": pre_path.name,
         "pre_capture_retrieved_at": pre_meta["retrieved_at"],
+        "raw_device_sha256": pre_meta["sha256"],
+        "stable_device_sha256": pre_meta["device_sha256"],
         "profile_id": batch.profile.id,
         "profile_fingerprint": batch.profile.calibration_fingerprint,
         "route": _route(batch.program_set),
@@ -1242,13 +1351,72 @@ def _attempt_record(
     }
 
 
-def _update_attempt(path: Path | None, updates: Mapping[str, Any]) -> None:
+def _identity(
+    batch: Batch,
+    manifest_sha256: str,
+    pre_meta: Mapping[str, Any],
+    *,
+    slot_id: str | None,
+    scheduled_role: str,
+    replaces_date: str | None,
+) -> dict[str, Any]:
+    """The fields that name one submission. Each submission gets its own ``attempt_id``."""
+    return {
+        "attempt_id": "att_" + uuid.uuid4().hex[:16],
+        "slot_id": slot_id,
+        "scheduled_role": scheduled_role,
+        "replaces_date": replaces_date,
+        "manifest_sha256": manifest_sha256,
+        "raw_device_sha256": pre_meta["sha256"],
+        "stable_device_sha256": pre_meta["device_sha256"],
+        "planned_circuits": [
+            {"name": c.name, "program_hash": program_hash(c)} for c in batch.planned
+        ],
+    }
+
+
+def _update_attempt(path: Path | None, updates: Mapping[str, Any]) -> bool:
+    """Merge ``updates`` into an existing attempt record. Never creates the record."""
     if path is None:
-        return
-    with contextlib.suppress(OSError):
-        current = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        return False
+    try:
+        current = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(current, dict):
+            raise ValueError("the record is not a JSON object")
         current.update(updates)
         write_atomically(path, _canonical_json(current))
+    except (OSError, ValueError) as exc:
+        print(f"warning: could not update {path} ({_reason(exc)})", file=sys.stderr)
+        return False
+    return True
+
+
+def _attempt_beside(output: Path, recorded: Path | None) -> Path | None:
+    """The attempt record beside ``output``, when the job file names that record.
+
+    A job file names its record by file name. The script never writes a record elsewhere.
+    """
+    if recorded is None:
+        return None
+    expected = beside(output, ".attempt.json")
+    if recorded.name != expected.name:
+        print(
+            f"warning: the job file names the attempt record {recorded.name}, not"
+            f" {expected.name}. The script leaves both unchanged",
+            file=sys.stderr,
+        )
+        return None
+    return expected
+
+
+def _attempt_history(path: Path | None) -> list[Any]:
+    if path is None:
+        return []
+    try:
+        found = json.loads(path.read_text(encoding="utf-8")).get("post_capture_history")
+    except (OSError, ValueError, AttributeError):
+        return []
+    return list(found) if isinstance(found, list) else []
 
 
 def _overall_origin(entries: Sequence[Mapping[str, Any]]) -> str:
@@ -1281,6 +1449,7 @@ def counts_file(
     calibration_binding: str | None = None,
     raw_results: Mapping[str, Any] | None = None,
     device_capture: Mapping[str, Any] | None = None,
+    raw_response: Mapping[str, Any] | None = None,
 ) -> MeasuredCounts:
     """``check`` says why the binding to the planned calibration is inconclusive, or is None."""
     circuits = [c for c in submitted.planned if c.name in ran.counts]
@@ -1306,6 +1475,9 @@ def counts_file(
         }
     if submitted.manifest_sha256 is not None:
         recorded["manifest_sha256"] = submitted.manifest_sha256
+    recorded.update(submitted.identity)
+    if raw_response is not None:
+        recorded["raw_response"] = dict(raw_response)
     if raw_results is not None:
         recorded["raw_results"] = dict(raw_results)
     if device_capture is not None:
@@ -1397,25 +1569,41 @@ def _check_after(
     submitted: Submitted,
     ran: Ran,
     pending: Path,
-) -> tuple[str | None, str | None, Target | None]:
-    """Read the device after collection without gating on ONLINE status."""
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[str | None, str | None, Target | None, list[dict[str, Any]]]:
+    """Read the device after collection without gating on ONLINE status.
+
+    A failed read waits and reads again, once for each delay in ``CAPTURE_DELAYS``. The last
+    item is the history of the reads, each with its time.
+    """
     if submitted.local:
-        return None, None, None
-    try:
-        latest = open_target()
-    except Exception as exc:
-        return f"inconclusive (device read failed): {_reason(exc)}", "inconclusive", None
-    if latest.arn != submitted.arn:
-        raise NoiseVaultError(
-            f"{pending} records tasks on {submitted.arn}, not on {latest.arn}",
-            hint=f"run the command with {device_name(submitted.arn)} to collect them",
-        )
-    reason = recalibrated(latest, submitted, ran.ended_at)
-    if reason is None:
-        return None, "bound", latest
-    if "could not read the calibration" in reason:
-        return reason, "inconclusive", latest
-    return reason, "transition", latest
+        return None, None, None, []
+    history: list[dict[str, Any]] = []
+    reason = "inconclusive (device read failed)"
+    for delay in CAPTURE_DELAYS:
+        if delay:
+            sleep(delay)
+        at = datetime.now(UTC).isoformat()
+        try:
+            latest = open_target()
+        except Exception as exc:
+            reason = f"inconclusive (device read failed): {_reason(exc)}"
+            history.append({"at": at, "ok": False, "error": _reason(exc)})
+            continue
+        if latest.arn != submitted.arn:
+            raise NoiseVaultError(
+                f"{pending} records tasks on {submitted.arn}, not on {latest.arn}",
+                hint=f"run the command with {device_name(submitted.arn)} to collect them",
+            )
+        history.append({"at": at, "ok": True, "error": None})
+        found = recalibrated(latest, submitted, ran.ended_at)
+        if found is None:
+            return None, "bound", latest, history
+        if "could not read the calibration" in found:
+            return found, "inconclusive", latest, history
+        return found, "transition", latest, history
+    return reason, "inconclusive", None, history
 
 
 def run(
@@ -1436,18 +1624,37 @@ def run(
     tests: int = DEFAULT_TESTS,
     max_circuits: int | None = None,
     single_task: bool = False,
+    slot_id: str | None = None,
+    scheduled_role: str = "scheduled",
+    replaces_date: str | None = None,
+    accept_inconclusive: bool = False,
 ) -> MeasuredCounts | None:
     """Plan, write a manifest, submit, and collect. Returns None when nothing submits.
 
     ``deep``, ``budget``, ``tests``, ``max_circuits``, and ``single_task`` choose the circuits
-    and submission layout as ``prepare`` does.
+    and submission layout as ``prepare`` does. A submission to a device, not to the local
+    emulator, needs ``confirm_cost`` and the ``confirm_hash`` of the manifest.
+
+    When the device read after the run fails, the script saves no counts and keeps the job
+    file, so a later collection reads the device again. After ``RECAPTURE_WINDOW`` from the
+    end of the run, or with ``accept_inconclusive``, it saves the counts with an inconclusive
+    binding.
     """
+    if scheduled_role not in ROLES:
+        raise NoiseVaultError(f"role {scheduled_role!r} is not one of {', '.join(ROLES)}")
+    if slot_id is not None and not _SLOT_ID.fullmatch(slot_id):
+        raise NoiseVaultError(
+            f"slot id {slot_id!r} is not 1 to 64 letters, digits, dots, dashes or underscores"
+        )
+    if replaces_date is not None and not _DAY.fullmatch(replaces_date):
+        raise NoiseVaultError(f"replaces date {replaces_date!r} is not a YYYY-MM-DD date")
     tasks: list[Any]
     manifest_path = beside(output, ".manifest.json")
     pre_path = beside(output, ".device-pre.json")
     attempt_path = beside(output, ".attempt.json")
     if collect_only or pending.exists():
         record, submitted = _resume(pending, partial)
+        submitted = replace(submitted, attempt_path=_attempt_beside(output, submitted.attempt_path))
         if device_arn is not None and device_arn != submitted.arn:
             os.close(record.fd)
             raise NoiseVaultError(
@@ -1497,15 +1704,14 @@ def run(
                     f" {confirm_cost}. The script submitted nothing",
                     hint=f"give --confirm-cost {_cents(batch.cost)} {hash12} to accept the cost",
                 )
-            if confirm_hash is not None or manifest_path.exists():
-                given = None if confirm_hash is None else confirm_hash.lower()
-                if given != hash12:
-                    shown = "none" if given is None else given
-                    raise NoiseVaultError(
-                        f"manifest hash {shown} does not match recomputed {hash12}."
-                        " The script submitted nothing",
-                        hint="run a fresh preview and confirm with the new manifest hash",
-                    )
+            given = None if confirm_hash is None else confirm_hash.lower()
+            if given != hash12:
+                shown = "none" if given is None else given
+                raise NoiseVaultError(
+                    f"manifest hash {shown} does not match recomputed {hash12}."
+                    " The script submitted nothing",
+                    hint="run a fresh preview and confirm with the new manifest hash",
+                )
             pre_profile_path = beside(output, ".profile.json")
             pre_profile_sha = hashlib.sha256(
                 file_bytes(batch.profile, pre_profile_path)
@@ -1519,6 +1725,14 @@ def run(
             }
         else:
             pre_record = None
+        identity = _identity(
+            batch,
+            manifest_sha256,
+            pre_meta,
+            slot_id=slot_id,
+            scheduled_role=scheduled_role,
+            replaces_date=replaces_date,
+        )
         sources = batch.program_sources or tuple(c.to_ir("OPENQASM").source for c in batch.circuits)
         plan_line = line(
             {
@@ -1531,7 +1745,8 @@ def run(
                 "programs": list(sources),
                 "manifest_sha256": manifest_sha256,
                 "pre_capture": pre_record,
-                "attempt_file": None if target.local is not None else str(attempt_path),
+                "attempt_file": None if target.local is not None else attempt_path.name,
+                "identity": identity,
             }
         )
         try:
@@ -1573,6 +1788,7 @@ def run(
                         pre_meta=pre_meta,
                         pre_path=pre_path,
                         planned_at=datetime.now(UTC),
+                        identity=identity,
                     )
                 ),
             )
@@ -1660,6 +1876,7 @@ def run(
             manifest_sha256=manifest_sha256,
             pre_capture=pre_record,
             attempt_path=active_attempt,
+            identity=identity,
         )
         where = target.name if target.local is None else "the local emulator"
         print(f"submitted {_tasks(created)} to {where}")
@@ -1667,9 +1884,32 @@ def run(
         print("waiting for the tasks to run")
         print("Ctrl-C stops waiting. Run the same command again to collect the tasks")
     again = f"run the same command again to collect them. {_new_run(pending)}"
+    raw_response_path = beside(output, ".raw-response.json")
+    raw_response_meta: dict[str, Any] = {}
+
+    def persist(data: bytes) -> None:
+        try:
+            write_atomically(raw_response_path, data)
+        except OSError as exc:
+            raise NoiseVaultError(
+                f"could not save the raw responses to {raw_response_path} ({_reason(exc)})."
+                " The script saved no counts",
+                hint=again,
+            ) from None
+        raw_response_meta.update(
+            file=raw_response_path.name, sha256=hashlib.sha256(data).hexdigest()
+        )
+        _update_attempt(
+            submitted.attempt_path,
+            {
+                "raw_response_file": raw_response_path.name,
+                "raw_response_sha256": raw_response_meta["sha256"],
+            },
+        )
+
     try:
         try:
-            ran = collect(tasks, submitted)
+            ran = collect(tasks, submitted, None if submitted.local else persist)
         except NoiseVaultError as exc:
             if exc.message.startswith("no circuit gave counts"):
                 _update_attempt(
@@ -1683,10 +1923,27 @@ def run(
                 hint=again,
             ) from None
         profile = submitted.profile
-        check, binding, latest = _check_after(open_target, submitted, ran, pending)
+        check, binding, latest, reads = _check_after(open_target, submitted, ran, pending)
+        history = [*_attempt_history(submitted.attempt_path), *reads]
+        if latest is None and not submitted.local:
+            ended = ran.ended_at or ran.run_at
+            deadline = ended + RECAPTURE_WINDOW
+            _update_attempt(
+                submitted.attempt_path,
+                {"post_capture_history": history, "post_capture_deadline": deadline.isoformat()},
+            )
+            if not accept_inconclusive and datetime.now(UTC) < deadline:
+                raise NoiseVaultError(
+                    f"could not read {device_name(submitted.arn)} after the run ({check}), so"
+                    " the calibration binding is not known. The script saved no counts",
+                    hint=f"run the same command again before {deadline:%Y-%m-%d %H:%MZ} to read"
+                    " the device again. To save the counts now with an inconclusive binding,"
+                    " add --accept-inconclusive",
+                )
         _, profile_path, raw_results_path = _files(output)
         raw_results_bytes = _canonical_json(
             {
+                "kind": "sdk_summary",
                 "device": submitted.arn,
                 "route": _route(submitted.program_set),
                 "tasks": list(ran.raw_results),
@@ -1714,6 +1971,7 @@ def run(
             else {
                 "pre": None if submitted.pre_capture is None else dict(submitted.pre_capture),
                 "post": post_record,
+                "post_history": history,
             }
         )
         measured = counts_file(
@@ -1725,6 +1983,7 @@ def run(
             calibration_binding=binding,
             raw_results=raw_results_meta,
             device_capture=device_capture,
+            raw_response=raw_response_meta or None,
         )
         files: dict[Path, bytes] = {
             output: measured.file_bytes(output),
@@ -1770,6 +2029,7 @@ def run(
             "post_capture_file": None if post_record is None else post_record["file"],
             "post_capture_sha256": None if post_record is None else post_record["sha256"],
             "calibration_binding": binding,
+            "post_capture_history": history,
             "failed_circuits": [f["circuit"] for f in ran.failed],
             "mapping_mismatches": list(ran.mapping_mismatches),
             "task_count": len(submitted.tasks),
@@ -2046,6 +2306,7 @@ def _submitted(lines: list[bytes], partial: bool = False) -> Submitted:
     raw_manifest = first.get("manifest_sha256")
     raw_pre = first.get("pre_capture")
     raw_attempt = first.get("attempt_file")
+    raw_identity = first.get("identity")
     submitted = Submitted(
         first["device"],
         first["local"] is not None,
@@ -2058,7 +2319,8 @@ def _submitted(lines: list[bytes], partial: bool = False) -> Submitted:
         unconfirmed,
         manifest_sha256=raw_manifest if isinstance(raw_manifest, str) else None,
         pre_capture=raw_pre if isinstance(raw_pre, Mapping) else None,
-        attempt_path=Path(raw_attempt) if isinstance(raw_attempt, str) else None,
+        attempt_path=Path(raw_attempt) if isinstance(raw_attempt, str) and raw_attempt else None,
+        identity=dict(raw_identity) if isinstance(raw_identity, Mapping) else {},
     )
     _bind(profile, counts_file(profile, submitted, probe, "check"))
     return submitted
@@ -2222,31 +2484,78 @@ def open_aws(arn: str) -> Target:
 
 
 def open_local(arn: str, path: Path) -> Target:
+    """A LocalEmulator of saved device properties.
+
+    ``path`` holds plain device properties, or a saved ``.device-pre.json`` capture, whose
+    GetDevice response must name ``arn`` and match its SHA-256.
+    """
     from braket.emulation.local_emulator import LocalEmulator
 
     try:
-        text = path.read_text(encoding="utf-8")
-        device = LocalEmulator.from_json(text)
+        data = json.loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise NoiseVaultError(f"could not read {path} ({_reason(exc)})") from None
+    except ValueError as exc:
+        raise NoiseVaultError(f"{path} is not JSON ({_reason(exc)})") from None
+    response, envelope = _local_response(arn, path, data)
+    capabilities = response.get("deviceCapabilities") if response is not None else data
+    try:
+        properties = (
+            json.loads(capabilities) if isinstance(capabilities, str) else dict(capabilities)
+        )
+        device = LocalEmulator.from_json(json.dumps(properties))
     except Exception as exc:
         raise NoiseVaultError(
             f"{path} is not a Braket device properties file ({_reason(exc)})",
-            hint="save the file with AwsDevice(arn).properties.json()",
+            hint="save the file with AwsDevice(arn).properties.json(), or give the"
+            " .device-pre.json file that the script saved",
         ) from None
-    properties = json.loads(text)
-    raw_sha256 = hashlib.sha256(_canonical_json(properties)).hexdigest()
+    raw = response if response is not None else properties
+    retrieved_at = datetime.now(UTC)
+    if envelope is not None and isinstance(envelope.get("retrieved_at"), str):
+        with contextlib.suppress(ValueError):
+            retrieved_at = _utc(envelope["retrieved_at"])
+    status = response.get("deviceStatus") if response is not None else None
     return Target(
         arn=arn,
         name=device_name(arn),
         device=device,
         properties=properties,
         local=path,
-        raw_device=properties,
-        retrieved_at=datetime.now(UTC),
-        raw_sha256=raw_sha256,
-        device_status=None,
+        raw_device=raw,
+        retrieved_at=retrieved_at,
+        raw_sha256=hashlib.sha256(_canonical_json(raw)).hexdigest(),
+        device_status=status if isinstance(status, str) else None,
     )
+
+
+def _local_response(
+    arn: str, path: Path, data: Any
+) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    """The GetDevice response and its capture envelope in ``data``, or None for properties."""
+    if not isinstance(data, Mapping):
+        raise NoiseVaultError(f"{path} is not a Braket device properties file")
+    envelope = data if isinstance(data.get("response"), Mapping) else None
+    response = envelope["response"] if envelope is not None else data
+    if "deviceCapabilities" not in response:
+        if envelope is not None:
+            raise NoiseVaultError(f"{path} holds a capture with no deviceCapabilities")
+        return None, None
+    found = response.get("deviceArn")
+    if found != arn:
+        raise NoiseVaultError(
+            f"{path} is a capture of {found}, not of {arn}",
+            hint=f"give the capture of {device_name(arn)}",
+        )
+    if envelope is not None:
+        digest = hashlib.sha256(_canonical_json(dict(response))).hexdigest()
+        if envelope.get("sha256") != digest:
+            raise NoiseVaultError(
+                f"{path} records the SHA-256 {envelope.get('sha256')}, but its response has"
+                f" {digest}",
+                hint="give the capture file as the script saved it",
+            )
+    return response, envelope
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2319,6 +2628,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             tests=args.tests,
             max_circuits=args.max_circuits,
             single_task=args.single_task,
+            slot_id=args.slot_id,
+            scheduled_role=args.role,
+            replaces_date=args.replaces_date,
+            accept_inconclusive=args.accept_inconclusive,
         )
     except NoiseVaultError as exc:
         return _fail(exc.message, exc.hint)
@@ -2430,6 +2743,24 @@ def _parser() -> argparse.ArgumentParser:
         "--partial",
         action="store_true",
         help="collect the tasks of a job file whose submission stopped before its end",
+    )
+    parser.add_argument(
+        "--accept-inconclusive",
+        action="store_true",
+        help="save the counts with an inconclusive binding when the device read after the run"
+        " fails, without waiting for a later collection",
+    )
+    parser.add_argument("--slot-id", metavar="ID", help="the schedule slot of this submission")
+    parser.add_argument(
+        "--role",
+        choices=ROLES,
+        default="scheduled",
+        help="the role of this submission in the schedule (default scheduled)",
+    )
+    parser.add_argument(
+        "--replaces-date",
+        metavar="YYYY-MM-DD",
+        help="the date of the scheduled run that this spare replaces",
     )
     parser.add_argument("--task-price", metavar="USD", type=_dollars, help="the price per task")
     parser.add_argument("--shot-price", metavar="USD", type=_dollars, help="the price per shot")

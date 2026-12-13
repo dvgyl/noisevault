@@ -28,8 +28,11 @@ from noisevault.counts import (
     MeasuredCircuit,
     MeasuredCounts,
     PlannedCircuit,
+    counts_lineage,
+    is_analytical_subset,
     load_counts,
     plan,
+    program_hash,
     simulate,
 )
 from noisevault.profile import Profile
@@ -875,3 +878,86 @@ def test_the_reference_refuses_more_than_10_qubits_with_a_hint() -> None:
 
     assert isinstance(caught.value, ValueError)
     assert "noisevault.wide" in (caught.value.hint or "")
+
+
+def _counts() -> MeasuredCounts:
+    return MeasuredCounts.model_validate(_run())
+
+
+def test_program_hash_names_the_physical_program_only() -> None:
+    bell = _counts().circuits[0]
+    digest = program_hash(bell)
+    assert digest.startswith("sha256:") and len(digest) == 7 + 64
+    renamed = bell.model_copy(update={"name": "other"})
+    planned = PlannedCircuit(name="x", qubits=bell.qubits, ops=bell.ops)
+    assert program_hash(renamed) == program_hash(planned) == digest
+    half = MeasuredCircuit.model_validate(
+        bell.model_dump(mode="json") | {"shots": 46, "counts": {"00": 46}}
+    )
+    assert program_hash(half) == digest
+
+    def with_ops(*ops: Any, **changes: Any) -> PlannedCircuit:
+        return PlannedCircuit.model_validate({"name": "c", "qubits": [3, 4], "ops": ops} | changes)
+
+    zero = with_ops(["rz", [0], [0.0]])
+    assert program_hash(with_ops(["rz", [0], [-0.0]])) == program_hash(zero)
+    assert program_hash(with_ops(["rz", [0], [0.1]])) != program_hash(zero)
+    assert program_hash(with_ops(["rz", [1], [0.0]])) != program_hash(zero)
+    assert program_hash(with_ops(["rz", [0], [0.0]], qubits=[4, 3])) != program_hash(zero)
+    assert program_hash(with_ops(["rz", [0], [0.0]], measured=[1, 0])) != program_hash(zero)
+
+
+def test_select_and_split_record_their_lineage_and_keep_the_run_fields(tmp_path: Path) -> None:
+    whole = _counts()
+    assert counts_lineage(whole) is None and not is_analytical_subset(whole)
+    names = [c.name for c in whole.circuits]
+
+    picked = whole.select([names[1]])
+    lineage = counts_lineage(picked)
+    assert lineage == {
+        "root_counts_sha256": whole.sha256,
+        "parent_counts_sha256": whole.sha256,
+        "op": "select",
+        "program_hashes": {names[1]: program_hash(whole.circuits[1])},
+        "selected_circuits": [names[1]],
+    }
+    assert is_analytical_subset(picked)
+    for key in ("nv_counts", "source", "profile", "backend", "run_at", "bit_order"):
+        assert picked.to_dict()[key] == whole.to_dict()[key]
+    kept = {k: v for k, v in picked.execution.options.items() if k != "lineage"}
+    assert kept == dict(whole.execution.options)
+
+    first, second = picked.split(0.5, seed=4)
+    a, b = counts_lineage(first), counts_lineage(second)
+    assert a is not None and b is not None
+    assert a["root_counts_sha256"] == b["root_counts_sha256"] == whole.sha256
+    assert a["parent_counts_sha256"] == b["parent_counts_sha256"] == picked.sha256
+    assert (a["partition"], b["partition"]) == ("first", "second")
+    assert a["split_id"] == b["split_id"]
+    expected = "sha256:" + profile_module._sha256(
+        [picked.sha256, 0.5, 4, "multivariate_hypergeometric_v1"]
+    )
+    assert a["split_id"] == expected
+    assert (a["fraction"], a["seed"], a["algorithm"]) == (
+        0.5,
+        4,
+        "multivariate_hypergeometric_v1",
+    )
+    assert a["op"] == "split" and "selected_circuits" not in a
+    assert counts_lineage(first.split(0.5, seed=1)[0])["root_counts_sha256"] == whole.sha256
+
+    loaded = load_counts(first.save(tmp_path / "half.counts.json.gz"))
+    assert loaded.sha256 == first.sha256 and counts_lineage(loaded) == a
+    assert whole.split(0.5, seed=4)[0].sha256 != whole.split(0.5, seed=5)[0].sha256
+
+
+def test_selecting_every_circuit_gives_the_same_counts() -> None:
+    whole = _counts()
+    assert whole.select([c.name for c in reversed(whole.circuits)]) is whole
+
+
+def test_a_file_without_lineage_keeps_its_hash_on_read(tmp_path: Path) -> None:
+    path = _write(tmp_path / "old.counts.json", _run())
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert "lineage" not in json.dumps(data)
+    assert load_counts(path).sha256 == MeasuredCounts.model_validate(_run()).sha256

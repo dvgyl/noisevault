@@ -13,7 +13,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast, get_args
 
-from .counts import MeasuredCircuit, MeasuredCounts
+from .counts import (
+    MeasuredCircuit,
+    MeasuredCounts,
+    counts_lineage,
+    is_analytical_subset,
+    program_hash,
+)
 from .suite import role, train_names
 
 EvidenceClass = Literal["A", "B", "C"]
@@ -45,6 +51,18 @@ IneligibleReason = Literal[
     "held_out_below_min",
     "factor_not_identified",
     "no_counts",
+    "class_b_unsupported_for_route",
+    "missing_planned_circuit",
+    "duplicate_circuit",
+    "unexpected_circuit",
+    "unreconciled_attempt",
+    "contradictory_attempt",
+    "unknown_cohort",
+    "analytical_subset",
+    "held_out_not_scored",
+    "held_out_overlap",
+    "fit_not_run",
+    "missing_calibration_evidence",
 ]
 
 _VALID_BINDINGS: frozenset[str] = frozenset(get_args(CalibrationBinding))
@@ -56,6 +74,20 @@ _PROBABILITY_ORIGINS = frozenset(
 )
 _PER_SHOT_ORIGINS = frozenset({"per_shot", "raw_histogram", "measurements"})
 _HELD_OUT_ROLES = frozenset({"test_near", "test_far"})
+_SHOT_KEYS = ("requested_shots", "shots", "default_shots")
+# Each scale orders values from the least to the most restrictive.
+_EVIDENCE_ORDER: tuple[EvidenceClass, ...] = ("A", "B", "C")
+_DEVICE_ORDER: tuple[DeviceType, ...] = ("simulator", "qpu")
+_BINDING_ORDER: tuple[CalibrationBinding, ...] = ("bound", "transition", "inconclusive", "missing")
+_COMPLETION_ORDER: tuple[CompletionStatus, ...] = ("complete", "partial", "failed")
+_ATTEMPT_STATUS: Mapping[str, CompletionStatus] = {
+    "complete": "complete",
+    "completed": "complete",
+    "collected": "complete",
+    "partial": "partial",
+    "failed": "failed",
+    "cancelled": "failed",
+}
 
 
 @dataclass(frozen=True)
@@ -83,6 +115,7 @@ class Qualification:
     split_valid: bool
     interval_eligible: bool
     ineligible_reasons: tuple[IneligibleReason, ...] = ()
+    factors_identified: bool | None = None
 
     @property
     def suppress_inference(self) -> bool:
@@ -101,6 +134,7 @@ class Qualification:
             "split_valid": self.split_valid,
             "interval_eligible": self.interval_eligible,
             "ineligible_reasons": list(self.ineligible_reasons),
+            "factors_identified": self.factors_identified,
         }
 
 
@@ -208,14 +242,28 @@ def qualify_run(
     attestation: ClassBAttestation | None = None,
     min_held_out: int = 2,
     min_shot_fraction: float = 0.95,
-    factors_identified: bool = True,
+    factors_identified: bool | None = None,
+    planned_circuits: Sequence[Any] | None = None,
+    attempt: Mapping[str, Any] | None = None,
 ) -> Qualification:
-    """Evaluate all independent dimensions and compute ``interval_eligible``."""
+    """Evaluate all independent dimensions and compute ``interval_eligible``.
+
+    ``factors_identified`` None means that no fit ran yet, which adds ``fit_not_run``.
+    ``planned_circuits`` and ``attempt`` reconcile the counts with the submission.
+    """
     count_origin, evidence_class, origin_reasons = classify_counts(counts, attestation=attestation)
     device_type: DeviceType = "simulator" if counts.source == "simulated" else "qpu"
     options = counts.execution.options
     route = _route(counts, device_type)
     reasons: list[IneligibleReason] = list(origin_reasons)
+    subset = is_analytical_subset(counts)
+
+    if device_type == "qpu" and route.startswith("braket_") and _relies_on_probabilities(options):
+        evidence_class = "C"
+        if count_origin not in ("filtered", "unknown"):
+            count_origin = "probabilities_unattested"
+        _add(reasons, "class_b_unsupported_for_route")
+        _add(reasons, "class_c_origin")
 
     binding = _calibration_binding(counts, device_type)
     if binding == "transition":
@@ -226,10 +274,18 @@ def qualify_run(
         _add(reasons, "calibration_missing")
 
     completion = _completion(counts)
+    for reason in _planned_issues(counts, planned_circuits, attempt, subset=subset):
+        _add(reasons, reason)
+        completion = _worst(_COMPLETION_ORDER, completion, "partial")
+    if attempt is not None:
+        completion = _reconcile_attempt(counts, attempt, completion, reasons)
     if completion != "complete":
         _add(reasons, "incomplete_run")
 
-    if _has_shot_shortfall(counts, min_shot_fraction):
+    if subset:
+        if device_type == "qpu":
+            _add(reasons, "analytical_subset")
+    elif _has_shot_shortfall(counts, min_shot_fraction):
         _add(reasons, "shot_shortfall")
 
     if _missing_executed_mapping(counts, options, route=route, device_type=device_type):
@@ -239,18 +295,12 @@ def qualify_run(
     if split_reason is not None:
         _add(reasons, split_reason)
 
-    if not factors_identified:
+    if factors_identified is None:
+        _add(reasons, "fit_not_run")
+    elif not factors_identified:
         _add(reasons, "factor_not_identified")
 
-    interval_eligible = (
-        evidence_class in ("A", "B")
-        and binding == "bound"
-        and completion == "complete"
-        and split_valid
-        and factors_identified
-        and not reasons
-    )
-    return Qualification(
+    return _qualification(
         count_origin=count_origin,
         evidence_class=evidence_class,
         route=route,
@@ -258,8 +308,126 @@ def qualify_run(
         calibration_binding=binding,
         completion=completion,
         split_valid=split_valid,
+        reasons=reasons,
+        factors_identified=factors_identified,
+    )
+
+
+def finalize_qualification(
+    qual: Qualification,
+    *,
+    factors_identified: bool,
+    held_out_scored: int,
+    held_out_overlap: bool = False,
+    min_held_out: int = 2,
+) -> Qualification:
+    """The qualification after the fit and the held-out scoring ran.
+
+    It removes ``fit_not_run`` and adds the reasons that the fit and the held-out scores give.
+    It never removes another reason, so a finalized qualification never qualifies more than
+    ``qual`` permits.
+    """
+    reasons = [r for r in qual.ineligible_reasons if r != "fit_not_run"]
+    if not factors_identified:
+        _add(reasons, "factor_not_identified")
+    split_claimed = "no_held_out_split" not in reasons
+    split_valid = qual.split_valid
+    if split_claimed:
+        if held_out_overlap:
+            _add(reasons, "held_out_overlap")
+            split_valid = False
+        if held_out_scored <= 0:
+            _add(reasons, "held_out_not_scored")
+            split_valid = False
+        elif held_out_scored < min_held_out:
+            _add(reasons, "held_out_below_min")
+            split_valid = False
+    identified = factors_identified and qual.factors_identified is not False
+    return _qualification(
+        count_origin=qual.count_origin,
+        evidence_class=qual.evidence_class,
+        route=qual.route,
+        device_type=qual.device_type,
+        calibration_binding=qual.calibration_binding,
+        completion=qual.completion,
+        split_valid=split_valid,
+        reasons=reasons,
+        factors_identified=identified,
+        permitted=qual.interval_eligible or "fit_not_run" in qual.ineligible_reasons,
+    )
+
+
+def more_restrictive(derived: Qualification, supplied: Qualification | None) -> Qualification:
+    """``derived``, made stricter where ``supplied`` is stricter, and never less strict.
+
+    A caller can pass a qualification to a scoring function. This keeps a supplied
+    qualification from upgrading the one that NoiseVault derives from the counts.
+    """
+    if supplied is None:
+        return derived
+    evidence = _worst(_EVIDENCE_ORDER, derived.evidence_class, supplied.evidence_class)
+    reasons = list(derived.ineligible_reasons)
+    for reason in supplied.ineligible_reasons:
+        _add(reasons, reason)
+    if derived.factors_identified is False or supplied.factors_identified is False:
+        identified: bool | None = False
+    elif derived.factors_identified is None or supplied.factors_identified is None:
+        identified = None
+    else:
+        identified = True
+    return Qualification(
+        count_origin=(
+            supplied.count_origin if evidence != derived.evidence_class else derived.count_origin
+        ),
+        evidence_class=evidence,
+        route=derived.route,
+        device_type=_worst(_DEVICE_ORDER, derived.device_type, supplied.device_type),
+        calibration_binding=_worst(
+            _BINDING_ORDER, derived.calibration_binding, supplied.calibration_binding
+        ),
+        completion=_worst(_COMPLETION_ORDER, derived.completion, supplied.completion),
+        split_valid=derived.split_valid and supplied.split_valid,
+        interval_eligible=(
+            derived.interval_eligible and supplied.interval_eligible and evidence != "C"
+        ),
+        ineligible_reasons=tuple(reasons),
+        factors_identified=identified,
+    )
+
+
+def _qualification(
+    *,
+    count_origin: CountOrigin,
+    evidence_class: EvidenceClass,
+    route: str,
+    device_type: DeviceType,
+    calibration_binding: CalibrationBinding,
+    completion: CompletionStatus,
+    split_valid: bool,
+    reasons: Sequence[IneligibleReason],
+    factors_identified: bool | None,
+    permitted: bool = True,
+) -> Qualification:
+    interval_eligible = (
+        permitted
+        and evidence_class in ("A", "B")
+        and calibration_binding == "bound"
+        and completion == "complete"
+        and split_valid
+        and factors_identified is True
+        and not reasons
+    )
+    return Qualification(
+        count_origin=count_origin,
+        evidence_class=evidence_class,
+        route=route,
+        device_type=device_type,
+        calibration_binding=calibration_binding,
+        completion=completion,
+        split_valid=split_valid,
         interval_eligible=interval_eligible,
         ineligible_reasons=tuple(reasons),
+        factors_identified=factors_identified,
     )
 
 
@@ -324,6 +492,123 @@ def qualify_attempt(attempt: Mapping[str, Any]) -> Qualification:
 def _add(reasons: list[IneligibleReason], reason: IneligibleReason) -> None:
     if reason not in reasons:
         reasons.append(reason)
+
+
+def _worst(order: Sequence[Any], *values: Any) -> Any:
+    return max(values, key=order.index)
+
+
+def _is_list(value: Any) -> bool:
+    return isinstance(value, Sequence) and not isinstance(value, str | bytes)
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _relies_on_probabilities(options: Mapping[str, Any]) -> bool:
+    """True when any circuit's counts came from probabilities that the device reported."""
+    if options.get("probabilities") is not None:
+        return True
+    explicit = options.get("count_origin")
+    if isinstance(explicit, str) and explicit.strip().lower() in _PROBABILITY_ORIGINS:
+        return True
+    entries = options.get("entries")
+    if not _is_list(entries):
+        return False
+    return any(
+        isinstance(entry, Mapping)
+        and (_entry_raw_origin(entry) == "probabilities" or entry.get("probabilities") is not None)
+        for entry in entries
+    )
+
+
+def _planned_items(raw: Any) -> list[tuple[str, str | None]] | None:
+    """Names and program hashes of a planned-circuit list, or None for a malformed list."""
+    if not _is_list(raw):
+        return None
+    items: list[tuple[str, str | None]] = []
+    for item in raw:
+        if isinstance(item, str):
+            items.append((item, None))
+        elif isinstance(item, Mapping) and isinstance(item.get("name"), str):
+            digest = item.get("program_hash")
+            items.append((item["name"], digest if isinstance(digest, str) else None))
+        else:
+            return None
+    return items
+
+
+def _planned_issues(
+    counts: MeasuredCounts,
+    planned_circuits: Sequence[Any] | None,
+    attempt: Mapping[str, Any] | None,
+    *,
+    subset: bool,
+) -> list[IneligibleReason]:
+    """Reconcile every recorded list of planned circuits with the circuits of the counts.
+
+    A select or split subset leaves out circuits on purpose, so it reports no missing circuit.
+    """
+    sources = [
+        planned_circuits,
+        counts.execution.options.get("planned_circuits"),
+        None if attempt is None else attempt.get("planned_circuits"),
+    ]
+    found: list[IneligibleReason] = []
+    by_name = {c.name: c for c in counts.circuits}
+    for raw in sources:
+        if raw is None:
+            continue
+        items = _planned_items(raw)
+        if items is None:
+            _add(found, "unreconciled_attempt")
+            continue
+        names = [name for name, _ in items]
+        if len(set(names)) != len(names):
+            _add(found, "duplicate_circuit")
+        if not subset and any(name not in by_name for name in names):
+            _add(found, "missing_planned_circuit")
+        if any(name not in names for name in by_name):
+            _add(found, "unexpected_circuit")
+        for name, digest in items:
+            circuit = by_name.get(name)
+            if circuit is not None and digest is not None and digest != program_hash(circuit):
+                _add(found, "unexpected_circuit")
+    return found
+
+
+def _attempt_status(attempt: Mapping[str, Any]) -> CompletionStatus | None:
+    """The most restrictive completion that an attempt records, or None when it records none."""
+    found: list[CompletionStatus] = []
+    for key in ("completion", "status"):
+        raw = attempt.get(key)
+        if isinstance(raw, str) and raw.strip().lower() in _ATTEMPT_STATUS:
+            found.append(_ATTEMPT_STATUS[raw.strip().lower()])
+    return _worst(_COMPLETION_ORDER, *found) if found else None
+
+
+def _reconcile_attempt(
+    counts: MeasuredCounts,
+    attempt: Mapping[str, Any],
+    completion: CompletionStatus,
+    reasons: list[IneligibleReason],
+) -> CompletionStatus:
+    status = _attempt_status(attempt)
+    if status is None:
+        _add(reasons, "unreconciled_attempt")
+    else:
+        completion = _worst(_COMPLETION_ORDER, completion, status)
+    failed = attempt.get("failed_circuits")
+    if _is_list(failed) and failed:
+        completion = _worst(_COMPLETION_ORDER, completion, "partial")
+    linked = attempt.get("counts_sha256")
+    if isinstance(linked, str) and linked:
+        lineage = counts_lineage(counts)
+        known = {counts.sha256} | ({lineage["root_counts_sha256"]} if lineage else set())
+        if linked not in known:
+            _add(reasons, "contradictory_attempt")
+    return completion
 
 
 def _is_ibm_sampler_v2(client: str) -> bool:
@@ -423,6 +708,29 @@ def _probabilities_match_counts(
     return reconstructed == dict(circuit.counts)
 
 
+def _run_probabilities(options: Mapping[str, Any], name: str) -> Any:
+    """The run-level copy of one circuit's probabilities, or None when the run has none."""
+    block = options.get("probabilities")
+    if not isinstance(block, Mapping):
+        return None
+    for key in ("by_circuit", "circuits"):
+        table = block.get(key)
+        if isinstance(table, Mapping) and name in table:
+            return table[name]
+    return None
+
+
+def _same_probabilities(a: Any, b: Any, tol: float = 1e-12) -> bool:
+    if not isinstance(a, Mapping) or not isinstance(b, Mapping):
+        return False
+    try:
+        left = {str(k): float(v) for k, v in a.items() if float(v) != 0.0}
+        right = {str(k): float(v) for k, v in b.items() if float(v) != 0.0}
+    except (TypeError, ValueError):
+        return False
+    return left.keys() == right.keys() and all(abs(left[k] - right[k]) <= tol for k in left)
+
+
 def _entry_raw_origin(entry: Mapping[str, Any]) -> str:
     if _is_filtered(entry):
         return "filtered"
@@ -512,7 +820,11 @@ def _classify_entries(
                 saw_unattested_prob = True
                 _add(reasons, "unattested_probabilities")
             recorded_shots = entry.get("acquired_shots", entry.get("shots"))
-            if not _probabilities_match_counts(entry.get("probabilities"), circuit, recorded_shots):
+            given = entry.get("probabilities")
+            copy = _run_probabilities(options, circuit.name)
+            if not _probabilities_match_counts(given, circuit, recorded_shots) or (
+                copy is not None and not _same_probabilities(given, copy)
+            ):
                 saw_unattested_prob = True
                 _add(reasons, "probability_validation_failed")
             continue
@@ -644,9 +956,12 @@ def _calibration_binding(counts: MeasuredCounts, device_type: DeviceType) -> Cal
         if not post:
             return "inconclusive"
         return "bound" if pre == post else "transition"
+    if "execution_calibration_bound" in options:
+        fallback = options.get("calibration_fallback") or options.get("marked")
+        if options["execution_calibration_bound"] is True and not fallback:
+            return "bound"
+        return "inconclusive"
     if device_type == "simulator":
-        return "bound"
-    if _is_ibm_sampler_v2(counts.execution.client):
         return "bound"
     return "missing"
 
@@ -669,31 +984,28 @@ def _completion(counts: MeasuredCounts) -> CompletionStatus:
 
 
 def _has_shot_shortfall(counts: MeasuredCounts, min_shot_fraction: float) -> bool:
+    """True when a circuit ran fewer than ``min_shot_fraction`` of its requested shots.
+
+    The test is exact in integers: ``100 * executed >= round(100 * min_shot_fraction) *
+    requested`` passes. Every recorded request counts: per entry, per circuit and per run.
+    """
+    percent = round(100 * min_shot_fraction)
+
+    def short(executed: int, requested: Any) -> bool:
+        return _is_count(requested) and requested > 0 and 100 * executed < percent * requested
+
     options = counts.execution.options
-    entries = options.get("entries")
-    if isinstance(entries, Sequence) and not isinstance(entries, str | bytes):
-        matched = _match_entries(counts.circuits, entries)
-        if matched is not None:
-            for circuit, entry in matched:
-                requested = entry.get("requested_shots")
-                acquired = entry.get("acquired_shots", circuit.shots)
-                if (
-                    isinstance(requested, int)
-                    and not isinstance(requested, bool)
-                    and requested > 0
-                    and isinstance(acquired, int)
-                    and not isinstance(acquired, bool)
-                    and acquired < min_shot_fraction * requested
-                ):
-                    return True
-    requested_default = options.get("requested_shots", options.get("shots"))
-    if (
-        isinstance(requested_default, int)
-        and not isinstance(requested_default, bool)
-        and requested_default > 0
-    ):
+    matched = _match_entries(counts.circuits, options.get("entries"))
+    for circuit, entry in matched or ():
+        acquired = entry.get("acquired_shots")
+        executed = min(circuit.shots, acquired) if _is_count(acquired) else circuit.shots
+        if short(executed, entry.get("requested_shots")):
+            return True
+    for key in _SHOT_KEYS:
+        requested = options.get(key)
         for circuit in counts.circuits:
-            if circuit.shots < min_shot_fraction * requested_default:
+            wanted = requested.get(circuit.name) if isinstance(requested, Mapping) else requested
+            if short(circuit.shots, wanted):
                 return True
     return False
 
@@ -705,29 +1017,38 @@ def _missing_executed_mapping(
     route: str,
     device_type: DeviceType,
 ) -> bool:
+    """True when the counts do not prove that each circuit ran on its planned qubits.
+
+    Braket hardware needs executed qubits for each circuit. IBM hardware needs executed qubits
+    or ``executed_mapping_verified`` true.
+    """
     if options.get("mapping_mismatch") is True or options.get("executed_mapping_verified") is False:
         return True
-    entries = options.get("entries")
-    if isinstance(entries, Sequence) and not isinstance(entries, str | bytes):
-        matched = _match_entries(counts.circuits, entries)
-        if matched is not None:
-            require_key = device_type == "qpu" and route.startswith("braket_")
-            for circuit, entry in matched:
-                if entry.get("mapping_mismatch") is True:
+    braket = device_type == "qpu" and route.startswith("braket_")
+    ibm = device_type == "qpu" and route.startswith("ibm")
+    by_name = options.get("executed_qubits")
+    if by_name is not None:
+        if not isinstance(by_name, Mapping):
+            return True
+        if any(not _same_qubits(by_name.get(c.name), c) for c in counts.circuits):
+            return True
+    covered = by_name is not None or (ibm and options.get("executed_mapping_verified") is True)
+    matched = _match_entries(counts.circuits, options.get("entries"))
+    if matched is not None:
+        for circuit, entry in matched:
+            if entry.get("mapping_mismatch") is True:
+                return True
+            if "executed_qubits" in entry:
+                if not _same_qubits(entry["executed_qubits"], circuit):
                     return True
-                if "executed_qubits" in entry:
-                    executed = entry["executed_qubits"]
-                    if (
-                        not isinstance(executed, Sequence)
-                        or isinstance(executed, str | bytes)
-                        or tuple(executed) != circuit.qubits
-                    ):
-                        return True
-                elif require_key:
-                    return True
-    elif device_type == "qpu" and route.startswith("braket_"):
-        return True
-    return False
+            elif (braket or ibm) and not covered:
+                return True
+        return False
+    return (braket or ibm) and not covered
+
+
+def _same_qubits(executed: Any, circuit: MeasuredCircuit) -> bool:
+    return _is_list(executed) and tuple(executed) == circuit.qubits
 
 
 def _split_status(

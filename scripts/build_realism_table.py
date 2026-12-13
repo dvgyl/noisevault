@@ -5,6 +5,7 @@ technology, date, evidence class, split, fitted factors, TVD shift, held-out sco
 and fit result. The script writes JSON and Markdown output:
 
     python scripts/build_realism_table.py COUNTS_FOLDER -o docs/realism/table
+    python scripts/build_realism_table.py --early-rows docs/realism/table.json -o docs/realism/table
     python scripts/build_realism_table.py --demo          # rebuild docs/realism/demo.*
     python scripts/build_realism_table.py --demo --check  # exit 1 if the demo is out of date
 
@@ -14,6 +15,8 @@ the matching catalog calibration fingerprint.
 
 The table stores no file name, job id, or raw task id. Each scored row uses the
 original counts SHA-256 as its key, and failed attempts use structured reason codes.
+Copies of one counts file give one row. Counts that ``select`` or ``split`` made from a
+counts file in the folder give no row of their own.
 
 The demo simulates counts from bundled profiles with known factors. Every demo row is
 "simulated", and the status column gives the factors that the simulation used.
@@ -37,16 +40,36 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import noisevault as nv  # noqa: E402
 from noisevault.compare import NOTE, Comparison, FactorResult, NoEstimate  # noqa: E402
-from noisevault.counts import MeasuredCounts, load_counts, plan, simulate  # noqa: E402
+from noisevault.counts import (  # noqa: E402
+    MeasuredCounts,
+    counts_lineage,
+    is_analytical_subset,
+    load_counts,
+    plan,
+    simulate,
+)
 from noisevault.errors import NoiseVaultError  # noqa: E402
 from noisevault.profile import POOR_FIT_P_VALUE, ErrorFactor, Profile, iso_z  # noqa: E402
 from noisevault.qualification import (  # noqa: E402
     Qualification,
+    more_restrictive,
     qualify_attempt,
     qualify_run,
 )
 
-ScheduledRole = Literal["scheduled", "spare", "early"]
+ScheduledRole = Literal["scheduled", "spare", "early", "trial", "unknown"]
+_ROLES = ("scheduled", "spare", "early", "trial")
+# Only scheduled and spare roles can enter Count 2. Trial rows enter neither count.
+_CREDIT_ROLES = ("scheduled", "spare")
+_COMPLETION_ORDER = ("complete", "partial", "failed")
+_ATTEMPT_STATUS = {
+    "complete": "complete",
+    "completed": "complete",
+    "collected": "complete",
+    "partial": "partial",
+    "failed": "failed",
+    "cancelled": "failed",
+}
 
 TABLE_FORMAT = "1"
 DEMO = ROOT / "docs" / "realism" / "demo"
@@ -73,6 +96,7 @@ COLUMNS = (
     "Status",
 )
 _SAFE_DIGEST = re.compile(r"^(?:sha256:)?[0-9a-f]{12,64}$")
+_ATTEMPT_ID = re.compile(r"^att_[0-9a-f]{16}$")
 
 
 def counts_files(folder: Path) -> list[Path]:
@@ -110,31 +134,43 @@ def row(
     result: Comparison,
     *,
     qualification: Qualification | None = None,
-    scheduled_role: ScheduledRole = "scheduled",
+    scheduled_role: ScheduledRole = "unknown",
     replaces_date: str | None = None,
+    attempt: Mapping[str, Any] | None = None,
+    contradictory: bool = False,
 ) -> dict[str, Any]:
     """Build one JSON table row keyed by original counts SHA-256 (``run_counts``).
 
     Hardware Class C rows strip confidence intervals and set ``p_value`` to None with no
-    override.
+    override. A supplied ``qualification`` can only restrict the one that the counts and
+    ``attempt`` give. A row with role "unknown" never qualifies.
     """
     profile = result.profile
     device = profile.device
     factors_identified = isinstance(result.gates, ErrorFactor) and isinstance(
         result.readout, ErrorFactor
     )
-    if qualification is not None:
-        qual = qualification
-    elif result.qualification is not None:
-        qual = result.qualification
-    else:
-        qual = qualify_run(counts, factors_identified=factors_identified)
+    derived = qualify_run(
+        counts,
+        factors_identified=factors_identified,
+        attempt=attempt,
+        planned_circuits=None if attempt is None else _legacy_planned(attempt),
+    )
+    supplied = qualification if qualification is not None else result.qualification
+    qual = more_restrictive(derived, supplied)
 
     suppress = qual.suppress_inference
-    interval_eligible = False if scheduled_role == "early" else qual.interval_eligible
     ineligible = list(qual.ineligible_reasons)
-    if suppress:
-        interval_eligible = False
+    if scheduled_role == "unknown" and "unknown_cohort" not in ineligible:
+        ineligible.append("unknown_cohort")
+    if contradictory and "contradictory_attempt" not in ineligible:
+        ineligible.append("contradictory_attempt")
+    interval_eligible = (
+        qual.interval_eligible
+        and not suppress
+        and scheduled_role in _CREDIT_ROLES
+        and not contradictory
+    )
 
     gates = _factor(result.gates, strip_interval=suppress)
     readout = _factor(result.readout, strip_interval=suppress)
@@ -205,6 +241,7 @@ def row(
         "unresolved_shots": result.unresolved_shots,
         "counts": counts.sha256,
         "run_counts": counts.sha256,
+        "attempt_id": None if attempt is None else _safe_attempt_id(attempt),
         "count_origin": qual.count_origin,
         "evidence_class": qual.evidence_class,
         "route": qual.route,
@@ -231,13 +268,13 @@ def attempt_row(attempt: Mapping[str, Any]) -> dict[str, Any]:
         day = run_at[:10]
     else:
         day = "unknown"
-    role_raw = attempt.get("scheduled_role")
-    scheduled_role: ScheduledRole = (
-        role_raw if role_raw in ("scheduled", "spare", "early") else "scheduled"
-    )
+    scheduled_role = _role(attempt.get("scheduled_role"))
     replaces = attempt.get("replaces_date")
     replaces_date = replaces if isinstance(replaces, str) and len(replaces) >= 10 else None
     source = "simulated" if qual.device_type == "simulator" else "hardware"
+    fields = qual.to_dict()
+    if scheduled_role == "unknown":
+        fields["ineligible_reasons"].append("unknown_cohort")
     return {
         "device": str(attempt.get("device") or "unknown"),
         "vendor": attempt.get("vendor"),
@@ -267,7 +304,7 @@ def attempt_row(attempt: Mapping[str, Any]) -> dict[str, Any]:
         "counts": None,
         "run_counts": None,
         "attempt_id": _safe_attempt_id(attempt),
-        **qual.to_dict(),
+        **fields,
     }
 
 
@@ -326,57 +363,82 @@ def summary_counts(
 
 
 def build(
-    folder: Path,
+    folder: Path | None,
     *,
     attempts: Sequence[Mapping[str, Any]] | None = None,
     early_rows: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """Fit ``nv compare`` on counts files and merge attempt records in ``folder``."""
-    paths = counts_files(folder) if folder.is_dir() else []
+    """Fit ``nv compare`` on counts files and merge attempt records in ``folder``.
+
+    Exact copies of a counts file, ``.gz`` or renamed, give one row. Counts that ``select`` or
+    ``split`` made give no row when their original is in ``folder``. Without the original,
+    only the attempt record of the original gives a row, and that row holds no counts.
+    """
+    present = folder is not None and folder.is_dir()
+    paths = counts_files(folder) if present else []
     disk_attempts = (
         [json.loads(p.read_text(encoding="utf-8")) for p in attempt_files(folder)]
-        if folder.is_dir()
+        if present
         else []
     )
-    all_attempts = [*disk_attempts, *(attempts or ())]
-    if not paths and not all_attempts:
+    all_attempts = _distinct_attempts([*disk_attempts, *(attempts or ())])
+    if not paths and not all_attempts and not early_rows:
         raise NoiseVaultError(
             f"no counts files in {folder}", hint="give a folder with .counts.json files"
         )
 
-    attempt_by_counts: dict[str, Mapping[str, Any]] = {}
-    unmatched_attempts: list[Mapping[str, Any]] = []
-    for item in all_attempts:
-        linked = item.get("run_counts") or item.get("counts_sha256") or item.get("counts")
-        if isinstance(linked, str) and _SAFE_DIGEST.fullmatch(linked):
-            key = linked if linked.startswith("sha256:") else f"sha256:{linked}"
-            attempt_by_counts[key] = item
-        else:
-            unmatched_attempts.append(item)
-
-    by_key: dict[str, dict[str, Any]] = {}
+    copies: dict[str, list[Path]] = {}
+    loaded: dict[str, MeasuredCounts] = {}
     for path in paths:
         counts = load_counts(path)
-        result = profile_for(path, counts).compare(counts)
-        linked = attempt_by_counts.pop(counts.sha256, None)
-        role_val: ScheduledRole = "scheduled"
-        replaces_date = None
-        if linked is not None:
-            raw_role = linked.get("scheduled_role")
-            if raw_role in ("scheduled", "spare", "early"):
-                role_val = raw_role
-            raw_replaces = linked.get("replaces_date")
-            if isinstance(raw_replaces, str) and len(raw_replaces) >= 10:
-                replaces_date = raw_replaces
-        built = row(counts, result, scheduled_role=role_val, replaces_date=replaces_date)
-        by_key[built["run_counts"]] = built
+        loaded.setdefault(counts.sha256, counts)
+        copies.setdefault(counts.sha256, []).append(path)
+    originals = {sha: c for sha, c in loaded.items() if not is_analytical_subset(c)}
+    roots: dict[str, str] = {sha: sha for sha in originals}
+    for sha, counts in loaded.items():
+        lineage = counts_lineage(counts)
+        if lineage is not None:
+            roots[sha] = lineage["root_counts_sha256"]
 
-    rows = list(by_key.values())
-    for item in [*attempt_by_counts.values(), *unmatched_attempts]:
-        rows.append(attempt_row(item))
+    linked, contradictory, unlinked = _link_attempts(all_attempts, loaded, roots)
+    rows: list[dict[str, Any]] = []
+    for sha in sorted(originals):
+        counts = originals[sha]
+        found = linked.get(sha, [])
+        attempt = found[0] if len(found) == 1 else None
+        raw_role = (
+            attempt.get("scheduled_role")
+            if attempt is not None
+            else counts.execution.options.get("scheduled_role")
+        )
+        raw_replaces = (
+            attempt.get("replaces_date")
+            if attempt is not None
+            else counts.execution.options.get("replaces_date")
+        )
+        result = _profile_for_copies(copies[sha], counts).compare(counts)
+        rows.append(
+            row(
+                counts,
+                result,
+                scheduled_role=_role(raw_role) if len(found) <= 1 else "unknown",
+                replaces_date=(
+                    raw_replaces
+                    if isinstance(raw_replaces, str) and len(raw_replaces) >= 10
+                    else None
+                ),
+                attempt=attempt,
+                contradictory=sha in contradictory or len(found) > 1,
+            )
+        )
+    for root, found in sorted(linked.items()):
+        if root not in originals:
+            rows.extend(attempt_row(item) for item in found)
+    rows.extend(attempt_row(item) for item in unlinked)
 
-    rows.sort(key=_sort_key)
     early_list = sorted((dict(r) for r in early_rows), key=_sort_key)
+    early_keys = {_row_key(r) for r in early_list}
+    rows = sorted((r for r in rows if _row_key(r) not in early_keys), key=_sort_key)
     table: dict[str, Any] = {
         "realism_table": TABLE_FORMAT,
         "note": " ".join(NOTE),
@@ -386,6 +448,169 @@ def build(
     if early_list:
         table["early_rows"] = early_list
     return table
+
+
+def _profile_for_copies(paths: Sequence[Path], counts: MeasuredCounts) -> Profile:
+    """The profile of the first copy, by name, that has one."""
+    error: NoiseVaultError | None = None
+    for path in sorted(paths, key=lambda p: p.name):
+        try:
+            return profile_for(path, counts)
+        except NoiseVaultError as exc:
+            error = error or exc
+    assert error is not None
+    raise error
+
+
+def _role(raw: Any) -> ScheduledRole:
+    return raw if raw in _ROLES else "unknown"
+
+
+def _legacy_planned(attempt: Mapping[str, Any]) -> list[str] | None:
+    """The planned names of an attempt record that predates ``planned_circuits``."""
+    if attempt.get("planned_circuits") is not None:
+        return None
+    circuits = attempt.get("circuits")
+    if not isinstance(circuits, list) or not circuits:
+        return None
+    names = [c.get("name") for c in circuits if isinstance(c, Mapping)]
+    if len(names) != len(circuits) or not all(isinstance(n, str) for n in names):
+        return None
+    return names
+
+
+def _digest(value: Any) -> str | None:
+    if isinstance(value, str) and _SAFE_DIGEST.fullmatch(value):
+        return value if value.startswith("sha256:") else f"sha256:{value}"
+    return None
+
+
+def _attempt_counts(attempt: Mapping[str, Any]) -> str | None:
+    for key in ("counts_sha256", "run_counts", "counts"):
+        found = _digest(attempt.get(key))
+        if found is not None:
+            return found
+    return None
+
+
+def _unique_attempt_id(attempt: Mapping[str, Any]) -> str | None:
+    """The attempt id when it names one submission. Old records reused the manifest hash."""
+    raw = attempt.get("attempt_id")
+    if isinstance(raw, str) and _ATTEMPT_ID.fullmatch(raw):
+        return raw
+    return None
+
+
+def _canonical(data: Any) -> str:
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _distinct_attempts(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """One record for each submission, in an order that does not depend on the input order.
+
+    Copies of one attempt id merge, and the most restrictive completion wins. Records without
+    a unique attempt id stay distinct unless their contents are equal.
+    """
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for attempt in attempts:
+        if not isinstance(attempt, Mapping):
+            continue
+        unique = _unique_attempt_id(attempt)
+        key = unique or "content:" + hashlib.sha256(_canonical(attempt).encode()).hexdigest()
+        groups.setdefault(key, []).append(attempt)
+    merged: list[dict[str, Any]] = []
+    for key in sorted(groups):
+        group = sorted(groups[key], key=_canonical)
+        base = dict(group[0])
+        statuses = [
+            _ATTEMPT_STATUS[str(item.get(field)).lower()]
+            for item in group
+            for field in ("completion", "status")
+            if str(item.get(field)).lower() in _ATTEMPT_STATUS
+        ]
+        if statuses:
+            worst = max(statuses, key=_COMPLETION_ORDER.index)
+            base["completion"] = worst
+            if worst != "complete":
+                base["status"] = worst
+        if len({_attempt_counts(item) for item in group} - {None}) > 1:
+            _flag(base, "contradictory_attempt")
+        merged.append(base)
+    return merged
+
+
+def _flag(attempt: dict[str, Any], reason: str) -> None:
+    raw = attempt.get("ineligible_reasons")
+    reasons = list(raw) if isinstance(raw, list) else []
+    if reason not in reasons:
+        reasons.append(reason)
+    attempt["ineligible_reasons"] = reasons
+
+
+def _link_attempts(
+    attempts: Sequence[dict[str, Any]],
+    loaded: Mapping[str, MeasuredCounts],
+    roots: Mapping[str, str],
+) -> tuple[dict[str, list[dict[str, Any]]], set[str], list[dict[str, Any]]]:
+    """Link each attempt to the root counts that it produced, without consuming either side.
+
+    An attempt links by its counts SHA-256, by the attempt id that the counts record, or by a
+    manifest hash that exactly one attempt and one root share. Links that disagree mark the
+    attempt and the counts contradictory. Returns the attempts of each root, the contradictory
+    roots, and the attempts that link to no counts.
+    """
+    recorded: dict[str, str] = {}
+    manifests: dict[str, set[str]] = {}
+    for sha, counts in loaded.items():
+        options = counts.execution.options
+        root = roots[sha]
+        if isinstance(options.get("attempt_id"), str):
+            recorded.setdefault(root, options["attempt_id"])
+        manifest = _digest(options.get("manifest_sha256"))
+        if manifest is not None:
+            manifests.setdefault(manifest, set()).add(root)
+    known = set(roots.values())
+
+    linked: dict[str, list[dict[str, Any]]] = {}
+    contradictory: set[str] = set()
+    unlinked: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
+    for attempt in attempts:
+        claimed = _attempt_counts(attempt)
+        claimed_root = roots.get(claimed, claimed) if claimed is not None else None
+        unique = _unique_attempt_id(attempt)
+        by_id = {root for root, aid in recorded.items() if unique is not None and aid == unique}
+        targets = set(by_id)
+        if claimed_root in known:
+            targets.add(claimed_root)
+            other = recorded.get(claimed_root)
+            if unique is not None and other is not None and other != unique:
+                contradictory.add(claimed_root)
+                _flag(attempt, "contradictory_attempt")
+        if (claimed_root is not None and by_id and by_id != {claimed_root}) or len(by_id) > 1:
+            contradictory.update(targets)
+            _flag(attempt, "contradictory_attempt")
+        if not targets:
+            pending.append(attempt)
+        for root in sorted(targets):
+            linked.setdefault(root, []).append(attempt)
+
+    per_manifest: dict[str, list[dict[str, Any]]] = {}
+    for attempt in pending:
+        manifest = _digest(attempt.get("manifest_sha256"))
+        if manifest is not None and _attempt_counts(attempt) is None:
+            per_manifest.setdefault(manifest, []).append(attempt)
+    for attempt in pending:
+        manifest = _digest(attempt.get("manifest_sha256"))
+        group = per_manifest.get(manifest or "", [])
+        candidates = manifests.get(manifest or "", set())
+        if len(group) == 1 and len(candidates) == 1:
+            (root,) = candidates
+            if root not in linked:
+                linked[root] = [attempt]
+                continue
+        unlinked.append(attempt)
+    return linked, contradictory, unlinked
 
 
 def markdown(table: Mapping[str, Any], title: str) -> str:
@@ -401,7 +626,8 @@ def markdown(table: Mapping[str, Any], title: str) -> str:
         "",
         "Each row scores a profile on counts from one run with `nv compare`.",
         "A factor multiplies the error rates of the profile, so x2 means about twice the errors.",
-        "A factor of 1 means that the calibration explains the counts.",
+        "A factor of 1 leaves the calibration error rates unchanged. It does not prove that the"
+        " calibration is accurate.",
         "TVD (total variation distance) measures how far two probability distributions are apart.",
         "The gate factor, readout factor, and fit column come from the training split.",
         "The held-out column scores unseen test circuits on the fixed fitted forecast.",
@@ -526,11 +752,15 @@ def write(table: dict[str, Any], output: Path, title: str) -> dict[Path, bytes]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    if args.demo == (args.folder is not None):
-        print("error: give a counts folder or --demo", file=sys.stderr)
+    sources = args.folder is not None or args.early_rows is not None
+    if args.demo == sources:
+        print("error: give a counts folder, --early-rows, or --demo", file=sys.stderr)
         return 2
     if args.check and not args.demo:
         print("error: --check works only with --demo", file=sys.stderr)
+        return 2
+    if not args.demo and args.folder is None and args.output is None:
+        print("error: give -o with --early-rows and no counts folder", file=sys.stderr)
         return 2
     try:
         if args.demo:
@@ -539,7 +769,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 table = build(Path(tmp))
             files = write(table, args.output or DEMO, "Realism table demo")
         else:
-            table = build(args.folder)
+            early = () if args.early_rows is None else load_early_rows(args.early_rows)
+            table = build(args.folder, early_rows=early)
             output = args.output or args.folder / "realism"
             files = write(table, output, "Realism table")
     except NoiseVaultError as exc:
@@ -561,6 +792,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def load_early_rows(path: Path) -> list[dict[str, Any]]:
+    """The early rows of ``path``: a list of rows, or a table JSON with an ``early_rows`` key."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise NoiseVaultError(f"could not read early rows from {path} ({exc})") from None
+    rows = data.get("early_rows", []) if isinstance(data, dict) else data
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise NoiseVaultError(
+            f"{path} holds no list of early rows",
+            hint="give a table JSON file with early_rows, or a JSON list of rows",
+        )
+    return rows
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="build_realism_table.py",
@@ -573,6 +819,12 @@ def _parser() -> argparse.ArgumentParser:
         metavar="PATH",
         type=Path,
         help="write PATH.json and PATH.md (default FOLDER/realism, or docs/realism/demo)",
+    )
+    parser.add_argument(
+        "--early-rows",
+        metavar="JSON",
+        type=Path,
+        help="add the early rows of JSON, a table file or a list of rows",
     )
     parser.add_argument("--demo", action="store_true", help="build the table of simulated runs")
     parser.add_argument("--check", action="store_true", help="exit 1 if the demo is out of date")
@@ -621,15 +873,18 @@ def _sort_key(r: Mapping[str, Any]) -> tuple[str, str, str, str]:
 
 
 def _safe_attempt_id(attempt: Mapping[str, Any]) -> str:
-    candidate = attempt.get("attempt_id") or attempt.get("manifest_sha256")
-    if isinstance(candidate, str) and _SAFE_DIGEST.fullmatch(candidate):
-        return candidate if candidate.startswith("sha256:") else f"sha256:{candidate}"
+    """The attempt id, or a digest of the fields that tell submissions apart."""
+    unique = _unique_attempt_id(attempt)
+    if unique is not None:
+        return unique
     raw = json.dumps(
         {
             "device": attempt.get("device"),
             "date": attempt.get("date"),
             "planned_at": attempt.get("planned_at") or attempt.get("run_at"),
             "route": attempt.get("route"),
+            "manifest": _digest(attempt.get("manifest_sha256")),
+            "attempt": _digest(attempt.get("attempt_id")),
         },
         sort_keys=True,
     )
@@ -650,14 +905,26 @@ def _is_acquired(r: Mapping[str, Any]) -> bool:
 
 
 def _is_hardware_scored(r: Mapping[str, Any]) -> bool:
-    return _device_type(r) == "qpu" and r.get("source") != "simulated" and _is_acquired(r)
+    scored = (
+        r.get("tvd_profile") is not None
+        or r.get("gates") is not None
+        or r.get("readout") is not None
+        or r.get("held_out") is not None
+    )
+    return (
+        _device_type(r) == "qpu"
+        and r.get("source") != "simulated"
+        and _is_acquired(r)
+        and scored
+        and _role(r.get("scheduled_role")) not in ("trial", "unknown")
+    )
 
 
 def _is_qualified(r: Mapping[str, Any]) -> bool:
     return (
         _is_hardware_scored(r)
         and r.get("interval_eligible") is True
-        and r.get("scheduled_role") != "early"
+        and r.get("scheduled_role") in _CREDIT_ROLES
     )
 
 
@@ -745,6 +1012,8 @@ def _status_cell(r: Mapping[str, Any]) -> str:
         return _source(r)
     if r.get("scheduled_role") == "early":
         return "descriptive (early run)"
+    if r.get("scheduled_role") == "trial":
+        return "descriptive (trial run)"
     if _is_qualified(r):
         return "qualified (spare)" if r.get("scheduled_role") == "spare" else "qualified"
     reasons = r.get("ineligible_reasons") or ()

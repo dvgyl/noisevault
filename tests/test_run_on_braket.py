@@ -26,7 +26,7 @@ from conftest import require
 
 import noisevault as nv
 from noisevault import gates
-from noisevault.counts import PlannedCircuit, load_counts, plan
+from noisevault.counts import PlannedCircuit, load_counts, plan, program_hash
 from noisevault.errors import NoiseVaultError, install_hint
 from noisevault.profile import Profile
 from noisevault.reference import MAX_QUBITS, Op
@@ -155,7 +155,29 @@ class Run:
             "confirm_cost": Decimal("1000"),
             "device_arn": self.target.arn,
         }
-        return script.run(**(options | kwargs))
+        options |= kwargs
+        if "confirm_hash" not in kwargs and options["confirm_cost"] is not None:
+            options["confirm_hash"] = self.manifest_hash(options)
+        return script.run(**options)
+
+    def manifest_hash(self, options: dict[str, Any]) -> str | None:
+        """The hash that a preview of ``self.target`` shows, as a person would confirm it."""
+        if self.target.local is not None:
+            return None
+        try:
+            batch = script.prepare(
+                self.target,
+                options["shots"],
+                options["price"] or script._price(self.target.arn),
+                deep=options.get("deep", False),
+                budget=options.get("budget"),
+                tests=options.get("tests", script.DEFAULT_TESTS),
+                max_circuits=options.get("max_circuits"),
+                single_task=options.get("single_task", False),
+            )
+        except NoiseVaultError:
+            return None
+        return str(script.build_manifest(batch, self.target)[2][:12])
 
 
 def _run(tmp_path: Path, arn: str = GARNET) -> Run:
@@ -623,7 +645,7 @@ def test_the_job_file_holds_the_plan_and_each_task_before_the_wait(
 ) -> None:
     seen: list[list[dict[str, Any]]] = []
 
-    def look(tasks: Any, submitted: Any) -> Any:
+    def look(tasks: Any, submitted: Any, *_: Any) -> Any:
         seen.append([json.loads(x) for x in garnet.pending.read_text().splitlines()])
         raise KeyboardInterrupt
 
@@ -1581,7 +1603,13 @@ def test_collect_recovers_tasks_when_device_endpoint_fails(
     def failing_device() -> Any:
         raise ConnectionError("braket endpoint unreachable")
 
-    measured = garnet(confirm_cost=None, collect_only=True, open_target=failing_device)
+    monkeypatch.setattr(script, "CAPTURE_DELAYS", (0.0,))
+    measured = garnet(
+        confirm_cost=None,
+        collect_only=True,
+        open_target=failing_device,
+        accept_inconclusive=True,
+    )
     assert measured is not None
     assert load_counts(garnet.output) == measured
     assert not garnet.pending.exists()
@@ -1910,3 +1938,332 @@ def test_garnet_35_and_cepheus_1050_prefer_program_set_and_support_single_task_f
             confirm_cost=Decimal("35"),
             confirm_hash=hash12,
         )
+
+
+# Attempt identity, persistence and capture recovery -------------------------------------------
+
+
+def _attempt(run: Run) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(
+        run.output.with_name("dev.attempt.json").read_text(encoding="utf-8")
+    )
+    return data
+
+
+def test_each_submission_gets_its_own_attempt_id_and_records_its_slot(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ids = []
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        run = _run(tmp_path / folder)
+        measured = run(slot_id="rigetti-d2", scheduled_role="spare", replaces_date="2027-01-15")
+        attempt = _attempt(run)
+        ids.append(attempt["attempt_id"])
+        assert attempt["attempt_id"].startswith("att_") and len(attempt["attempt_id"]) == 20
+        assert attempt["attempt_id"] != attempt["manifest_sha256"]
+        assert (attempt["slot_id"], attempt["scheduled_role"], attempt["replaces_date"]) == (
+            "rigetti-d2",
+            "spare",
+            "2027-01-15",
+        )
+        assert attempt["planned_circuits"] == [
+            {"name": c.name, "program_hash": program_hash(c)} for c in measured.circuits
+        ]
+        assert len(attempt["raw_device_sha256"]) == len(attempt["stable_device_sha256"]) == 64
+        options = measured.execution.options
+        for key in (
+            "attempt_id",
+            "slot_id",
+            "scheduled_role",
+            "replaces_date",
+            "manifest_sha256",
+            "raw_device_sha256",
+            "stable_device_sha256",
+        ):
+            assert options[key] == attempt[key], key
+        assert [dict(c) for c in options["planned_circuits"]] == attempt["planned_circuits"]
+    assert ids[0] != ids[1]
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"scheduled_role": "main"}, "role 'main' is not one of"),
+        ({"slot_id": "../x"}, "slot id '../x' is not 1 to 64"),
+        ({"replaces_date": "15 Jan"}, "replaces date '15 Jan' is not a YYYY-MM-DD date"),
+    ],
+)
+def test_a_bad_slot_role_or_date_submits_nothing(
+    garnet: Run, kwargs: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(NoiseVaultError, match=message):
+        garnet(**kwargs)
+    assert not garnet.hardware.tasks
+
+
+def test_a_library_call_without_the_manifest_hash_submits_nothing(garnet: Run) -> None:
+    assert not garnet.output.with_name("dev.manifest.json").exists()
+    with pytest.raises(NoiseVaultError, match="manifest hash none does not match recomputed"):
+        garnet(confirm_cost=Decimal("1000"), confirm_hash=None)
+    assert not garnet.hardware.tasks
+    assert not garnet.pending.exists()
+
+
+def test_a_relative_attempt_record_is_updated_from_another_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, hardware = _target(GARNET)
+    monkeypatch.chdir(tmp_path)
+    relative = Run(Path("dev.counts.json"), Path("dev.job.json"), hardware, target)
+    _submitted_and_stopped(relative, monkeypatch)
+    job = (tmp_path / "dev.job.json").read_text(encoding="utf-8")
+    assert json.loads(job.splitlines()[0])["attempt_file"] == "dev.attempt.json"
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    absolute = Run(tmp_path / "dev.counts.json", tmp_path / "dev.job.json", hardware, target)
+    measured = absolute(confirm_cost=None, collect_only=True)
+    assert list(elsewhere.iterdir()) == []
+    attempt = _attempt(absolute)
+    assert attempt["status"] == "collected"
+    assert attempt["counts_sha256"] == measured.sha256
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("recorded", ["../../evil.attempt.json", "/tmp/evil.attempt.json"])
+def test_a_job_file_never_writes_an_attempt_record_outside_the_counts_folder(
+    garnet: Run,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    recorded: str,
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    lines = garnet.pending.read_text(encoding="utf-8").splitlines(keepends=True)
+    first = json.loads(lines[0])
+    first["attempt_file"] = recorded
+    garnet.pending.write_text(json.dumps(first) + "\n" + "".join(lines[1:]), encoding="utf-8")
+    before = garnet.output.with_name("dev.attempt.json").read_bytes()
+    assert garnet(confirm_cost=None, collect_only=True) is not None
+    assert garnet.output.with_name("dev.attempt.json").read_bytes() == before
+    assert not (garnet.output.parent.parent.parent / "evil.attempt.json").exists()
+    assert "leaves both unchanged" in capsys.readouterr().err
+
+
+def test_a_job_file_with_the_same_record_name_elsewhere_writes_beside_the_counts(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    lines = garnet.pending.read_text(encoding="utf-8").splitlines(keepends=True)
+    first = json.loads(lines[0])
+    first["attempt_file"] = "../other/dev.attempt.json"
+    garnet.pending.write_text(json.dumps(first) + "\n" + "".join(lines[1:]), encoding="utf-8")
+    measured = garnet(confirm_cost=None, collect_only=True)
+    assert _attempt(garnet)["counts_sha256"] == measured.sha256
+    assert not (garnet.output.parent.parent / "other").exists()
+
+
+@pytest.mark.parametrize("content", [None, "{not json", "[1, 2]"])
+def test_update_attempt_never_creates_or_breaks_a_record(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], content: str | None
+) -> None:
+    path = tmp_path / "x.attempt.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    assert script._update_attempt(path, {"status": "collected"}) is False
+    assert path.exists() is (content is not None)
+    if content is not None:
+        assert path.read_text(encoding="utf-8") == content
+    assert "warning: could not update" in capsys.readouterr().err
+    assert script._update_attempt(None, {"status": "collected"}) is False
+
+
+def test_counts_stay_saved_when_the_attempt_record_is_damaged(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    garnet.output.with_name("dev.attempt.json").write_text("{broken", encoding="utf-8")
+    measured = garnet(confirm_cost=None, collect_only=True)
+    assert load_counts(garnet.output) == measured
+    assert not garnet.pending.exists()
+    assert "warning: could not update" in capsys.readouterr().err
+
+
+def test_the_raw_responses_are_saved_before_the_counts_are_parsed(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+
+    def broken(*args: Any) -> Any:
+        raise NoiseVaultError("parse failed")
+
+    monkeypatch.setattr(script, "_clbit0_left", broken)
+    with pytest.raises(NoiseVaultError, match="parse failed"):
+        garnet(confirm_cost=None, collect_only=True)
+    raw_path = garnet.output.with_name("dev.raw-response.json")
+    raw = json.loads(raw_path.read_text(encoding="utf-8"))
+    assert raw["kind"] == "raw_provider_response"
+    (task,) = raw["tasks"]
+    assert task["provider_response"]["available"] is False
+    assert task["sdk_summary"]["entries"]
+    assert garnet.pending.exists() and not garnet.output.exists()
+    assert (
+        _attempt(garnet)["raw_response_sha256"] == hashlib.sha256(raw_path.read_bytes()).hexdigest()
+    )
+
+    monkeypatch.undo()
+    measured = garnet(confirm_cost=None, collect_only=True)
+    options = measured.execution.options
+    assert options["raw_response"]["file"] == "dev.raw-response.json"
+    summary = json.loads(garnet.output.with_name("dev.raw-results.json").read_text("utf-8"))
+    assert summary["kind"] == "sdk_summary"
+
+
+def test_the_provider_response_is_read_from_the_task_results_file() -> None:
+    body = json.dumps({"measurements": [[0, 1]]})
+
+    class Session:
+        def retrieve_s3_object_body(self, bucket: str, key: str) -> str:
+            assert (bucket, key) == ("bucket", "tasks/abc/results.json")
+            return body
+
+    task = SimpleNamespace(
+        _aws_session=Session(),
+        metadata=lambda: {"outputS3Bucket": "bucket", "outputS3Directory": "tasks/abc"},
+    )
+    found = script._provider_response(task)
+    assert found == {
+        "available": True,
+        "sha256": hashlib.sha256(body.encode()).hexdigest(),
+        "body": {"measurements": [[0, 1]]},
+    }
+    assert script._provider_response(SimpleNamespace())["available"] is False
+
+
+@pytest.mark.parametrize(
+    ("params", "additional", "status"),
+    [
+        (None, None, "unknown"),
+        ({"errorMitigation": None}, None, "off"),
+        ({"errorMitigation": [{"type": "debias"}]}, None, "[{'type': 'debias'}]"),
+        (
+            {"braketSchemaHeader": {"name": "braket.device_schema.iqm.iqm_device_parameters"}},
+            None,
+            "off",
+        ),
+        ({"braketSchemaHeader": {"name": "braket.device_schema.aqt.other"}}, None, "unknown"),
+        ({}, {"ionqMetadata": {"sharpenedProbabilities": {"0": 1.0}}}, "sharpening"),
+    ],
+    ids=["nothing", "ionq_empty", "ionq_debias", "iqm_schema", "unknown_schema", "sharpened"],
+)
+def test_mitigation_is_off_only_when_the_request_proves_it(
+    params: dict[str, Any] | None, additional: dict[str, Any] | None, status: str
+) -> None:
+    metadata = None if params is None else {"deviceParameters": params}
+    assert script._mitigation_status(metadata, additional) == status
+
+
+def test_mitigation_reads_a_parsed_ionq_request() -> None:
+    from braket.device_schema.ionq.ionq_device_parameters_v1 import IonqDeviceParameters
+
+    params = IonqDeviceParameters.construct(errorMitigation=None)
+    assert script._mitigation_status({"deviceParameters": params}, None) == "off"
+
+
+def test_open_local_reads_a_saved_device_capture(tmp_path: Path) -> None:
+    target, _ = _target(GARNET)
+    _, data, meta = script._capture_envelope(target)
+    path = tmp_path / "g.device-pre.json"
+    path.write_bytes(data)
+    local = script.open_local(GARNET, path)
+    assert local.properties == target.properties
+    assert local.raw_sha256 == meta["sha256"]
+    assert local.device_status == "ONLINE"
+    assert local.retrieved_at == datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+
+    with pytest.raises(NoiseVaultError, match=f"is a capture of {GARNET}, not of {CEPHEUS}"):
+        script.open_local(CEPHEUS, path)
+
+    envelope = json.loads(data)
+    envelope["response"]["deviceStatus"] = "OFFLINE"
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+    with pytest.raises(NoiseVaultError, match="but its response has"):
+        script.open_local(GARNET, path)
+
+    response = json.loads(data)["response"]
+    path.write_text(json.dumps(response), encoding="utf-8")
+    assert script.open_local(GARNET, path).properties == target.properties
+
+
+def test_the_device_read_after_the_run_retries_and_records_each_read(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: list[float] = []
+    monkeypatch.setattr(script, "CAPTURE_DELAYS", (0.0, 5.0, 7.0))
+    reads = iter([ConnectionError("down"), ConnectionError("still down"), garnet.target])
+
+    def flaky() -> Any:
+        found = next(reads)
+        if isinstance(found, BaseException):
+            raise found
+        return found
+
+    submitted = script.Submitted(
+        GARNET, False, script.calibration(garnet.target.properties, "iqm_garnet"), (), 1, True, ()
+    )
+    ran = script.Ran("hardware", datetime(2026, 12, 6, tzinfo=UTC), {}, ())
+    check, binding, latest, history = script._check_after(
+        flaky, submitted, ran, garnet.pending, sleep=waits.append
+    )
+    assert (check, binding, latest) == (None, "bound", garnet.target)
+    assert waits == [5.0, 7.0]
+    assert [h["ok"] for h in history] == [False, False, True]
+    assert history[0]["error"] == "down"
+    assert all(script._utc(h["at"]) for h in history)
+
+
+def test_a_failed_device_read_keeps_the_job_file_for_a_later_collection(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    monkeypatch.setattr(script, "CAPTURE_DELAYS", (0.0, 0.0))
+
+    def failing_device() -> Any:
+        raise ConnectionError("braket endpoint unreachable")
+
+    with pytest.raises(NoiseVaultError) as caught:
+        garnet(confirm_cost=None, collect_only=True, open_target=failing_device)
+    assert "the calibration binding is not known. The script saved no counts" in (
+        caught.value.message
+    )
+    assert "--accept-inconclusive" in str(caught.value.hint)
+    assert garnet.pending.exists() and not garnet.output.exists()
+    attempt = _attempt(garnet)
+    assert attempt["status"] == "submitted"
+    assert [h["ok"] for h in attempt["post_capture_history"]] == [False, False]
+    assert attempt["post_capture_deadline"]
+
+    measured = garnet(confirm_cost=None, collect_only=True)
+    assert measured.execution.options["calibration_binding"] == "bound"
+    history = measured.execution.options["device_capture"]["post_history"]
+    assert [h["ok"] for h in history] == [False, False, True]
+    assert [h["ok"] for h in _attempt(garnet)["post_capture_history"]] == [False, False, True]
+    capsys.readouterr()
+
+
+def test_after_the_recapture_window_the_counts_save_as_inconclusive(
+    garnet: Run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _submitted_and_stopped(garnet, monkeypatch)
+    monkeypatch.setattr(script, "CAPTURE_DELAYS", (0.0,))
+    monkeypatch.setattr(script, "RECAPTURE_WINDOW", script.timedelta(0))
+
+    def failing_device() -> Any:
+        raise ConnectionError("braket endpoint unreachable")
+
+    measured = garnet(confirm_cost=None, collect_only=True, open_target=failing_device)
+    assert measured.execution.options["calibration_binding"] == "inconclusive"
+    assert not garnet.pending.exists()
+    capsys.readouterr()

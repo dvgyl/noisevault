@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 import noisevault as nv
-from noisevault.counts import load_counts, plan, simulate
+from noisevault.counts import MeasuredCounts, load_counts, plan, simulate
 from noisevault.errors import NoiseVaultError
 from noisevault.profile import ErrorFactor
 from noisevault.suite import suite
@@ -555,3 +555,338 @@ def test_committed_table_moves_legacy_ibm_rows_into_early_runs_outside_count_2()
     demo_page = (ROOT / "docs" / "realism" / "demo.md").read_text(encoding="utf-8")
     assert "!" not in demo_page
     assert ":" not in demo_page
+
+
+def _line_profile() -> nv.Profile:
+    return nv.Profile.uniform(
+        "line",
+        technology="superconducting",
+        num_qubits=2,
+        one_qubit_error=1e-3,
+        two_qubit_error=1e-2,
+        readout_error=2e-2,
+    )
+
+
+QUALIFIED_OPTIONS = {
+    "route": "ibm_open",
+    "count_origin": "per_shot",
+    "calibration_binding": "bound",
+    "executed_mapping_verified": True,
+}
+
+
+def _hardware(options: dict[str, Any], seed: int = 5) -> MeasuredCounts:
+    profile = _line_profile()
+    truth = profile.model_copy(
+        update={"unmodeled_error": {"gates": {"factor": 1.8}, "readout": {"factor": 1.2}}}
+    )
+    sim = simulate(truth, suite(profile), shots=400, seed=seed, run_at=RUN_AT)
+    data = sim.to_dict()
+    data["source"] = "hardware"
+    data["execution"]["client"] = "test-runner 1"
+    data["execution"]["options"] = options
+    return MeasuredCounts.model_validate(data)
+
+
+@pytest.fixture(scope="module")
+def scheduled_run() -> MeasuredCounts:
+    return _hardware(QUALIFIED_OPTIONS | {"scheduled_role": "scheduled"})
+
+
+def _save(folder: Path, counts: MeasuredCounts, name: str) -> Path:
+    path = counts.save(folder / name)
+    stem = name.removesuffix(".gz").removesuffix(".json").removesuffix(".counts")
+    _line_profile().save(folder / f"{stem}.profile.json")
+    return path
+
+
+def _device(table: dict[str, Any]) -> dict[str, int]:
+    stats = table["summary"]["per_device"]["line"]
+    return {key: stats[key] for key in ("attempted", "acquired", "qualified")}
+
+
+ONE = {"attempted": 1, "acquired": 1, "qualified": 1}
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        (
+            "m-run.counts.json",
+            "a-half.counts.json",
+            "z-half.counts.json",
+            "b.counts.json.gz",
+            "y-copy.counts.json",
+        ),
+        (
+            "z-run.counts.json",
+            "m-half.counts.json",
+            "a-half.counts.json",
+            "y.counts.json.gz",
+            "b-copy.counts.json",
+        ),
+        (
+            "a-run.counts.json",
+            "y-half.counts.json",
+            "z-half.counts.json",
+            "m.counts.json.gz",
+            "n-copy.counts.json",
+        ),
+    ],
+    ids=["original_in_the_middle", "original_last", "original_first"],
+)
+def test_original_halves_gz_copy_and_renamed_copy_give_one_qualified_run(
+    tmp_path: Path, scheduled_run: MeasuredCounts, names: tuple[str, ...]
+) -> None:
+    first, second = scheduled_run.split(0.5, seed=3)
+    for counts, name in zip(
+        (scheduled_run, first, second, scheduled_run, scheduled_run), names, strict=True
+    ):
+        _save(tmp_path, counts, name)
+    table = script.build(tmp_path)
+    (row,) = table["rows"]
+    assert row["run_counts"] == scheduled_run.sha256
+    assert row["interval_eligible"] is True, row["ineligible_reasons"]
+    assert _device(table) == ONE
+    assert table["summary"]["count_2_devices"] == 1
+
+
+def test_any_attempt_order_gives_the_same_table(
+    tmp_path: Path, scheduled_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, scheduled_run, "run.counts.json")
+    for half, name in zip(scheduled_run.split(0.5, seed=3), ("h1", "h2"), strict=True):
+        _save(tmp_path, half, f"{name}.counts.json")
+    attempts = [
+        {
+            "attempt_id": "att_" + "1" * 16,
+            "counts_sha256": scheduled_run.sha256,
+            "scheduled_role": "scheduled",
+            "status": "collected",
+            "completion": "complete",
+            "device": "line",
+        },
+        {
+            "attempt_id": "att_" + "2" * 16,
+            "device": "line",
+            "date": "2025-05-02",
+            "status": "failed",
+            "scheduled_role": "spare",
+        },
+    ]
+    forward = script.build(tmp_path, attempts=attempts)
+    backward = script.build(tmp_path, attempts=list(reversed(attempts)))
+    assert forward == backward
+    assert _device(forward) == {"attempted": 2, "acquired": 1, "qualified": 1}
+
+
+def test_halves_without_their_original_keep_the_attempt_and_award_nothing(
+    tmp_path: Path, scheduled_run: MeasuredCounts
+) -> None:
+    for half, name in zip(scheduled_run.split(0.5, seed=3), ("h1", "h2"), strict=True):
+        _save(tmp_path, half, f"{name}.counts.json")
+    assert script.build(tmp_path)["rows"] == []
+
+    attempt = {
+        "attempt_id": "att_" + "3" * 16,
+        "device": "line",
+        "date": "2025-05-01",
+        "counts_sha256": scheduled_run.sha256,
+        "scheduled_role": "scheduled",
+        "status": "collected",
+        "completion": "complete",
+    }
+    (tmp_path / "run.attempt.json").write_text(json.dumps(attempt), encoding="utf-8")
+    table = script.build(tmp_path)
+    (row,) = table["rows"]
+    assert row["counts"] is None and row["run_counts"] is None
+    assert row["attempt_id"] == attempt["attempt_id"]
+    assert row["interval_eligible"] is False
+    assert _device(table) == {"attempted": 1, "acquired": 0, "qualified": 0}
+
+
+def test_two_failed_attempts_with_the_same_manifest_stay_two_attempts(tmp_path: Path) -> None:
+    manifest = "ab" * 32
+    for i, planned_at in enumerate(("2026-12-14T10:00:00Z", "2026-12-14T11:30:00Z")):
+        attempt = {
+            "attempt_id": manifest,
+            "manifest_sha256": manifest,
+            "device": "rigetti_cepheus",
+            "vendor": "rigetti",
+            "date": "2026-12-14",
+            "planned_at": planned_at,
+            "route": "braket_program_set",
+            "scheduled_role": "scheduled",
+            "status": "failed",
+        }
+        (tmp_path / f"try{i}.attempt.json").write_text(json.dumps(attempt), encoding="utf-8")
+    table = script.build(tmp_path)
+    assert len(table["rows"]) == 2
+    assert len({r["attempt_id"] for r in table["rows"]}) == 2
+    assert table["summary"]["per_device"]["rigetti_cepheus"]["attempted"] == 2
+
+
+def test_an_exact_copy_of_one_attempt_record_counts_once(tmp_path: Path) -> None:
+    attempt = {"attempt_id": "att_" + "4" * 16, "device": "aqt_ibex", "status": "failed"}
+    for name in ("a.attempt.json", "b.attempt.json"):
+        (tmp_path / name).write_text(json.dumps(attempt), encoding="utf-8")
+    assert len(script.build(tmp_path)["rows"]) == 1
+
+
+def test_a_copied_early_counts_file_adds_no_main_row(tmp_path: Path) -> None:
+    counts = _hardware(QUALIFIED_OPTIONS)
+    _save(tmp_path, counts, "early.counts.json")
+    early = script.row(counts, _line_profile().compare(counts), scheduled_role="early")
+    table = script.build(tmp_path, early_rows=[early])
+    assert table["rows"] == []
+    assert len(table["early_rows"]) == 1
+    assert table["summary"]["distinct_runs"] == 1
+    assert table["summary"]["count_2_vendors"] == 0
+
+
+def test_a_run_with_no_role_is_an_unknown_cohort_and_earns_no_credit(tmp_path: Path) -> None:
+    counts = _hardware(QUALIFIED_OPTIONS)
+    _save(tmp_path, counts, "run.counts.json")
+    table = script.build(tmp_path)
+    (row,) = table["rows"]
+    assert row["scheduled_role"] == "unknown"
+    assert "unknown_cohort" in row["ineligible_reasons"]
+    assert row["interval_eligible"] is False
+    assert table["summary"]["count_1_vendors"] == 0
+    assert table["summary"]["count_2_vendors"] == 0
+
+    failed = script.attempt_row({"device": "x", "status": "failed", "scheduled_role": "bogus"})
+    assert failed["scheduled_role"] == "unknown"
+    assert "unknown_cohort" in failed["ineligible_reasons"]
+
+
+def test_trial_rows_enter_neither_count() -> None:
+    trial = _row(scheduled_role="trial", run_counts="sha256:aa33", counts="sha256:aa33")
+    summary = script.summary_counts([trial])
+    assert summary["count_1_vendors"] == 0
+    assert summary["count_2_vendors"] == 0
+    assert summary["per_device"]["iqm_garnet"]["attempted"] == 1
+    page = script.markdown({"rows": [trial]}, "Realism table")
+    assert "| descriptive (trial run) |" in page
+
+
+def test_an_attempt_links_by_its_id_and_a_partial_attempt_stays_partial(
+    tmp_path: Path,
+) -> None:
+    attempt_id = "att_" + "5" * 16
+    counts = _hardware(QUALIFIED_OPTIONS | {"attempt_id": attempt_id})
+    _save(tmp_path, counts, "run.counts.json")
+    copies = [
+        {"attempt_id": attempt_id, "scheduled_role": "scheduled", "status": "partial"},
+        {
+            "attempt_id": attempt_id,
+            "scheduled_role": "scheduled",
+            "status": "collected",
+            "completion": "complete",
+        },
+    ]
+    table = script.build(tmp_path, attempts=copies)
+    (row,) = table["rows"]
+    assert row["attempt_id"] == attempt_id
+    assert row["scheduled_role"] == "scheduled"
+    assert row["completion"] == "partial"
+    assert row["interval_eligible"] is False
+    assert _device(table) == {"attempted": 1, "acquired": 1, "qualified": 0}
+
+
+def test_a_planned_circuit_missing_from_the_counts_marks_the_run_partial(
+    tmp_path: Path, scheduled_run: MeasuredCounts
+) -> None:
+    names = [c.name for c in scheduled_run.circuits]
+    _save(tmp_path, scheduled_run, "run.counts.json")
+    attempt = {
+        "attempt_id": "att_" + "6" * 16,
+        "counts_sha256": scheduled_run.sha256,
+        "scheduled_role": "scheduled",
+        "status": "collected",
+        "circuits": [{"name": n} for n in [*names, "missing_circuit"]],
+    }
+    (row,) = script.build(tmp_path, attempts=[attempt])["rows"]
+    assert row["completion"] == "partial"
+    assert "missing_planned_circuit" in row["ineligible_reasons"]
+
+
+def test_contradictory_links_mark_the_run_and_never_qualify(
+    tmp_path: Path, scheduled_run: MeasuredCounts
+) -> None:
+    _save(tmp_path, scheduled_run, "run.counts.json")
+    claims = [
+        {
+            "attempt_id": f"att_{d * 16}",
+            "counts_sha256": scheduled_run.sha256,
+            "scheduled_role": "scheduled",
+            "status": "collected",
+        }
+        for d in "78"
+    ]
+    table = script.build(tmp_path, attempts=claims)
+    (row,) = table["rows"]
+    assert "contradictory_attempt" in row["ineligible_reasons"]
+    assert row["interval_eligible"] is False
+
+    other = tmp_path / "other"
+    other.mkdir()
+    recorded = _hardware(QUALIFIED_OPTIONS | {"attempt_id": "att_" + "9" * 16})
+    _save(other, recorded, "run.counts.json")
+    wrong = {
+        "attempt_id": "att_" + "9" * 16,
+        "counts_sha256": "sha256:" + "0" * 64,
+        "scheduled_role": "scheduled",
+        "status": "collected",
+    }
+    (row,) = script.build(other, attempts=[wrong])["rows"]
+    assert "contradictory_attempt" in row["ineligible_reasons"]
+
+
+def test_an_unambiguous_manifest_links_an_attempt_without_counts_sha(tmp_path: Path) -> None:
+    manifest = "cd" * 32
+    counts = _hardware(QUALIFIED_OPTIONS | {"manifest_sha256": manifest})
+    _save(tmp_path, counts, "run.counts.json")
+    attempt = {
+        "manifest_sha256": manifest,
+        "scheduled_role": "spare",
+        "replaces_date": "2025-04-24",
+        "status": "collected",
+    }
+    table = script.build(tmp_path, attempts=[attempt])
+    (row,) = table["rows"]
+    assert row["scheduled_role"] == "spare"
+    assert row["replaces_date"] == "2025-04-24"
+
+    twice = [attempt, attempt | {"planned_at": "2025-05-01T13:00:00Z"}]
+    table = script.build(tmp_path, attempts=twice)
+    assert len(table["rows"]) == 3
+    scored = next(r for r in table["rows"] if r["run_counts"])
+    assert scored["scheduled_role"] == "unknown"
+
+
+def test_early_rows_rebuild_the_committed_table_from_disk(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    committed = ROOT / "docs" / "realism" / "table"
+    output = tmp_path / "table"
+    assert (
+        script.main(["--early-rows", str(committed.with_suffix(".json")), "-o", str(output)]) == 0
+    )
+    for suffix in (".json", ".md"):
+        assert output.with_suffix(suffix).read_bytes() == committed.with_suffix(suffix).read_bytes()
+    rows = json.loads(committed.with_suffix(".json").read_text(encoding="utf-8"))["early_rows"]
+    listed = tmp_path / "rows.json"
+    listed.write_text(json.dumps(rows), encoding="utf-8")
+    again = tmp_path / "again"
+    assert script.main(["--early-rows", str(listed), "-o", str(again)]) == 0
+    assert again.with_suffix(".json").read_bytes() == committed.with_suffix(".json").read_bytes()
+    assert script.main(["--early-rows", str(listed)]) == 2
+    assert "give -o" in capsys.readouterr().err
+
+
+def test_the_legend_says_a_factor_of_1_proves_no_accuracy() -> None:
+    page = script.markdown({"rows": [_row()]}, "Realism table")
+    assert "A factor of 1 means that the calibration explains the counts." not in page
+    assert "It does not prove that the calibration is accurate." in page

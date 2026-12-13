@@ -2,7 +2,7 @@
 
 Each row scores a profile on counts from one run with `nv compare`.
 A factor multiplies the error rates of the profile, so x2 means about twice the errors.
-A factor of 1 means that the calibration explains the counts.
+A factor of 1 leaves the calibration error rates unchanged. It does not prove that the calibration is accurate.
 TVD (total variation distance) measures how far two probability distributions are apart.
 The gate factor, readout factor, and fit column come from the training split.
 The held-out column scores unseen test circuits on the fixed fitted forecast.

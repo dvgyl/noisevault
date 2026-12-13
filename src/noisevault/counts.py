@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+import operator
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -81,6 +82,8 @@ _MAX_OUTCOMES = 4096
 _MAX_SHOTS = 10_000_000_000
 # numpy's multivariate hypergeometric sampler takes fewer than 10**9 items.
 _MAX_SPLIT_SHOTS = 10**9 - 1
+SPLIT_ALGORITHM = "multivariate_hypergeometric_v1"
+_LINEAGE_OPS = frozenset({"select", "split"})
 BitOrder = Literal["clbit0_left", "qiskit"]
 
 
@@ -550,6 +553,8 @@ class MeasuredCounts(_Model):
         """The same run with only the named circuits, in the order of the run.
 
         The result is a new counts file with its own ``sha256``, bound to the same calibration.
+        It records its lineage in ``execution.options["lineage"]``. Names of every circuit give
+        these counts unchanged.
         """
         names = [names] if isinstance(names, str) else list(names)
         wanted = set(names)
@@ -562,8 +567,14 @@ class MeasuredCounts(_Model):
             )
         if not wanted:
             raise CountsError("select needs at least one circuit name")
-        kept = [c.model_dump(mode="json") for c in self.circuits if c.name in wanted]
-        return self.model_copy(update={"circuits": kept})
+        chosen = [c for c in self.circuits if c.name in wanted]
+        if len(chosen) == len(self.circuits):
+            return self
+        lineage = {
+            **self._lineage_base("select", chosen),
+            "selected_circuits": [c.name for c in chosen],
+        }
+        return self._derived([c.model_dump(mode="json") for c in chosen], lineage)
 
     def split(self, fraction: float, seed: int) -> tuple[MeasuredCounts, MeasuredCounts]:
         """Each circuit's shots divided at random into two parts, without replacement.
@@ -572,7 +583,11 @@ class MeasuredCounts(_Model):
         part gets the other shots. The same ``seed`` gives the same parts. Each part is a new
         counts file with its own ``sha256``, bound to the same calibration. Each circuit must
         have fewer than 10^9 shots, the most that the sampler divides.
+
+        Each part records its lineage in ``execution.options["lineage"]``: the root and parent
+        ``sha256``, the ``split_id`` that both parts share, and which part it is.
         """
+        seed = operator.index(seed)
         if not 0 < fraction < 1:
             raise CountsError(f"fraction {fraction!r} is not between 0 and 1")
         large = next((c for c in self.circuits if c.shots > _MAX_SPLIT_SHOTS), None)
@@ -600,9 +615,32 @@ class MeasuredCounts(_Model):
             for part, values in ((first, drawn), (second, colors - drawn)):
                 counts = {k: int(v) for k, v in zip(keys, values, strict=True)}
                 part.append({**base, "shots": int(values.sum()), "counts": counts})
-        return self.model_copy(update={"circuits": first}), self.model_copy(
-            update={"circuits": second}
+        split_id = "sha256:" + _sha256([self.sha256, float(fraction), seed, SPLIT_ALGORITHM])
+        common = {
+            **self._lineage_base("split", self.circuits),
+            "split_id": split_id,
+            "fraction": float(fraction),
+            "seed": seed,
+            "algorithm": SPLIT_ALGORITHM,
+        }
+        return (
+            self._derived(first, {**common, "partition": "first"}),
+            self._derived(second, {**common, "partition": "second"}),
         )
+
+    def _lineage_base(self, op: str, kept: Sequence[PlannedCircuit]) -> dict[str, Any]:
+        parent = counts_lineage(self)
+        return {
+            "root_counts_sha256": self.sha256 if parent is None else parent["root_counts_sha256"],
+            "parent_counts_sha256": self.sha256,
+            "op": op,
+            "program_hashes": {c.name: program_hash(c) for c in kept},
+        }
+
+    def _derived(self, circuits: list[dict[str, Any]], lineage: dict[str, Any]) -> MeasuredCounts:
+        execution = self.execution.model_dump(mode="json")
+        execution["options"] = {**execution["options"], "lineage": lineage}
+        return self.model_copy(update={"circuits": circuits, "execution": execution})
 
     def file_bytes(self, path: Path) -> bytes:
         """The bytes that :meth:`save` writes to ``path``."""
@@ -610,6 +648,39 @@ class MeasuredCounts(_Model):
             text = json.dumps(self.to_dict(), separators=(",", ":"), ensure_ascii=False)
             return gzip_reproducibly(text.encode("utf-8"))
         return (_readable_json(self.to_dict()) + "\n").encode("utf-8")
+
+
+def program_hash(circuit: PlannedCircuit) -> str:
+    """``sha256:`` and the hex SHA-256 of the physical program of ``circuit``.
+
+    The hash covers the physical qubits, the measured physical qubits in key-bit order and the
+    ops. It ignores the circuit name, the shots and the counts, and reads -0.0 as 0.0.
+    """
+    ops = [[op.name, list(op.qubits), [_real(p) for p in op.params]] for op in circuit.ops]
+    return "sha256:" + _sha256(
+        {
+            "qubits": list(circuit.qubits),
+            "measured_qubits": list(circuit.measured_qubits),
+            "ops": ops,
+        }
+    )
+
+
+def counts_lineage(counts: MeasuredCounts) -> dict[str, Any] | None:
+    """The lineage that :meth:`MeasuredCounts.select` or :meth:`MeasuredCounts.split` recorded,
+    or None for counts that a device or a simulation gave directly."""
+    lineage = counts.execution.options.get("lineage")
+    if not isinstance(lineage, Mapping) or lineage.get("op") not in _LINEAGE_OPS:
+        return None
+    root, parent = lineage.get("root_counts_sha256"), lineage.get("parent_counts_sha256")
+    if not (isinstance(root, str) and isinstance(parent, str)):
+        return None
+    return json.loads(json.dumps(lineage))
+
+
+def is_analytical_subset(counts: MeasuredCounts) -> bool:
+    """True for counts that select or split made from another counts file."""
+    return counts_lineage(counts) is not None
 
 
 _PLAIN_ERRORS = {
