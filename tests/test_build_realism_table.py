@@ -1849,7 +1849,8 @@ def test_a_saved_early_row_holds_only_its_own_attempt_of_shared_counts(
         (other,) = private["rows"]
         assert other["attempt_id"] == OTHER_AID and other["run_counts"] is None
 
-    # A saved row of the second attempt holds the counts, so the first attempt stays an attempt.
+    # M3: when the loaded original verifies AID, a saved acquisition claiming OTHER_AID converts
+    # into a conflicting no_counts stub while the verified original keeps the counts.
     saved_other = saved | {"attempt_id": OTHER_AID}
     private = script.build(
         tmp_path, attempts=claims, early_rows=[saved_other], include_unpermitted=True
@@ -1857,8 +1858,32 @@ def test_a_saved_early_row_holds_only_its_own_attempt_of_shared_counts(
     stats = private["summary"]["per_device"]["line"]
     assert (stats["attempted"], stats["acquired"]) == (2, 1)
     (first,) = private["rows"]
-    assert first["attempt_id"] == AID and first["run_counts"] is None
+    assert first["attempt_id"] == AID and first["run_counts"] == early.sha256
     assert first["publication_permitted"] is False
+    (other_stub,) = private["early_rows"]
+    assert other_stub["attempt_id"] == OTHER_AID and other_stub["run_counts"] is None
+    assert "no_counts" in other_stub["ineligible_reasons"]
+
+    # When the loaded original has no attempt_id, saved_other holds the counts and AID stays a stub.
+    anon_opts = {k: v for k, v in early.execution.options.items() if k != "attempt_id"}
+    anon_early = _hardware(anon_opts)
+    anon_dir = tmp_path / "anon_shared"
+    _save(anon_dir, anon_early, "run.counts.json")
+    anon_claims = [
+        _collected(anon_early, attempt_id=AID, publication_permitted=True),
+        _collected(anon_early, attempt_id=OTHER_AID, publication_permitted=False),
+    ]
+    (anon_saved,) = script.build(anon_dir, attempts=anon_claims[:1])["rows"]
+    anon_priv = script.build(
+        anon_dir,
+        attempts=anon_claims,
+        early_rows=[anon_saved | {"attempt_id": OTHER_AID}],
+        include_unpermitted=True,
+    )
+    assert _stats(anon_priv, "line") == (2, 1)
+    (anon_first,) = anon_priv["rows"]
+    assert anon_first["attempt_id"] == AID and anon_first["run_counts"] is None
+    assert anon_first["publication_permitted"] is False
 
 
 def test_copies_of_one_saved_early_row_give_one_row_and_one_acquisition() -> None:
@@ -1947,7 +1972,31 @@ def _stats(table: dict[str, Any], device: str) -> tuple[int, int]:
 def test_an_anonymous_saved_row_holds_one_attempt_of_shared_counts(
     tmp_path: Path, bound_run: MeasuredCounts, saved_id: str | None
 ) -> None:
-    early = _with_options(bound_run, scheduled_role="early")
+    # M3: when the loaded original has a verified attempt_id (AID), an anonymous saved copy
+    # restores AID while the foreign submission (OTHER_AID) remains a separate no_counts stub.
+    named_early = _with_options(bound_run, scheduled_role="early")
+    named_dir = tmp_path / "named_orig"
+    _save(named_dir, named_early, "run.counts.json")
+    named_claims = [
+        _collected(named_early, attempt_id=AID, publication_permitted=True),
+        _collected(named_early, attempt_id=OTHER_AID, publication_permitted=False),
+    ]
+    (named_saved,) = script.build(named_dir, attempts=named_claims[:1])["rows"]
+    named_saved = named_saved | {"attempt_id": saved_id}
+    for attempts in (named_claims, list(reversed(named_claims))):
+        priv = script.build(
+            named_dir, attempts=attempts, early_rows=[named_saved], include_unpermitted=True
+        )
+        assert _stats(priv, "line") == (2, 1)
+        (other,) = priv["rows"]
+        assert other["run_counts"] is None and other["attempt_id"] == OTHER_AID
+        (kept_acq,) = priv["early_rows"]
+        assert kept_acq["attempt_id"] == AID
+
+    # When the loaded original itself is anonymous, saved_no_id stays ambiguous (J5-A/M3-A) and
+    # persists both conflicting named submissions as digest-bearing no_counts stubs in early_rows.
+    anon_opts = {k: v for k, v in named_early.execution.options.items() if k != "attempt_id"}
+    early = _hardware(anon_opts)
     _save(tmp_path, early, "run.counts.json")
     claims = [
         _collected(early, attempt_id=AID, publication_permitted=True),
@@ -1966,8 +2015,6 @@ def test_an_anonymous_saved_row_holds_one_attempt_of_shared_counts(
             assert other["run_counts"] is None and other["attempt_id"] == OTHER_AID
             assert len(private["early_rows"]) == 1
         else:
-            # J5-A: an ambiguous anonymous saved row persists both conflicting named submissions
-            # as digest-bearing no_counts stubs in early_rows so reloads remain stable at (2, 1).
             assert private["rows"] == []
             stub_ids = {
                 r["attempt_id"]
@@ -2035,7 +2082,11 @@ def test_an_anonymous_saved_row_holds_one_of_two_attempts_without_an_id() -> Non
     for attempts in (claims, list(reversed(claims))):
         public = script.build(None, attempts=attempts, early_rows=[old])
         assert _stats(public, "iqm_garnet") == (2, 1)
-        assert len(public["rows"]) == 1 and len(public["early_rows"]) == 1
+        # M3-A: both unnamed claimants persist beside the anonymous acquisition in early_rows.
+        assert public["rows"] == [] and len(public["early_rows"]) == 3
+        reloaded = script.build(None, early_rows=public["early_rows"])
+        assert _stats(reloaded, "iqm_garnet") == (2, 1)
+        assert reloaded["rows"] == [] and len(reloaded["early_rows"]) == 3
 
 
 @pytest.mark.parametrize("prefix", ["sha256:", ""], ids=["prefixed", "bare"])
@@ -2845,7 +2896,8 @@ def test_private_stub_preserves_denial_and_collision_digests_across_reloads(
         first = script.build(None, early_rows=saved, attempts=raw, include_unpermitted=True)
         (kept,) = first["early_rows"]
         assert kept["publication_permitted"] is False
-        assert d in kept.get("linked_counts_sha256", [])
+        assert kept.get("counts_sha256") == d
+        assert kept.get("linked_counts_sha256") is None
         assert kept["counts"] is None and kept["run_counts"] is None
         out = tmp_path / f"priv_{idx}.json"
         out.write_bytes(script.write(first, out, "T")[out])
@@ -3148,3 +3200,521 @@ def test_single_copy_qualification_main_only_device_totals_spares_and_contradict
     bad = _saved_early(device_type="simulator", interval_eligible=False)
     for rows in ([bad], [bad, bad], [dict(bad, evidence_class="C")]):
         assert script.summary_counts(rows)["count_1_vendors"] == 0
+
+
+def _load_site_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "build_site_test", ROOT / "scripts" / "build_site.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_hardware_evidence_reconciles_across_different_ids_and_omitted_source_stays_simulated(
+    tmp_path: Path,
+) -> None:
+    site = _load_site_module()
+    # R17-1: hardware measurement evidence reconciles across different IDs and anonymous originals
+    # even beside a matching simulator stub so unpermitted hardware never leaks under a sim label.
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c_named = _hardware(opts | {"scheduled_role": "early", "attempt_id": AID})
+    d_named = tmp_path / "r17_1_named"
+    _save(d_named, c_named, "run.counts.json")
+    (orig_named,) = script.build(d_named, include_unpermitted=True)["rows"]
+    for uid in (AID, OTHER_AID):
+        sim_copy = dict(orig_named, source="simulated", device_type="simulator", attempt_id=uid)
+        pub = script.build(d_named, early_rows=[sim_copy])
+        assert c_named.sha256 not in json.dumps(pub)
+        assert "| `line` |" not in script.markdown(pub, "T")
+        priv = script.build(d_named, early_rows=[sim_copy], include_unpermitted=True)
+        for row_p in priv["rows"] + priv.get("early_rows", []):
+            assert row_p["source"] == "hardware" and row_p["device_type"] == "qpu"
+    c_anon = _hardware(opts | {"scheduled_role": "early"})
+    d_anon = tmp_path / "r17_1_anon"
+    _save(d_anon, c_anon, "run.counts.json")
+    (orig_anon,) = script.build(d_anon, include_unpermitted=True)["rows"]
+    sim_labels = {"attempt_id": OTHER_AID, "source": "simulated", "device_type": "simulator"}
+    sim_row = dict(orig_anon, **sim_labels)
+    sim_stub = script.attempt_row(_collected(c_anon, **sim_labels))
+    for saved_in in ([sim_row], [sim_row, sim_stub]):
+        pub_a = script.build(d_anon, early_rows=saved_in)
+        assert c_anon.sha256 not in json.dumps(pub_a)
+
+    # R17-2: a sparse permission-only record with omitted source/device_type sets
+    # source_unspecified and never turns a simulated measurement into a hardware score.
+    demo_row = json.loads((ROOT / "docs" / "realism" / "demo.json").read_text(encoding="utf-8"))[
+        "rows"
+    ][0]
+    perm_only = {"counts_sha256": demo_row["run_counts"], "publication_permitted": True}
+    perm_stub = script.attempt_row(perm_only)
+    assert perm_stub.get("source_unspecified") is True
+    for sim_base in (
+        demo_row,
+        dict(
+            demo_row,
+            scheduled_role="early",
+            publication_permitted=True,
+            ineligible_reasons=["no_held_out_split"],
+        ),
+    ):
+        for saved_in, raw_in in (
+            ([sim_base], []),
+            ([sim_base], [perm_only]),
+            ([sim_base, perm_stub], []),
+        ):
+            z = script.build(None, early_rows=saved_in, attempts=raw_in)
+            assert [v["source"] for v in z.get("early_rows", [])] == ["simulated"]
+            assert z["summary"]["count_1_vendor_names"] == []
+            assert site.hardware_status(z)["count1"] == []
+
+    # Duplicate stubs: source_unspecified yields to explicit simulated or hardware in either order,
+    # and forged source_unspecified markers are rejected by the saved-row validator.
+    unspec_s = script.attempt_row(
+        {"attempt_id": AID, "status": "collected", "device": "line", "publication_permitted": True}
+    )
+    sim_s = script.attempt_row(
+        {
+            "attempt_id": AID,
+            "status": "collected",
+            "device": "line",
+            "source": "simulated",
+            "device_type": "simulator",
+            "publication_permitted": True,
+        }
+    )
+    for pair in ([unspec_s, sim_s], [sim_s, unspec_s]):
+        z_dup = script.build(None, early_rows=pair, include_unpermitted=True)
+        (kept,) = z_dup["early_rows"]
+        assert (kept["source"], kept["device_type"]) == ("simulated", "simulator")
+        assert "source_unspecified" not in kept
+        assert "contradictory_attempt" not in kept.get("ineligible_reasons", [])
+    for bad_marker in (
+        _saved_early(source_unspecified=True),
+        dict(sim_s, source_unspecified=True),
+        dict(unspec_s, source_unspecified="yes"),
+        dict(unspec_s, has_invalid_counts_claim="yes"),
+    ):
+        with pytest.raises(NoiseVaultError):
+            script.build(None, early_rows=[bad_marker])
+
+
+def test_live_hardware_class_c_strips_inference_on_first_build_and_reload(tmp_path: Path) -> None:
+    # R17-3: filtered simulation upgraded to hardware strips p_value and bounds immediately.
+    profile = _line_profile()
+    sim = simulate(profile, suite(profile), shots=400, seed=5, run_at=RUN_AT)
+    c = _with_options(
+        sim, scheduled_role="scheduled", attempt_id=AID, filtered=True, publication_permitted=True
+    )
+    hw = _collected(c, source="hardware", device_type="qpu", publication_permitted=True)
+    _save(tmp_path, c, "run.counts.json")
+    for raw_in, saved_in in (([hw], []), ([], [script.attempt_row(hw)])):
+        z = script.build(tmp_path, attempts=raw_in, early_rows=saved_in)
+        (live_r,) = z["rows"]
+        (reload_r,) = script.build(None, early_rows=[live_r])["early_rows"]
+        for v in (live_r, reload_r):
+            assert (v["source"], v["device_type"], v["evidence_class"]) == ("hardware", "qpu", "C")
+            assert v["p_value"] is None and v["interval_eligible"] is False
+            for axis in ("gates", "readout"):
+                assert (
+                    v[axis]["low"] is None and v[axis]["high"] is None and v[axis]["bound"] is None
+                )
+
+
+def test_raw_copy_restriction_links_and_malformed_claims_survive_private_reload(
+    tmp_path: Path,
+) -> None:
+    site = _load_site_module()
+    # R17-4: second raw copy's linked_counts_sha256 and linked_attempt_ids survive private reload.
+    hist_row = script.load_early_rows(ROOT / "docs" / "realism" / "table.json")[0]
+    d = hist_row["run_counts"]
+    base = {"attempt_id": AID, "device": hist_row["device"], "status": "collected"}
+    stub = script.attempt_row(base)
+    raw_d = [
+        dict(base, publication_permitted=False, linked_counts_sha256=[x])
+        for x in ("sha256:" + "0" * 64, d)
+    ]
+    priv_d = script.build(None, early_rows=[stub], attempts=raw_d, include_unpermitted=True)
+    (kept_d,) = priv_d["early_rows"]
+    assert kept_d["publication_permitted"] is False
+    assert d in kept_d.get("linked_counts_sha256", [])
+    p_d = tmp_path / "r17_4_d.json"
+    p_d.write_bytes(script.write(priv_d, p_d, "T")[p_d])
+    reloaded_d = script.load_early_rows(p_d)
+    for rows_in, atts_in in (([stub], raw_d), (reloaded_d, [])):
+        out = script.build(None, early_rows=[hist_row, *rows_in], attempts=atts_in)
+        assert d not in json.dumps(out)
+        assert hist_row["device"] not in script.markdown(out, "T")
+        assert site.hardware_status(out)["early"] == 0
+
+    target = _saved_early(attempt_id=OTHER_AID, publication_permitted=True)
+    raw_uid = [
+        dict(base, publication_permitted=False, linked_attempt_ids=["att_" + "0" * 16]),
+        dict(base, publication_permitted=False, linked_attempt_ids=[OTHER_AID]),
+    ]
+    priv_uid = script.build(None, early_rows=[stub], attempts=raw_uid, include_unpermitted=True)
+    (kept_uid,) = priv_uid["early_rows"]
+    assert OTHER_AID in kept_uid.get("linked_attempt_ids", [])
+    for rows_in, atts_in in (([target, stub], raw_uid), ([target, kept_uid], [])):
+        out_u = script.build(None, early_rows=rows_in, attempts=atts_in)
+        assert target["run_counts"] not in json.dumps(out_u)
+
+    # R17-5: a malformed counts_sha256 sets has_invalid_counts_claim and keeps blocking ID-only
+    # permission after private reload (both pending stub and live row), while exact digest works.
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c = _hardware(opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    att = {
+        "attempt_id": AID,
+        "status": "collected",
+        "scheduled_role": "scheduled",
+        "device": "line",
+    }
+    stub_c = script.attempt_row(att)
+    perm_id = dict(att, publication_permitted=True)
+    perm_exact = dict(att, counts_sha256=c.sha256, publication_permitted=True)
+    folder = tmp_path / "r17_5"
+    _save(folder, c, "run.counts.json")
+    for digest in ("4" * 64, "bad"):
+        raw_m = dict(att, counts_sha256=digest)
+        first = script.build(None, early_rows=[stub_c], attempts=[raw_m], include_unpermitted=True)
+        if digest == "bad":
+            assert first["early_rows"][0].get("has_invalid_counts_claim") is True
+        for rows_in, atts_in in (([stub_c], [raw_m, perm_id]), (first["early_rows"], [perm_id])):
+            z = script.build(folder, early_rows=rows_in, attempts=atts_in)
+            assert (z["summary"]["distinct_runs"], z["summary"]["count_2_devices"]) == (0, 0)
+        z_exact = script.build(folder, early_rows=first["early_rows"], attempts=[perm_exact])
+        want_c2 = 0 if digest == "bad" else 1
+        assert (z_exact["summary"]["distinct_runs"], z_exact["summary"]["count_2_devices"]) == (
+            1,
+            want_c2,
+        )
+    priv_live = script.build(
+        folder, attempts=[dict(att, counts_sha256="bad")], include_unpermitted=True
+    )
+    saved_live = priv_live["rows"] + priv_live.get("early_rows", [])
+    assert any(r.get("has_invalid_counts_claim") is True for r in saved_live)
+    z_live_reload = script.build(None, early_rows=saved_live, attempts=[perm_id])
+    assert z_live_reload["summary"]["distinct_runs"] == 0
+
+
+def test_historical_exception_excludes_stubs_and_secondary_counts_scrubs_private_digests() -> None:
+    # R17-6: unpermitted stubs referencing a historical IBM digest never inherit default permission.
+    hist_row = script.load_early_rows(ROOT / "docs" / "realism" / "table.json")[0]
+    claims = [
+        {
+            "attempt_id": "att_" + k * 16,
+            "counts_sha256": hist_row["run_counts"],
+            "status": "failed",
+            "device": "private_device",
+            "route": "ibm_open",
+            "scheduled_role": "early",
+        }
+        for k in ("a", "c")
+    ]
+    for saved_in, raw_in in (
+        ([], claims),
+        ([hist_row], claims),
+        ([hist_row], claims[:1]),
+        ([hist_row, script.attempt_row(claims[0])], []),
+    ):
+        z = script.build(None, early_rows=saved_in, attempts=raw_in)
+        kept = z["rows"] + z.get("early_rows", [])
+        assert sum(v.get("device") == "private_device" for v in kept) == 0
+        assert "private_device" not in script.markdown(z, "T")
+
+    # R17-7: conflicting secondary counts (including forged fit_on='train') flags contradictory and
+    # scrubs private acquisition digests from public JSON while preserving them privately.
+    x = "sha256:" + "4" * 64
+    private = _saved_early(attempt_id=OTHER_AID, counts=x, run_counts=x, publication_permitted=None)
+    for extra in (
+        {"counts_sha256": x},
+        {"linked_counts_sha256": [x]},
+        {"counts": x},
+        {"fit_on": "train", "counts": x},
+    ):
+        public = _saved_early(**extra)
+        z_pub = script.build(None, early_rows=[public, private])
+        assert x not in json.dumps(z_pub), extra
+        assert "contradictory_attempt" in z_pub["early_rows"][0]["ineligible_reasons"]
+        z_priv = script.build(None, early_rows=[public, private], include_unpermitted=True)
+        assert x in json.dumps(z_priv), extra
+
+
+def test_pending_stub_direct_claim_and_verified_original_id_survive_reloads(tmp_path: Path) -> None:
+    site = _load_site_module()
+    # R17-8: pending stub retains its unique direct failure in counts_sha256 (separate from
+    # linked_counts_sha256) so later anonymous counts fail across both raw and saved paths.
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    a = _claim(s, attempt_id=AID, publication_permitted=True)
+    stub = script.attempt_row(a)
+    failure = dict(a, counts_sha256=s["run_counts"], status="failed")
+    for rows_in, raw_in in (([stub], [failure]), ([stub, script.attempt_row(failure)], [])):
+        first = script.build(None, early_rows=rows_in, attempts=raw_in, include_unpermitted=True)
+        (kept,) = first["early_rows"]
+        assert kept["completion"] == "failed"
+        assert kept.get("counts_sha256") == s["run_counts"]
+        assert kept.get("linked_counts_sha256") is None
+        for bucket, data in ((rows_in, raw_in), ([kept], [])):
+            z = script.build(None, early_rows=[s, *bucket], attempts=data)
+            assert _stats(z, s["device"]) == (1, 0)
+            assert site.hardware_status(z)["count1"] == []
+
+    # R17-9: verified original ID survives beside a foreign failure on both named and anonymous
+    # saved copies and across reload without the original counts file.
+    c = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="early", attempt_id=AID))
+    other = _collected(
+        c, attempt_id=OTHER_AID, status="failed", completion="failed", publication_permitted=True
+    )
+    folder = tmp_path / "r17_9"
+    _save(folder, c, "run.counts.json")
+    (live_row,) = script.build(folder)["rows"]
+    for uid in (AID, None):
+        first_z = script.build(
+            folder,
+            early_rows=[dict(live_row, attempt_id=uid)],
+            attempts=[other],
+            include_unpermitted=True,
+        )
+        reloaded_z = script.build(
+            None, early_rows=first_z["early_rows"], attempts=[other], include_unpermitted=True
+        )
+        for tab in (first_z, reloaded_z):
+            assert _stats(tab, "line") == (2, 1)
+            pairs = sorted(
+                (v.get("attempt_id"), v["completion"])
+                for v in tab["rows"] + tab.get("early_rows", [])
+            )
+            assert pairs == [(AID, "complete"), (OTHER_AID, "failed")]
+
+
+def test_subset_lineage_rejects_inconsistent_split_root_source_and_normalizes_program_hashes(
+    tmp_path: Path,
+) -> None:
+    # R17-10A: split label without split digests, analytical subset as declared root, source
+    # mismatch, nested selection split mismatch, grafted split metadata, and normalized hashes.
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c = _hardware(opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    n0, n1 = c.circuits[0].name, c.circuits[1].name
+    left, right = c.split(0.4, seed=1)
+    parent = c.select([n0, n1])
+    perm = {"attempt_id": AID, "status": "collected", "publication_permitted": True}
+    f_a = tmp_path / "r17_10a"
+    _save(f_a, c, "run.counts.json")
+    for idx, part in enumerate((left, right, parent)):
+        part.save(f_a / f"{idx}.counts.json")
+    leaf = left.select([n0]).to_dict()
+    lin = leaf["execution"]["options"]["lineage"]
+    expected = [(1, 1), (0, 0), (0, 0), (0, 0), (0, 0), (1, 1)]
+    for step, want in enumerate(expected):
+        if step == 1:
+            lin["partition"] = "second"
+        elif step == 2:
+            del lin["split_counts_sha256"], lin["split_other_partition_sha256"]
+        elif step == 3:
+            leaf = parent.select([n0]).to_dict()
+            leaf["execution"]["options"]["lineage"]["root_counts_sha256"] = parent.sha256
+        elif step == 4:
+            leaf = parent.select([n0]).to_dict()
+            leaf["source"] = "simulated"
+        elif step == 5:
+            leaf = parent.select([n0]).to_dict()
+            ph = leaf["execution"]["options"]["lineage"]["program_hashes"]
+            ph[n0] = ph[n0].removeprefix("sha256:").upper()
+        MeasuredCounts.model_validate(leaf).save(f_a / "leaf.counts.json")
+        z = script.build(f_a, attempts=[perm])
+        assert (z["summary"]["distinct_runs"], z["summary"]["count_2_devices"]) == want, step
+
+    # Nested selection of a split (valid, wrong partition, stripped split digests) and grafted
+    # split metadata on a non-split selection.
+    sel1 = left.select([n0, n1])
+    sel2 = sel1.select([n0])
+    sel1.save(f_a / "sel1.counts.json")
+    sel2.save(f_a / "leaf.counts.json")
+    z_nested = script.build(f_a, attempts=[perm])
+    assert (z_nested["summary"]["distinct_runs"], z_nested["summary"]["count_2_devices"]) == (1, 1)
+    bad_sel2 = sel2.to_dict()
+    del bad_sel2["execution"]["options"]["lineage"]["split_counts_sha256"]
+    del bad_sel2["execution"]["options"]["lineage"]["split_other_partition_sha256"]
+    MeasuredCounts.model_validate(bad_sel2).save(f_a / "leaf.counts.json")
+    z_bad_nested = script.build(f_a, attempts=[perm])
+    assert (
+        z_bad_nested["summary"]["distinct_runs"],
+        z_bad_nested["summary"]["count_2_devices"],
+    ) == (0, 0)
+    grafted = parent.select([n0]).to_dict()
+    grafted["execution"]["options"]["lineage"].update(
+        {
+            "split_id": left.execution.options["lineage"]["split_id"],
+            "partition": "first",
+            "split_fraction": 0.4,
+            "split_seed": 1,
+            "split_counts_sha256": left.sha256,
+            "split_other_partition_sha256": right.sha256,
+        }
+    )
+    MeasuredCounts.model_validate(grafted).save(f_a / "leaf.counts.json")
+    z_grafted = script.build(f_a, attempts=[perm])
+    assert (z_grafted["summary"]["distinct_runs"], z_grafted["summary"]["count_2_devices"]) == (
+        0,
+        0,
+    )
+
+    # R17-10B: tampered split-selection cannot supply a physical ID even after stripping digests,
+    # and a simulated subset cannot supply an ID to a saved hardware original.
+    c_early = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="early"))
+    left_e = c_early.split(0.4, seed=1)[0]
+    data_e = _with_options(left_e.select([c_early.circuits[0].name]), attempt_id=AID).to_dict()
+    data_e["execution"]["options"]["lineage"]["partition"] = "second"
+    f_b = tmp_path / "r17_10b"
+    _save(f_b, c_early, "run.counts.json")
+    saved_e = script.build(f_b)["rows"]
+    left_e.save(f_b / "left.counts.json")
+    for strip in (False, True):
+        if strip:
+            del data_e["execution"]["options"]["lineage"]["split_counts_sha256"]
+            del data_e["execution"]["options"]["lineage"]["split_other_partition_sha256"]
+        MeasuredCounts.model_validate(data_e).save(f_b / "leaf.counts.json")
+        z_b = script.build(f_b, early_rows=saved_e)
+        assert z_b["early_rows"][0]["attempt_id"] is None
+        later_b = script.build(
+            None, early_rows=z_b["early_rows"], attempts=[{"attempt_id": AID, "status": "failed"}]
+        )
+        assert later_b["summary"]["distinct_runs"] == 1
+    f_src = tmp_path / "r17_10_src"
+    f_src.mkdir()
+    sub_sim = _with_options(c_early.select([c_early.circuits[0].name]), attempt_id=AID).to_dict()
+    sub_sim["source"] = "simulated"
+    MeasuredCounts.model_validate(sub_sim).save(f_src / "sub.counts.json")
+    z_src = script.build(f_src, early_rows=saved_e)
+    assert z_src["early_rows"][0]["attempt_id"] is None
+
+
+def test_explicit_reasons_singular_plural_and_output_parity_across_json_markdown_site(
+    tmp_path: Path,
+) -> None:
+    site = _load_site_module()
+    # R17-11: explicit incomplete_run (plural & singular, raw & saved) and explicit unknown_cohort
+    # stay restrictive and never get cleared by unspecified-field markers.
+    s = _saved_early(interval_eligible=False)
+    a = {"attempt_id": AID, "publication_permitted": True}
+    for extra in (
+        {"ineligible_reasons": ["incomplete_run"]},
+        {"ineligible_reason": "incomplete_run"},
+    ):
+        inc = dict(a, **extra)
+        for rows_in, atts_in in (
+            ([s], [inc]),
+            ([s], [a, inc]),
+            ([s, script.attempt_row(inc)], []),
+        ):
+            z = script.build(None, early_rows=rows_in, attempts=atts_in)
+            assert z["early_rows"][0]["completion"] == "failed"
+            assert _stats(z, s["device"]) == (1, 0)
+    c = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="scheduled", attempt_id=AID))
+    folder = tmp_path / "r17_11"
+    _save(folder, c, "run.counts.json")
+    omitted_stub = script.attempt_row(a)
+    assert omitted_stub.get("scheduled_role_unspecified") is True
+    z_ok = script.build(folder, early_rows=[omitted_stub], attempts=[_collected(c)])
+    assert z_ok["rows"][0]["ineligible_reasons"] == []
+    assert z_ok["summary"]["count_2_devices"] == 1
+    for coh_extra in (
+        {"ineligible_reasons": ["unknown_cohort"]},
+        {"ineligible_reason": "unknown_cohort"},
+    ):
+        coh_stub = script.attempt_row(dict(a, **coh_extra))
+        assert "scheduled_role_unspecified" not in coh_stub
+        z_coh = script.build(folder, early_rows=[coh_stub], attempts=[_collected(c)])
+        assert "unknown_cohort" in z_coh["rows"][0]["ineligible_reasons"]
+        assert z_coh["summary"]["count_2_devices"] == 0
+
+    # R17-12: JSON summary, JSON row flag, Markdown label (including direct markdown()), and site
+    # all agree on linked_counts_sha256, conflicting counts_sha256, and single/double invalid class.
+    for links, want_q in (([], True), (["sha256:" + "4" * 64], False)):
+        z_l = script.build(folder, attempts=[_collected(c, linked_counts_sha256=links)])
+        assert z_l["rows"][0]["interval_eligible"] is want_q
+        assert z_l["summary"]["count_2_devices"] == int(want_q)
+        assert ("| qualified |" in script.markdown(z_l, "T")) is want_q
+        assert site.hardware_status(z_l)["count2Devices"] == int(want_q)
+    for extra in ({"evidence_class": "invalid"}, {"counts_sha256": "4" * 64}):
+        r_bad = _saved_early(scheduled_role="scheduled", **extra)
+        for n in (1, 2):
+            built_bad = script.build(None, early_rows=[r_bad] * n)
+            row_out = built_bad["early_rows"][0]
+            if extra.get("evidence_class") == "invalid":
+                assert row_out["evidence_class"] == "C" and row_out["p_value"] is None
+            assert row_out["interval_eligible"] is False
+            assert script.summary_counts([r_bad] * n)["count_2_devices"] == 0
+            assert site.hardware_status({"rows": [r_bad] * n})["count2Devices"] == 0
+            assert "| qualified |" not in script.markdown(
+                {"rows": [r_bad] * n, "early_rows": []}, "T"
+            )
+
+
+def test_anonymous_ambiguity_matches_across_live_saved_public_private_and_reloads(
+    tmp_path: Path,
+) -> None:
+    # R17-13 & Opus R17-1: raw vs saved permitted claim on anonymous spare gives identical totals.
+    c_spare = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="spare"))
+    bad = _collected(c_spare, attempt_id=AID, status="failed", completion="failed")
+    ok = _collected(c_spare, attempt_id=OTHER_AID, publication_permitted=True)
+    unnamed_ok = {k: v for k, v in ok.items() if k != "attempt_id"}
+    vis_bad = dict(bad, publication_permitted=True)
+    f_spare = tmp_path / "r17_13"
+    _save(f_spare, c_spare, "run.counts.json")
+    for saved_in, raw_in, want_pub, want_priv in (
+        ([], [bad, ok], (1, 1, 1), (2, 1, 2)),
+        ([script.attempt_row(ok)], [bad], (1, 1, 1), (2, 1, 2)),
+        ([], [vis_bad, unnamed_ok], (2, 1, 2), (2, 1, 2)),
+        ([], [ok, unnamed_ok], (2, 1, 2), (2, 1, 2)),
+    ):
+        for priv, want in ((False, want_pub), (True, want_priv)):
+            z = script.build(
+                f_spare, attempts=raw_in, early_rows=saved_in, include_unpermitted=priv
+            )
+            st = z["summary"]["per_device"]["line"]
+            assert (st["attempted"], st["acquired"], st["spare"]) == want
+
+    # Opus R17-2 (M3-A): live form, saved form, and reloads agree on IDs, completion, and totals
+    # for A+unnamed, A failed+unnamed, and unnamed ok+unnamed failed.
+    opts_e = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c_early = _hardware(opts_e | {"scheduled_role": "early"})
+    f_early = tmp_path / "opus_r17_2"
+    _save(f_early, c_early, "run.counts.json")
+    claim_ok = _collected(c_early, attempt_id=AID, publication_permitted=True)
+    claim_fail = _collected(
+        c_early, attempt_id=AID, status="failed", completion="failed", publication_permitted=True
+    )
+    u_ok = {k: v for k, v in claim_ok.items() if k != "attempt_id"}
+    u_fail = dict(u_ok, status="failed", completion="failed")
+    (acq_base,) = script.build(f_early, attempts=[claim_ok])["rows"]
+    saved_anon = [dict(acq_base, attempt_id=None)]
+
+    def _sig(tab: dict[str, Any]) -> tuple[tuple[int, int, int], list[tuple[str | None, str, str]]]:
+        st = tab["summary"]["per_device"]["line"]
+        items = sorted(
+            (
+                (
+                    r.get("attempt_id"),
+                    r["completion"],
+                    "stub" if "no_counts" in (r.get("ineligible_reasons") or ()) else "acq",
+                )
+                for r in tab["rows"] + tab.get("early_rows", [])
+            ),
+            key=lambda x: (x[0] or "", x[1], x[2]),
+        )
+        return (st["attempted"], st["acquired"], st["permitted"]), items
+
+    for claims_in in ([claim_ok, u_ok], [claim_fail, u_ok], [u_ok, u_fail]):
+        live = script.build(f_early, attempts=claims_in, include_unpermitted=True)
+        saved = script.build(
+            None, early_rows=saved_anon, attempts=claims_in, include_unpermitted=True
+        )
+        reloaded = script.build(None, early_rows=saved["early_rows"], include_unpermitted=True)
+        assert _sig(live) == _sig(saved) == _sig(reloaded)
+        assert _sig(live)[0] == (2, 1, 1)
+        assert any(
+            aid is None and comp == "complete" and kind == "acq"
+            for aid, comp, kind in _sig(live)[1]
+        )

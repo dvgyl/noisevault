@@ -2731,3 +2731,34 @@ def test_anonymous_and_named_live_originals_keep_claim_identities_order_independ
         r.get("attempt_id") != raw_a["attempt_id"]
         for r in z_sg["rows"] + z_sg.get("early_rows", [])
     )
+
+    # M3-A parity on Braket fixture: live and saved anonymous counts agree when a named failed
+    # claim and an unnamed collected claim both cite the exact digest, including after reload.
+    a_fail = dict(raw_a, publication_permitted=True)
+    unnamed_ok = {
+        k: v
+        for k, v in dict(
+            live.attempt,
+            counts_sha256=un_perm.sha256,
+            status="collected",
+            publication_permitted=True,
+        ).items()
+        if k != "attempt_id"
+    }
+    (saved_un,) = table_script.build(f_sg, attempts=[unnamed_ok])["rows"]
+    saved_anon = dict(saved_un, attempt_id=None)
+    live_m3 = table_script.build(f_sg, attempts=[a_fail, unnamed_ok], include_unpermitted=True)
+    saved_m3 = table_script.build(
+        None, early_rows=[saved_anon], attempts=[a_fail, unnamed_ok], include_unpermitted=True
+    )
+    reload_m3 = table_script.build(
+        None, early_rows=saved_m3["early_rows"], include_unpermitted=True
+    )
+    for tab in (live_m3, saved_m3, reload_m3):
+        st_m3 = tab["summary"]["per_device"]["iqm_garnet"]
+        assert (st_m3["attempted"], st_m3["acquired"], st_m3["permitted"]) == (2, 1, 1)
+        all_rows = tab["rows"] + tab.get("early_rows", [])
+        acqs = [r for r in all_rows if "no_counts" not in (r.get("ineligible_reasons") or ())]
+        assert (
+            len(acqs) == 1 and acqs[0]["attempt_id"] is None and acqs[0]["completion"] == "complete"
+        )

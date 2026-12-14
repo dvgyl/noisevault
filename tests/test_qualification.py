@@ -2007,3 +2007,36 @@ def test_run_groups_and_reconcile_publication_follow_linked_counts_sha256() -> N
         "linked_counts_sha256": [d_hist],
     }
     assert publication_permitted(stub_only) is False
+
+
+def test_historical_ibm_exception_excludes_no_counts_stubs_and_honors_singular_reasons() -> None:
+    d_hist = next(iter(HISTORICAL_EARLY_IBM_COUNTS))
+    base_ibm = {
+        "source": "hardware",
+        "device_type": "qpu",
+        "scheduled_role": "early",
+        "route": "ibm_open",
+        "run_counts": d_hist,
+    }
+    assert publication_permitted(base_ibm) is True
+    assert publication_permitted(base_ibm | {"ineligible_reasons": ["no_counts"]}) is False
+    assert publication_permitted(base_ibm | {"ineligible_reason": "no_counts"}) is False
+    assert (
+        publication_permitted(
+            base_ibm | {"ineligible_reasons": ["no_counts"], "publication_permitted": True}
+        )
+        is True
+    )
+
+    counts = _garnet_program_set({"shots": 200})
+    for extra in (
+        {"ineligible_reason": "incomplete_run"},
+        {"ineligible_reasons": ["incomplete_run"]},
+    ):
+        qual = qualify_run(counts, factors_identified=True, attempt=extra)
+        assert qual.completion == "failed"
+        assert "incomplete_run" in qual.ineligible_reasons
+        assert qual.interval_eligible is False
+    q_att = qualify_attempt({"device": "iqm_garnet", "ineligible_reason": "unknown_cohort"})
+    assert "unknown_cohort" in q_att.ineligible_reasons
+    assert q_att.completion == "failed"

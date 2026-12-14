@@ -503,6 +503,20 @@ def _contradictory_source_type(record: Mapping[str, Any]) -> bool:
     )
 
 
+def _explicit_attempt_reasons(attempt: Mapping[str, Any]) -> list[IneligibleReason]:
+    """Every valid reason explicitly recorded in ``ineligible_reasons`` or ``ineligible_reason``."""
+    found: list[IneligibleReason] = []
+    raw_reasons = attempt.get("ineligible_reasons")
+    if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, str | bytes):
+        for item in raw_reasons:
+            if isinstance(item, str) and item in _VALID_REASONS:
+                _add(found, cast(IneligibleReason, item))
+    single_reason = attempt.get("ineligible_reason")
+    if isinstance(single_reason, str) and single_reason in _VALID_REASONS:
+        _add(found, cast(IneligibleReason, single_reason))
+    return found
+
+
 def qualify_attempt(attempt: Mapping[str, Any]) -> Qualification:
     """Build a descriptive Qualification for an attempt record without a counts file."""
     contradictory_type = _contradictory_source_type(attempt)
@@ -537,14 +551,8 @@ def qualify_attempt(attempt: Mapping[str, Any]) -> Qualification:
         _add(reasons, "contradictory_attempt")
     if invalid_status:
         _add(reasons, "unreconciled_attempt")
-    raw_reasons = attempt.get("ineligible_reasons")
-    if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, str | bytes):
-        for item in raw_reasons:
-            if isinstance(item, str) and item in _VALID_REASONS:
-                _add(reasons, cast(IneligibleReason, item))
-    single_reason = attempt.get("ineligible_reason")
-    if isinstance(single_reason, str) and single_reason in _VALID_REASONS:
-        _add(reasons, cast(IneligibleReason, single_reason))
+    for item in _explicit_attempt_reasons(attempt):
+        _add(reasons, item)
 
     _add(reasons, "no_counts")
     if completion != "complete":
@@ -930,11 +938,12 @@ def _reconcile_attempt(
                 _add(reasons, "contradictory_attempt")
     if _execution_conflicts(counts, attempt, route=route, planned_circuits=planned_circuits):
         _add(reasons, "contradictory_attempt")
-    carried = attempt.get("ineligible_reasons")
-    if _is_list(carried):
-        for item in carried:
-            if isinstance(item, str) and item in _VALID_REASONS and item not in _PRE_COUNTS_REASONS:
-                _add(reasons, cast(IneligibleReason, item))
+    explicit_carried = _explicit_attempt_reasons(attempt)
+    for item in explicit_carried:
+        if item not in _PRE_COUNTS_REASONS:
+            _add(reasons, item)
+    if status is None and "incomplete_run" in explicit_carried:
+        completion = _worst(_COMPLETION_ORDER, completion, "failed")
     return completion
 
 
@@ -1213,6 +1222,8 @@ def publication_permitted(row: Mapping[str, Any]) -> bool:
     hex_counts = _hex_digest(raw_counts)
     if hex_counts is None or _HEX64.fullmatch(hex_counts) is None:
         return False
+    if "no_counts" in _explicit_attempt_reasons(row):
+        return False
     canonical_counts = f"sha256:{hex_counts}"
     return (
         device_type in (None, "qpu")
@@ -1225,9 +1236,10 @@ def publication_permitted(row: Mapping[str, Any]) -> bool:
 def run_groups(records: Sequence[Mapping[str, Any]]) -> list[int]:
     """The group of each record: records that name one run share a group number.
 
-    Two records name one run when they share a counts digest (``run_counts``, ``counts`` or
-    ``counts_sha256``) or a unique attempt id, directly or through other records. A record with
-    no digest and no unique attempt id is a group of its own.
+    Two records name one run when they share a counts digest (``run_counts``, ``counts``,
+    ``counts_sha256``, or ``linked_counts_sha256``) or a unique attempt id (``attempt_id`` or
+    ``linked_attempt_ids``), directly or through other records. A record with no digest and no
+    unique attempt id is a group of its own.
     """
     parent = list(range(len(records)))
 

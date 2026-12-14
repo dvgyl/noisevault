@@ -495,7 +495,11 @@ def test_site_normalizes_dates_ignores_blank_devices_and_suppresses_class_c_mism
 
 
 def test_site_matches_table_on_cross_copy_hardware_sim_and_missing_interval_eligible() -> None:
-    hw = weekly("iqm_garnet", "iqm", "2027-01-04", "scheduled", True)
+    hw = dict(
+        weekly("iqm_garnet", "iqm", "2027-01-04", "scheduled", True),
+        counts="sha256:" + "b" * 64,
+        run_counts="sha256:" + "b" * 64,
+    )
     sim = dict(hw, source="simulated", device_type="simulator")
     for pair in ([hw, sim], [sim, hw]):
         t_sum = TABLES.summary_counts(pair)
@@ -511,3 +515,61 @@ def test_site_matches_table_on_cross_copy_hardware_sim_and_missing_interval_elig
     for rows in ([bad_intra], [bad_intra, bad_intra], [dict(bad_intra, evidence_class="C")]):
         assert TABLES.summary_counts(rows)["count_1_vendors"] == 0
         assert SITE.hardware_status({"rows": rows, "early_rows": []})["count1"] == []
+
+
+def test_site_rejects_duplicate_json_keys_and_matches_table_on_secondary_digests(
+    tmp_path: Path,
+) -> None:
+    hist = TABLES.load_early_rows(ROOT / "docs" / "realism" / "table.json")[0]
+    for idx, replacement in enumerate(
+        (
+            '"publication_permitted": false, "publication_permitted": true',
+            '"publication_permitted": true, "publication_permitted": false',
+        )
+    ):
+        payload = json.dumps({"early_rows": [dict(hist, publication_permitted=False)]}).replace(
+            '"publication_permitted": false', replacement
+        )
+        table_path = tmp_path / f"dup_{idx}.json"
+        out_dir = tmp_path / f"out_{idx}"
+        table_path.write_text(payload, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "build_site.py"),
+                "--table",
+                str(table_path),
+                "--out",
+                str(out_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert "publication_permitted" in proc.stderr
+        assert not (out_dir / "index.html").exists()
+
+    hw = dict(
+        weekly("iqm_garnet", "iqm", "2027-01-04", "scheduled", True),
+        counts="sha256:" + "b" * 64,
+        run_counts="sha256:" + "b" * 64,
+    )
+    other_d = "sha256:" + "4" * 64
+    for extra in (
+        {"counts_sha256": other_d},
+        {"linked_counts_sha256": [other_d]},
+        {"counts": other_d},
+        {"fit_on": "train", "counts": other_d},
+        {"evidence_class": "invalid"},
+        {"ineligible_reason": "unknown_cohort"},
+        {"has_invalid_counts_claim": True},
+    ):
+        row = dict(hw, **extra)
+        for n in (1, 2):
+            t_sum = TABLES.summary_counts([row] * n)
+            s_st = SITE.hardware_status({"rows": [row] * n, "early_rows": []})
+            assert t_sum["count_2_devices"] == s_st["count2Devices"] == 0, (extra, n)
+            assert "| qualified |" not in TABLES.markdown(
+                {"rows": [row] * n, "early_rows": []}, "T"
+            )

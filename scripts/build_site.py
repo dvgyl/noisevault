@@ -294,6 +294,60 @@ def _is_hardware_row(r: Mapping[str, Any]) -> bool:
     return r.get("device_type") != "simulator"
 
 
+_HISTORICAL_TRAIN_PAIRS = frozenset(
+    {
+        (
+            "sha256:f66051bfe2e9b5c5af007b3617bcb2c454c47a227929810ba759a97d70d85200",
+            "sha256:869c04e132d26da2c85a434beacedf42e7011906a8f3e586f3b7895e1f4aa4cc",
+        ),
+        (
+            "sha256:739f8aeb99e8c4bb4c11c971e58af0940bd47bd372aa5012212316fc0210866d",
+            "sha256:cf7ab08d00f958a03f9ee46f2f88c8c2029267bfb6ee9d6bd5b2e75f418a97e4",
+        ),
+    }
+)
+
+
+def _site_digest(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower().removeprefix("sha256:")
+    if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
+        return None
+    return f"sha256:{cleaned}"
+
+
+def _has_conflicting_secondary_digest(copies: Sequence[Mapping[str, Any]]) -> bool:
+    """True when any acquisition copy carries a secondary digest outside its own primary digest
+    (and the two historical ``fit_on == 'train'`` pairs)."""
+    for c in copies:
+        run_d = _site_digest(c.get("run_counts"))
+        cnt_d = _site_digest(c.get("counts"))
+        primary = run_d or cnt_d
+        if primary is None:
+            continue
+        allowed = {primary}
+        if (
+            c.get("fit_on") == "train"
+            and run_d is not None
+            and cnt_d is not None
+            and (run_d, cnt_d) in _HISTORICAL_TRAIN_PAIRS
+        ):
+            allowed.add(cnt_d)
+        if cnt_d is not None and cnt_d not in allowed:
+            return True
+        cs = _site_digest(c.get("counts_sha256"))
+        if cs is not None and cs not in allowed:
+            return True
+        linked = c.get("linked_counts_sha256")
+        if isinstance(linked, list | tuple):
+            for item in linked:
+                ld = _site_digest(item)
+                if ld is not None and ld not in allowed:
+                    return True
+    return False
+
+
 def _merge_site_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Merge duplicate copies of one hardware acquisition conservatively before site rendering."""
     chosen = dict(
@@ -312,8 +366,13 @@ def _merge_site_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         raw_reasons = c.get("ineligible_reasons")
         if isinstance(raw_reasons, list | tuple):
             for reason in raw_reasons:
-                if isinstance(reason, str):
+                if isinstance(reason, str) and reason:
                     reasons.add(reason)
+        single_reason = c.get("ineligible_reason")
+        if isinstance(single_reason, str) and single_reason:
+            reasons.add(single_reason)
+    if any(c.get("has_invalid_counts_claim") is True for c in copies):
+        reasons.add("contradictory_attempt")
     intra_bad = [c for c in copies if _has_contradictory_source_type(c)]
     has_hw = any(c.get("source") == "hardware" or c.get("device_type") == "qpu" for c in copies)
     has_sim = any(
@@ -328,6 +387,8 @@ def _merge_site_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         chosen["device_type"] = "qpu"
         if has_sim:
             reasons.add("contradictory_attempt")
+    if _has_conflicting_secondary_digest(copies):
+        reasons.add("contradictory_attempt")
     valid_comps: list[str] = []
     invalid_comps: list[str] = []
     for c in copies:
@@ -644,6 +705,22 @@ def verify(page: str, data: dict) -> None:
         raise SystemExit(f"site/index.html does not match the data: {missing}")
 
 
+def _unique_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError(f"the key {key!r} occurs twice in one object")
+        found[key] = value
+    return found
+
+
+def _read_table_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_keys)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"error: could not read table JSON from {path} ({exc})") from None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -656,7 +733,7 @@ def main() -> None:
         help="realism table JSON (default: docs/realism/table.json)",
     )
     args = parser.parse_args()
-    status = hardware_status(json.loads(args.table.read_text(encoding="utf-8")))
+    status = hardware_status(_read_table_json(args.table))
     cite = citation()
     with tempfile.TemporaryDirectory() as empty:
         # The page shows the bundled profiles. A profile in the vault of the builder must not
