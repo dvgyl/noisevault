@@ -2272,3 +2272,126 @@ def test_normalization_symmetry_no_counts_exclusion_and_saved_copy_id_preservati
     rebuilt = script.build(None, early_rows=[anon_row, named_row])
     (kept,) = rebuilt["early_rows"]
     assert kept["attempt_id"] == AID
+
+
+def test_disputed_saved_ids_legacy_attempts_and_non_displacing_pending_stubs(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    # R12-3: two saved copies with different unique IDs preserve both in linked_attempt_ids across
+    # save and reload, clear arbitrary attempt_id, and honor a denial on either ID.
+    anon = _saved_early(attempt_id=None)
+    copies = [dict(anon, attempt_id=AID), dict(anon, attempt_id=OTHER_AID)]
+    for order in (copies, list(reversed(copies))):
+        rebuilt = script.build(None, early_rows=order)
+        (kept,) = rebuilt["early_rows"]
+        assert kept["attempt_id"] is None
+        assert kept["linked_attempt_ids"] == sorted([AID, OTHER_AID])
+        saved_path = tmp_path / "disputed.json"
+        saved_path.write_text(json.dumps(rebuilt), encoding="utf-8")
+        reloaded = script.load_early_rows(saved_path)
+        for uid in (AID, OTHER_AID):
+            deny = {"attempt_id": uid, "status": "submitted", "publication_permitted": False}
+            after = script.build(None, early_rows=reloaded, attempts=[deny])
+            assert after.get("early_rows", []) == []
+            assert after["summary"]["distinct_runs"] == 0
+
+    # Opus R12-3: a raw attempt with a conflicting device never stamps its ID onto a saved row.
+    wrong_dev = {
+        "attempt_id": "att_" + "e" * 16,
+        "device": "ibm_fez",
+        "counts_sha256": anon["run_counts"],
+        "status": "collected",
+    }
+    res_wrong = script.build(None, early_rows=[anon], attempts=[wrong_dev])
+    assert res_wrong["early_rows"][0]["attempt_id"] is None
+
+    # R12-5: adding one named attempt alongside two distinct unnamed legacy attempts keeps all 3.
+    def _legacy_claim(i: int, **extra: Any) -> dict[str, Any]:
+        return _claim(
+            anon,
+            slot_id=str(i),
+            planned_at=f"2027-01-0{i}T10:00:00Z",
+            counts_sha256=anon["run_counts"],
+            publication_permitted=True,
+            **extra,
+        )
+
+    claims = [_legacy_claim(1), _legacy_claim(2), _legacy_claim(3, attempt_id=AID)]
+    for ordered in (claims, list(reversed(claims))):
+        inv = script.build(None, early_rows=[anon], attempts=ordered, include_unpermitted=True)
+        assert inv["summary"]["per_device"]["iqm_garnet"]["attempted"] == 3
+
+    # R12-6: a saved pending no_counts stub never displaces an arriving live acquisition, while
+    # propagating completion and disqualifying restrictions onto it.
+    opts = dict(QUALIFIED_OPTIONS, scheduled_role="early", attempt_id=AID)
+    completed = _hardware(opts)
+    acq_dir = tmp_path / "r12_acq"
+    acq_dir.mkdir()
+    _save(acq_dir, completed, "c.counts.json")
+    pending = script.attempt_row(
+        {
+            "device": "line",
+            "attempt_id": AID,
+            "status": "submitted",
+            "scheduled_role": "early",
+            "publication_permitted": True,
+        }
+    )
+    for early in ([], [pending], [dict(pending, run_counts=completed.sha256)]):
+        z = script.build(
+            acq_dir, early_rows=early, attempts=[_collected(completed)], include_unpermitted=True
+        )
+        assert z["summary"]["distinct_runs"] == 1
+        assert completed.sha256 in json.dumps(z)
+        if early:
+            (live_row,) = z["rows"]
+            assert live_row["completion"] == "partial"
+            assert live_row["interval_eligible"] is False
+            assert "incomplete_run" in live_row["ineligible_reasons"]
+
+    # R12-4: two anonymous acquisitions with identical timestamps and different histograms refuse
+    # missing-intermediate ambiguity on saved rows and detect histogram conflict on original files.
+    left = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="early"), seed=5)
+    right = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="early"), seed=6)
+    pair_dir = tmp_path / "r12_pair"
+    pair_dir.mkdir()
+    _save(pair_dir, left, "0.counts.json")
+    _save(pair_dir, right, "1.counts.json")
+    pair_rows = script.build(pair_dir)["rows"]
+    mid = left.select([x.name for x in left.circuits[:3]])
+    child = mid.select([mid.circuits[0].name])
+    d = _with_options(child, publication_permitted=False).to_dict()
+    lin = d["execution"]["options"]["lineage"]
+    lin["root_counts_sha256"] = right.sha256
+    wrong_root_dir = tmp_path / "r12_wrong_root"
+    wrong_root_dir.mkdir()
+    MeasuredCounts.model_validate(d).save(wrong_root_dir / "child.counts.json")
+    with pytest.raises(NoiseVaultError, match="matches multiple runs ambiguously"):
+        script.build(wrong_root_dir, early_rows=pair_rows)
+    # With original files loaded, circuit histogram evidence directly flags the wrong root.
+    _save(wrong_root_dir, left, "0.counts.json")
+    _save(wrong_root_dir, right, "1.counts.json")
+    with pytest.raises(NoiseVaultError, match="conflicts with matched run"):
+        script.build(wrong_root_dir)
+    # Intact chain (including intermediate file) unambiguously hides the true parent.
+    d_true = _with_options(child, publication_permitted=False).to_dict()
+    intact_dir = tmp_path / "r12_intact_chain"
+    intact_dir.mkdir()
+    mid.save(intact_dir / "mid.counts.json")
+    MeasuredCounts.model_validate(d_true).save(intact_dir / "child.counts.json")
+    ok = script.build(intact_dir, early_rows=pair_rows)
+    assert left.sha256 not in json.dumps(ok) and right.sha256 in json.dumps(ok)
+
+    # Opus N-3: a saved acquisition with digest d1 never holds a live acquisition with digest d2
+    # sharing the same attempt_id.
+    c_a = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="early", attempt_id=AID), seed=5)
+    c_b = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="early", attempt_id=AID), seed=6)
+    dir_a, dir_b = tmp_path / "n3_a", tmp_path / "n3_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    _save(dir_a, c_a, "a.counts.json")
+    _save(dir_b, c_b, "b.counts.json")
+    (saved_a,) = script.build(dir_a)["rows"]
+    inv_b = script.build(dir_b, early_rows=[saved_a], include_unpermitted=True)
+    assert c_a.sha256 in json.dumps(inv_b) and c_b.sha256 in json.dumps(inv_b)
+    assert inv_b["summary"]["distinct_runs"] == 2

@@ -383,3 +383,50 @@ def test_a_saved_row_with_an_uppercase_digest_counts_as_the_same_run(prefix: str
     assert (stats["attempted"], stats["acquired"]) == (1, 1)
     status = SITE.hardware_status(built)
     assert status["early"] == 1 and "lists 1 early hardware run as" in SITE.status_html(status)
+
+
+def test_site_normalizes_dates_ignores_blank_devices_and_suppresses_class_c_mismatch() -> None:
+    committed = json.loads((ROOT / "docs" / "realism" / "table.json").read_text(encoding="utf-8"))
+    m = SITE.hardware_status(committed)["mismatch"]
+    assert m is not None
+    m_row = next(
+        r for r in committed["early_rows"] if (r["device"], r["date"]) == (m["device"], m["date"])
+    )
+    other_row = next(r for r in committed["early_rows"] if r is not m_row)
+
+    # Padded date renders cleanly without crashing _day().
+    padded_table = TABLES.build(None, early_rows=[dict(m_row, date=f" {m_row['date']} ")])
+    padded_status = SITE.hardware_status(padded_table)
+    assert padded_status["latest"] == m_row["date"]
+    assert padded_status["mismatch"]["date"] == m_row["date"]
+    assert "Count 1" in SITE.status_html(padded_status)
+
+    # Compact ISO date 20260101 compares chronologically before 2026-11-09, not lexicographically.
+    compact_table = TABLES.build(None, early_rows=[dict(m_row, date="20260101"), other_row])
+    assert SITE.hardware_status(compact_table)["latest"] == other_row["date"]
+
+    # Null or blank device contributes neither to device count nor to latest date.
+    for bad_dev in (None, "", "   "):
+        dev_table = TABLES.build(None, early_rows=[dict(m_row, device=bad_dev)])
+        dev_status = SITE.hardware_status(dev_table)
+        assert dev_status["devices"] == 0 and dev_status["latest"] is None
+        assert "0 devices" not in SITE.status_html(dev_status)
+
+    # Class C hardware and non-mapping/non-finite/bool fit fields never leak into mismatch or crash.
+    for bad_row in (
+        dict(m_row, evidence_class="C"),
+        dict(m_row, evidence_class="C", p_value=str(m_row["p_value"])),
+        dict(m_row, p_value=True),
+        dict(m_row, p_value=float("nan")),
+        dict(m_row, gates="bad"),
+        dict(m_row, gates={"factor": float("inf")}),
+        dict(m_row, gates={"factor": True}),
+    ):
+        bad_table = {
+            "rows": [],
+            "early_rows": [bad_row],
+            "summary": TABLES.summary_counts([], [bad_row]),
+        }
+        bad_status = SITE.hardware_status(bad_table)
+        assert bad_status["mismatch"] is None, bad_row
+        assert "Count 1" in SITE.status_html(bad_status)

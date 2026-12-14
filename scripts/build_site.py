@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -206,6 +207,10 @@ def readme_results() -> dict:
     }
 
 
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def _iso_date(value: Any) -> date | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -216,7 +221,7 @@ def _iso_date(value: Any) -> date | None:
 
 
 def _day(iso: str) -> str:
-    day = date.fromisoformat(iso)
+    day = date.fromisoformat(iso.strip())
     return f"{day.day} {day:%B %Y}"
 
 
@@ -257,18 +262,32 @@ def _hardware(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
 def _mismatch(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
     """The row with the gate factor nearest 1 among rows with a resampled fit p-value below
     POOR_FIT. A resampled p-value is never 0, so a row with a p-value of exactly 0 is not
-    chosen. Rows without a valid string device or ISO date are excluded."""
-    poor = [
-        r
-        for r in rows
-        if r.get("p_value") is not None
-        and 0 < r["p_value"] < POOR_FIT
-        and (r.get("gates") or {}).get("factor") is not None
-        and isinstance(r.get("device"), str)
-        and r["device"].strip()
-        and _iso_date(r.get("date")) is not None
-    ]
-    return min(poor, key=lambda r: (abs(r["gates"]["factor"] - 1), r["date"]), default=None)
+    chosen. Hardware Class C rows and rows without valid device, ISO date, or finite numeric
+    fit fields are excluded."""
+    candidates: list[tuple[tuple[float, date], Mapping[str, Any]]] = []
+    for r in rows:
+        if r.get("evidence_class") == "C" and r.get("source") != "simulated":
+            continue
+        device = r.get("device")
+        parsed_date = _iso_date(r.get("date"))
+        gates = r.get("gates")
+        p_val = r.get("p_value")
+        if (
+            not isinstance(device, str)
+            or not device.strip()
+            or parsed_date is None
+            or not isinstance(gates, Mapping)
+            or not _is_finite_number(p_val)
+            or not (0 < p_val < POOR_FIT)
+        ):
+            continue
+        factor = gates.get("factor")
+        if not _is_finite_number(factor):
+            continue
+        candidates.append(((abs(factor - 1), parsed_date), r))
+    if not candidates:
+        return None
+    return min(candidates, key=lambda item: item[0])[1]
 
 
 def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
@@ -282,25 +301,27 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     early = _hardware(joined[len(given) :])
     summary = table["summary"]
     cohorts = Counter(str(r.get("scheduled_role") or "unknown") for r in rows)
-    dates = sorted(
-        r["date"].strip() for r in [*rows, *early] if _iso_date(r.get("date")) is not None
-    )
+    named_runs = [
+        r for r in [*rows, *early] if isinstance(r.get("device"), str) and r["device"].strip()
+    ]
+    parsed_dates = sorted(d for r in named_runs if (d := _iso_date(r.get("date"))) is not None)
     mismatch = _mismatch([*rows, *early])
+    mismatch_date = None if mismatch is None else _iso_date(mismatch.get("date"))
     return {
         "weekly": len(rows),
         "qualified": sum(1 for r in rows if r.get("interval_eligible") is True),
         "cohorts": {c: cohorts[c] for c in sorted(cohorts, key=_cohort_order)},
         "early": len(early),
-        "devices": len({r["device"] for r in [*rows, *early] if isinstance(r.get("device"), str)}),
-        "latest": dates[-1] if dates else None,
+        "devices": len({r["device"].strip() for r in named_runs}),
+        "latest": parsed_dates[-1].isoformat() if parsed_dates else None,
         "count1": list(summary["count_1_vendor_names"]),
         "count2": list(summary["count_2_vendor_names"]),
         "count2Devices": summary["count_2_devices"],
         "mismatch": None
-        if mismatch is None
+        if mismatch is None or mismatch_date is None
         else {
-            "device": mismatch["device"],
-            "date": mismatch["date"],
+            "device": mismatch["device"].strip(),
+            "date": mismatch_date.isoformat(),
             "gate": mismatch["gates"]["factor"],
             "p": mismatch["p_value"],
         },

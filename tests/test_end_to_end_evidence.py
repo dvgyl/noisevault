@@ -2322,3 +2322,47 @@ def test_source_level_permission_collisions_saved_id_retention_and_site_renderin
         assert status["mismatch"] is None
         html = site.status_html(status)
         assert "Count 1" in html
+
+    # R12-1 & Opus R12-1/N-1: a selection from a colliding original OR a competing attempt with
+    # two digests or a malformed alias field still blocks ID-only positive permission.
+    id_only = {k: v for k, v in a.items() if k != "counts_sha256"}
+    for label, extra_obj, expect in (
+        ("other_orig", c2, (0, 0)),
+        ("other_part", c2.select(["readout"]), (0, 0)),
+        ("own_part", c.select(["readout"]), (1, 1)),
+    ):
+        d_col = tmp_path / f"r12_col_{label}"
+        save_run(d_col, c, "0")
+        save_run(d_col, extra_obj, "1")
+        z_col = table_script.build(d_col, attempts=[id_only])
+        assert _summary(z_col) == expect, label
+        if expect == (0, 0):
+            assert c.sha256 not in json.dumps(z_col)
+    comp = {"attempt_id": a["attempt_id"], "status": "collected", "counts_sha256": c2.sha256}
+    for claim in (comp, dict(comp, counts=c.sha256), dict(comp, counts="x")):
+        z_comp = table_script.build(folder, attempts=[id_only, claim])
+        assert _summary(z_comp) == (0, 0), claim
+        assert c.sha256 not in json.dumps(z_comp)
+
+    # R12-2: an intact selection carrying the sole verified ID upgrades a saved substitute ID
+    # so a subsequent reload + ID-only denial hides the run.
+    early_r12 = tmp_path / "r12_early_sel"
+    root_r12, att_r12 = _early_garnet(positive, early_r12)
+    (row_r12,) = table_script.build(early_r12)["rows"]
+    old_sub = dict(row_r12, attempt_id="sha256:" + "d" * 64)
+    part_dir = tmp_path / "r12_part_only"
+    save_run(part_dir, root_r12.select(["readout"]), "part")
+    ban_r12 = {
+        "attempt_id": att_r12["attempt_id"],
+        "status": "submitted",
+        "publication_permitted": False,
+    }
+    first_r12 = table_script.build(part_dir, early_rows=[old_sub])
+    assert first_r12["early_rows"][0]["attempt_id"] == att_r12["attempt_id"]
+    first_r12_path = tmp_path / "first_r12.json"
+    first_r12_path.write_text(json.dumps(first_r12), encoding="utf-8")
+    after_r12 = table_script.build(
+        None, early_rows=table_script.load_early_rows(first_r12_path), attempts=[ban_r12]
+    )
+    assert _summary(after_r12) == (0, 0)
+    assert root_r12.sha256 not in json.dumps(after_r12)

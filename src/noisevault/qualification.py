@@ -1244,6 +1244,11 @@ def _run_keys(record: Mapping[str, Any]) -> set[tuple[str, str]]:
     attempt_id = record.get("attempt_id")
     if isinstance(attempt_id, str) and _UNIQUE_ATTEMPT_ID.fullmatch(attempt_id):
         keys.add(("attempt", attempt_id))
+    linked_ids = record.get("linked_attempt_ids")
+    if _is_list(linked_ids):
+        for item in linked_ids:
+            if isinstance(item, str) and _UNIQUE_ATTEMPT_ID.fullmatch(item):
+                keys.add(("attempt", item))
     return keys
 
 
