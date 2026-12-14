@@ -1757,3 +1757,144 @@ def test_uppercase_historical_early_row_keeps_direct_permission_and_site_credit(
     site = _load_script("build_site")
     status = site.hardware_status({"rows": [], "early_rows": [row], "summary": summary})
     assert status["early"] == 1 and status["count1"] == ["ibm"]
+
+    # Non-string container values in early rows never crash with TypeError and refuse build().
+    from noisevault.errors import NoiseVaultError
+
+    for bad_val in (["x"], {"k": 1}):
+        bad = dict(row, run_counts=bad_val)
+        assert publication_permitted(bad) is False
+        assert table_script.summary_counts([], [bad])["count_1_vendors"] == 0
+        with pytest.raises(NoiseVaultError, match="run_counts"):
+            table_script.build(None, early_rows=[bad])
+
+
+def test_pending_attempt_or_wrong_device_digest_cannot_release_restricted_saved_row(
+    positive: Positive, tmp_path: Path
+) -> None:
+    from noisevault.errors import NoiseVaultError
+
+    root, attempt = _early_garnet(positive, tmp_path / "root")
+    (tmp_path / "root" / "run.attempt.json").unlink()
+    (saved_with_id,) = table_script.build(tmp_path / "root")["rows"]
+    aid = root.execution.options["attempt_id"]
+    # A row built from original counts without an attempt file retains its unique attempt_id.
+    assert saved_with_id["attempt_id"] == aid
+    saved = dict(saved_with_id, attempt_id=None)
+
+    mid = root.select([c.name for c in root.circuits[:3]])
+    part = _changed(mid.select(["readout"]), publication_permitted=False)
+    pending = {"attempt_id": aid, "status": "submitted", "device": saved["device"]}
+    complete = dict(attempt)
+
+    for mode in ("flip_root", "delete_root", "null_lineage"):
+        data = part.to_dict()
+        if mode == "null_lineage":
+            data["execution"]["options"]["lineage"] = None
+        else:
+            line = data["execution"]["options"]["lineage"]
+            if mode == "delete_root":
+                del line["root_counts_sha256"]
+            else:
+                h = line["root_counts_sha256"]
+                line["root_counts_sha256"] = h[:-1] + ("0" if h[-1] != "0" else "1")
+        folder = tmp_path / f"pending_{mode}"
+        folder.mkdir()
+        MeasuredCounts.model_validate(data).save(folder / "part.counts.json")
+
+        # Pending attempt (no counts) cannot satisfy reconciliation when saved acquisition exists.
+        with pytest.raises(NoiseVaultError, match="could not be reconciled"):
+            table_script.build(folder, early_rows=[saved], attempts=[pending])
+
+        # Complete attempt linking aid to root.sha256 reconciles and hides the saved acquisition.
+        hidden = table_script.build(folder, early_rows=[saved], attempts=[complete])
+        assert _summary(hidden) == (0, 0) and "early_rows" not in hidden and not _shown(hidden)
+
+    # Copying an unrelated IBM digest into a restricted Garnet subset refuses to publish.
+    ibm = json.loads(
+        (Path(__file__).resolve().parents[1] / "docs" / "realism" / "table.json").read_text(
+            encoding="utf-8"
+        )
+    )["early_rows"][0]
+    spoof = _changed(part, attempt_id=None).to_dict()
+    spoof["execution"]["options"]["lineage"]["root_counts_sha256"] = ibm["run_counts"]
+    spoof_dir = tmp_path / "spoof_ibm"
+    spoof_dir.mkdir()
+    MeasuredCounts.model_validate(spoof).save(spoof_dir / "part.counts.json")
+    with pytest.raises(NoiseVaultError, match="conflicts with matched run"):
+        table_script.build(spoof_dir, early_rows=[saved, ibm])
+
+    # Intact Garnet subset hides Garnet and leaves IBM untouched.
+    ok_dir = tmp_path / "intact_pair"
+    ok_dir.mkdir()
+    _changed(part, attempt_id=None).save(ok_dir / "part.counts.json")
+    ok_table = table_script.build(ok_dir, early_rows=[saved, ibm])
+    assert [r["device"] for r in ok_table["early_rows"]] == [ibm["device"]]
+    assert _summary(ok_table) == (1, 0) and not _shown(ok_table)
+
+
+def test_attempt_alt_counts_padded_status_stable_digest_dual_shots_and_legacy_plans_block_credit(
+    positive: Positive, tmp_path: Path
+) -> None:
+    folder = tmp_path / "r9_attempts"
+    folder.mkdir()
+    c, a = positive.run.counts, deepcopy(positive.run.attempt)
+    c.save(folder / "run.counts.json")
+    (folder / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+
+    def without(rec: dict[str, Any], *keys: str) -> dict[str, Any]:
+        return {k: v for k, v in rec.items() if k not in keys}
+
+    # R9-3: sole conflicting run_counts/counts and malformed empty/dict counts_sha256.
+    wrong_counts = c.sha256[:-1] + ("0" if c.sha256[-1] != "0" else "1")
+    no_counts = without(a, "counts_sha256")
+    for alt_key in ("run_counts", "counts"):
+        bad = without(no_counts, "calibration_binding") | {alt_key: wrong_counts}
+        direct = table_script.row(c, positive.result, scheduled_role="scheduled", attempt=bad)
+        assert direct["interval_eligible"] is False
+        for items in ([bad], [no_counts, bad], [bad, no_counts]):
+            built = table_script.build(folder, attempts=items)
+            assert _summary(built) == (1, 0) and built["rows"][0]["interval_eligible"] is False
+    for bad_c in ("", {}):
+        bad = dict(a, counts_sha256=bad_c)
+        built = table_script.build(folder, attempts=[bad])
+        assert _summary(built) == (1, 0) and built["rows"][0]["interval_eligible"] is False
+
+    # R9-4: padded failed/partial status and unrecognized status alongside valid completion.
+    for bad in (
+        dict(without(a, "calibration_binding"), status=" failed "),
+        dict(a, completion=" partial "),
+        dict(a, status="unrecognized"),
+    ):
+        for items in ([bad], [a, bad], [bad, a]):
+            built = table_script.build(folder, attempts=items)
+            assert built["rows"][0]["interval_eligible"] is False
+
+    # R9-5: stable_device_sha256, profile_id, total_requested_shots, and dual shots in one copy.
+    h_s = a["stable_device_sha256"]
+    wrong_s = h_s[:-1] + ("0" if h_s[-1] != "0" else "1")
+    for base_copy, bad in (
+        (a, dict(a, stable_device_sha256=wrong_s)),
+        (
+            without(a, "stable_device_sha256"),
+            dict(without(a, "calibration_binding"), stable_device_sha256=wrong_s),
+        ),
+        (a, dict(a, stable_device_sha256=h_s[:-1])),
+        (a, dict(a, profile_id="ibm_fez")),
+        (a, dict(a, total_requested_shots=100)),
+        (a, dict(a, shots=10)),
+    ):
+        for items in ([bad], [base_copy, bad], [bad, base_copy]):
+            built = table_script.build(folder, attempts=items)
+            assert _summary(built) == (1, 0) and built["rows"][0]["interval_eligible"] is False
+    # Uppercase stable_device_sha256 keeps credit.
+    up_s = dict(a, stable_device_sha256=h_s.upper())
+    assert _summary(table_script.build(folder, attempts=[a, up_s])) == (1, 1)
+
+    # R9-6: incomplete legacy circuits list merged with full legacy or modern plan blocks credit.
+    leg_full = without(a, "planned_circuits")
+    leg_short = without(leg_full, "calibration_binding") | {"circuits": leg_full["circuits"][:-1]}
+    for base_copy in (leg_full, a):
+        for pair in ([base_copy, leg_short], [leg_short, base_copy]):
+            built = table_script.build(folder, attempts=pair)
+            assert _summary(built) == (1, 0) and built["rows"][0]["interval_eligible"] is False

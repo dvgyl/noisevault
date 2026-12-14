@@ -2114,3 +2114,44 @@ def test_copies_with_different_program_hashes_or_missing_plan_keep_restrictions(
         [bad_status, base_copy] if edited_first else [base_copy, bad_status]
     )
     assert "unreconciled_attempt" in merged_stat["ineligible_reasons"]
+
+    # Single-copy unrecognized status and padded failed/partial status preserve restrictions.
+    (single_unk,) = script._distinct_attempts(
+        [{"attempt_id": AID, "completion": "complete", "status": "unrecognized"}]
+    )
+    assert "unreconciled_attempt" in single_unk["ineligible_reasons"]
+    (single_pad,) = script._distinct_attempts(
+        [{"attempt_id": AID, "status": "collected", "completion": " partial "}]
+    )
+    assert single_pad["completion"] == "partial"
+
+    # Sole run_counts or counts digest is preserved into counts_sha256 across merges.
+    alt_digest = "sha256:" + "e" * 64
+    for alt_key in ("run_counts", "counts"):
+        alt_copy = base_copy | {alt_key: alt_digest}
+        (merged_alt,) = script._distinct_attempts(
+            [alt_copy, base_copy] if edited_first else [base_copy, alt_copy]
+        )
+        assert merged_alt["counts_sha256"] == alt_digest
+
+    # Dual shot requests in one copy and conflicting legacy circuits plans are flagged.
+    dual = base_copy | {"requested_shots": 1800, "shots": 10}
+    (merged_dual,) = script._distinct_attempts(
+        [dual, base_copy] if edited_first else [base_copy, dual]
+    )
+    assert "contradictory_attempt" in merged_dual["ineligible_reasons"]
+
+    legacy_full = {
+        "attempt_id": AID,
+        "status": "collected",
+        "circuits": [{"name": "a"}, {"name": "b"}],
+    }
+    legacy_short = {"attempt_id": AID, "status": "collected", "circuits": [{"name": "a"}]}
+    (merged_leg,) = script._distinct_attempts(
+        [legacy_short, legacy_full] if edited_first else [legacy_full, legacy_short]
+    )
+    assert "contradictory_attempt" in merged_leg["ineligible_reasons"]
+    (merged_mix,) = script._distinct_attempts(
+        [legacy_short, original] if edited_first else [original, legacy_short]
+    )
+    assert "contradictory_attempt" in merged_mix["ineligible_reasons"]

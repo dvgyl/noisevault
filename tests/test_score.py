@@ -2052,3 +2052,70 @@ def test_a_nested_split_of_a_training_selection_with_mutated_root_withholds_test
     assert score(fit, held_child).training_overlap is None
     assert score(fit, second).training_overlap is None
     assert score(fit, second.select(["readout"])).training_overlap is None
+
+
+def test_a_fit_with_a_one_digit_changed_root_still_withholds_tests_on_its_original_suite(
+    tmp_path: Path,
+) -> None:
+    from typer.testing import CliRunner
+
+    from noisevault.cli import app
+    from noisevault.events import score_wide
+
+    root = load_counts(SUITE_EXAMPLE)
+    kingston = nv.load(KINGSTON)
+    good = kingston.compare(root.select(TRAIN)).fitted_profile()
+    data = good.to_dict()
+    h = data["unmodeled_error"]["fit"]["root_counts"]
+    data["unmodeled_error"]["fit"]["root_counts"] = h[:-1] + ("0" if h[-1] != "0" else "1")
+    bad = Profile.from_dict(data)
+
+    # Full suite, named training circuits, Forecast.select, and file selection all withhold tests.
+    whole = score(bad, root)
+    assert whole.training_overlap == "reused"
+    assert whole.p_value is None and whole.excess_noise_95 is None
+    assert paired(whole, score(kingston, root)).log.p_value is None
+
+    named = score(bad, root, circuits=TRAIN)
+    assert named.training_overlap == "reused" and named.p_value is None
+    selected_fc = whole.select(TRAIN)
+    assert selected_fc.training_overlap == "reused" and selected_fc.p_value is None
+    assert score(bad, root.select(TRAIN)).training_overlap == "reused"
+
+    # Wide scorer and CLI also withhold tests.
+    wide = score_wide(
+        {"fit": bad, "base": kingston}, root, circuits=["readout"], samples=2000, seed=0
+    )
+    fit_model = next(m for m in wide.models if m.name == "fit")
+    assert fit_model.training_overlap == "reused"
+    assert fit_model.rate_p == () and fit_model.events_margin is None
+    assert wide.tests[0].bit.reason == "training_reuse" and wide.tests[0].bit.p_value is None
+
+    prof_path = tmp_path / "bad.profile.json"
+    base_path = tmp_path / "base.profile.json"
+    counts_path = tmp_path / "root.counts.json"
+    prof_path.write_text(bad.to_json(), encoding="utf-8")
+    base_path.write_text(kingston.to_json(), encoding="utf-8")
+    root.save(counts_path)
+    res = CliRunner().invoke(
+        app, ["score", str(prof_path), str(base_path), str(counts_path), "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    (cli_pair,) = payload["paired"]
+    assert cli_pair["reason"] == "training_reuse" and cli_pair["log"]["p_value"] is None
+
+    # Disjoint held-out circuits still keep their test.
+    held = score(bad, root, circuits=HELD_FAR)
+    assert held.training_overlap is None and held.p_value is not None
+
+    # A lineage-bearing fit whose overlap is unknown uses a neutral warning, not "no lineage".
+    copy_data = root.to_dict()
+    copy_data["execution"]["options"]["note"] = "copied"
+    copy_counts = MeasuredCounts.model_validate(copy_data)
+    unknown = score(good, copy_counts)
+    assert unknown.training_overlap == "unknown"
+    text = " ".join(unknown.summary().split())
+    assert "records no lineage" not in text
+    assert "does not resolve whether they share shots" in text
+    assert "not an independent validation" in text

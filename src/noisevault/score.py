@@ -262,7 +262,7 @@ class Forecast:
             top = max(self.circuits, key=lambda c: (c.ruled_out, c.excess))
             lines.append(f"largest excess {top.name} ({_number(top.excess)})")
         lines += _left_out_lines(self.left_out, min(width, _WIDTH))
-        note = overlap_note(self.training_overlap)
+        note = overlap_note(self.training_overlap, has_lineage=_fit_has_lineage(self.profile))
         if note is not None:
             lines += ["", *_wrap(f"note: {note}", min(width, _WIDTH), "  ")]
         return "\n".join(lines)
@@ -513,8 +513,9 @@ def training_overlap(
         if root == fit.counts or linked_to_fit:
             contradicts = _fit_contradicts(fit, counts, lineage)
             return "reused" if shares_program or reuses_name or contradicts else None
-        if (shares_program or reuses_name) and any(
-            _matches_fitted_histogram(fit, c) for c in chosen
+        if (shares_program or reuses_name) and (
+            _reproduces_fitted_selection(fit, counts)
+            or any(_matches_fitted_histogram(fit, c) for c in chosen)
         ):
             return "reused"
         same_run = fit.calibration == counts.profile.fingerprint
@@ -532,6 +533,8 @@ def training_overlap(
             and fit.calibration == counts.profile.fingerprint
             and profile.device.name == counts.backend
         )
+        if (shares_program or reuses_name) and _reproduces_fitted_selection(fit, counts):
+            return "reused"
         if (has_lineage or counts.sha256 in fit_digests) and (shares_program or reuses_name):
             matches_histogram = any(_matches_fitted_histogram(fit, c) for c in chosen)
             if same_run or linked_to_fit or matches_histogram:
@@ -715,7 +718,43 @@ def _complements_the_fit(fit: CountsFit, circuit: MeasuredCircuit, fraction: flo
     return True
 
 
-def overlap_note(overlap: TrainingOverlap | None) -> str | None:
+def _reproduces_fitted_selection(fit: CountsFit, counts: MeasuredCounts) -> bool:
+    """True when selecting ``fit.fit_circuits`` from ``counts`` reproduces ``fit.counts``."""
+    if not fit.fit_circuits or (has_lineage_record(counts) and counts_lineage(counts) is None):
+        return False
+    known = {c.name for c in counts.circuits}
+    if not all(name in known for name in fit.fit_circuits):
+        return False
+    try:
+        return counts.select(fit.fit_circuits).sha256 == fit.counts
+    except CountsError:
+        return False
+
+
+def _fit_has_lineage(profile: Profile | None) -> bool:
+    """True when ``profile`` records any optional fit lineage field."""
+    fit = (
+        None if profile is None or profile.unmodeled_error is None else profile.unmodeled_error.fit
+    )
+    if fit is None:
+        return False
+    return any(
+        v is not None
+        for v in (
+            fit.root_counts,
+            fit.split_id,
+            fit.split_partition,
+            fit.split_counts,
+            fit.split_other_counts,
+            fit.fit_circuits,
+            fit.fit_programs,
+            fit.fit_shots,
+            fit.fit_counts_hashes,
+        )
+    )
+
+
+def overlap_note(overlap: TrainingOverlap | None, *, has_lineage: bool = False) -> str | None:
     """The note that a summary shows for a ``training_overlap`` value, or None."""
     if overlap == "reused":
         return (
@@ -723,6 +762,11 @@ def overlap_note(overlap: TrainingOverlap | None) -> str | None:
             " improvement only, with no test"
         )
     if overlap == "unknown":
+        if has_lineage:
+            return (
+                "the lineage of the fit and these counts does not resolve whether they share"
+                " shots. The scores are not an independent validation"
+            )
         return (
             "the fit of the profile records no lineage, so an overlap of its fitted shots with"
             " these counts is unknown. The scores are not an independent validation"
@@ -890,7 +934,9 @@ class Ranking:
         lines += ["", *self._table(width)]
         lines += _left_out_lines(self.models[0][1].left_out, prose)
         for name, forecast in self.models:
-            note = overlap_note(forecast.training_overlap)
+            note = overlap_note(
+                forecast.training_overlap, has_lineage=_fit_has_lineage(forecast.profile)
+            )
             if note is not None:
                 lines += ["", *_wrap(f"note on {name}: {note}", prose, "  ")]
         best = self.models[0][0]

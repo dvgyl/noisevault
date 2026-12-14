@@ -490,14 +490,16 @@ def qualify_attempt(attempt: Mapping[str, Any]) -> Qualification:
     else:
         binding = "missing"
 
-    completion_raw = attempt.get("completion")
-    if isinstance(completion_raw, str) and completion_raw in _VALID_COMPLETIONS:
-        completion = cast(CompletionStatus, completion_raw)
+    parsed_status, invalid_status = _parse_attempt_status(attempt)
+    if parsed_status is not None:
+        completion = parsed_status
     else:
-        status_raw = str(attempt.get("status") or "").lower()
+        status_raw = str(attempt.get("status") or "").strip().lower()
         completion = "partial" if status_raw == "partial" else "failed"
 
     reasons: list[IneligibleReason] = []
+    if invalid_status:
+        _add(reasons, "unreconciled_attempt")
     raw_reasons = attempt.get("ineligible_reasons")
     if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, str | bytes):
         for item in raw_reasons:
@@ -753,14 +755,24 @@ def _planned_issues(
     return found
 
 
-def _attempt_status(attempt: Mapping[str, Any]) -> CompletionStatus | None:
-    """The most restrictive completion that an attempt records, or None when it records none."""
+def _parse_attempt_status(attempt: Mapping[str, Any]) -> tuple[CompletionStatus | None, bool]:
+    """The most restrictive completion that an attempt records, and whether a status is invalid."""
     found: list[CompletionStatus] = []
+    invalid = False
     for key in ("completion", "status"):
         raw = attempt.get(key)
+        if raw is None:
+            continue
         if isinstance(raw, str) and raw.strip().lower() in _ATTEMPT_STATUS:
             found.append(_ATTEMPT_STATUS[raw.strip().lower()])
-    return _worst(_COMPLETION_ORDER, *found) if found else None
+        else:
+            invalid = True
+    return (_worst(_COMPLETION_ORDER, *found) if found else None), invalid
+
+
+def _attempt_status(attempt: Mapping[str, Any]) -> CompletionStatus | None:
+    """The most restrictive completion that an attempt records, or None when it records none."""
+    return _parse_attempt_status(attempt)[0]
 
 
 def _attempt_bindings(attempt: Mapping[str, Any]) -> list[CalibrationBinding]:
@@ -791,22 +803,22 @@ def _reconcile_attempt(
     route: str,
 ) -> CompletionStatus:
     """Reconcile every field of an attempt record with the counts that it names."""
-    status = _attempt_status(attempt)
-    if status is None:
+    status, invalid_status = _parse_attempt_status(attempt)
+    if status is None or invalid_status:
         _add(reasons, "unreconciled_attempt")
-    else:
+    if status is not None:
         completion = _worst(_COMPLETION_ORDER, completion, status)
     failed = attempt.get("failed_circuits")
     if _is_list(failed) and failed:
         completion = _worst(_COMPLETION_ORDER, completion, "partial")
-    linked = attempt.get("counts_sha256")
-    if isinstance(linked, str) and linked:
-        lineage = counts_lineage(counts)
-        root = lineage["root_counts_sha256"] if lineage else lineage_root(counts)
-        known = {_hex_digest(counts.sha256)} | ({_hex_digest(root)} if root else set())
-        found = _hex_digest(linked)
-        if found is None or _HEX64.fullmatch(found) is None or found not in known:
-            _add(reasons, "contradictory_attempt")
+    lineage = counts_lineage(counts)
+    root = lineage["root_counts_sha256"] if lineage else lineage_root(counts)
+    known = {_hex_digest(counts.sha256)} | ({_hex_digest(root)} if root else set())
+    for key in ("counts_sha256", "run_counts", "counts"):
+        if key in attempt and attempt[key] is not None:
+            found = _hex_digest(attempt[key])
+            if found is None or _HEX64.fullmatch(found) is None or found not in known:
+                _add(reasons, "contradictory_attempt")
     mismatches = attempt.get("mapping_mismatches")
     if (
         (_is_list(mismatches) and mismatches)
@@ -885,6 +897,18 @@ def _capture_digests(options: Mapping[str, Any]) -> set[str]:
     return {digest for digest in found if digest is not None}
 
 
+def _stable_digests(options: Mapping[str, Any]) -> set[str]:
+    """The stable device digests of the pre-run capture that the counts record."""
+    found = {_hex_digest(options.get("stable_device_sha256"))}
+    capture = options.get("device_capture")
+    pre = capture.get("pre") if isinstance(capture, Mapping) else None
+    if isinstance(pre, Mapping):
+        found.add(_hex_digest(pre.get("device_sha256")))
+    return {
+        digest for digest in found if digest is not None and _HEX64.fullmatch(digest) is not None
+    }
+
+
 def _execution_conflicts(counts: MeasuredCounts, attempt: Mapping[str, Any], *, route: str) -> bool:
     options = counts.execution.options
     raw_device = attempt.get("device")
@@ -895,6 +919,12 @@ def _execution_conflicts(counts: MeasuredCounts, attempt: Mapping[str, Any], *, 
             _device_key(counts.backend),
         }:
             return True
+    raw_profile_id = attempt.get("profile_id")
+    if raw_profile_id is not None and (
+        not isinstance(raw_profile_id, str)
+        or _device_key(raw_profile_id) != _device_key(counts.profile.id)
+    ):
+        return True
     arn, recorded_arn = attempt.get("device_arn"), options.get("device")
     if arn is not None and recorded_arn is not None and arn != recorded_arn:
         return True
@@ -911,11 +941,19 @@ def _execution_conflicts(counts: MeasuredCounts, attempt: Mapping[str, Any], *, 
         if raw_digest is None:
             continue
         claimed = _hex_digest(raw_digest)
-        if claimed is None:
+        if claimed is None or _HEX64.fullmatch(claimed) is None:
             return True
         claimed_digests.add(claimed)
     if len(claimed_digests) > 1 or (claimed_digests and recorded and recorded != claimed_digests):
         return True
+    raw_stable = attempt.get("stable_device_sha256")
+    if raw_stable is not None:
+        claimed_stable = _hex_digest(raw_stable)
+        if claimed_stable is None or _HEX64.fullmatch(claimed_stable) is None:
+            return True
+        recorded_stable = _stable_digests(options)
+        if recorded_stable and recorded_stable != {claimed_stable}:
+            return True
     claimed_route = attempt.get("route")
     if claimed_route is not None and (
         not isinstance(claimed_route, str) or claimed_route.strip() != route
@@ -957,27 +995,43 @@ def series_conflict(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
 
 
 def _requests_conflict(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bool:
-    """True when the shot request of the attempt differs from a request that the counts record."""
-    claimed = attempt.get("requested_shots")
-    if claimed is None and _is_request(attempt.get("shots")):
-        claimed = attempt["shots"]
-    if claimed is None:
-        return False
+    """True when any shot request of the attempt differs from what the counts record."""
+    claims = [attempt[k] for k in ("requested_shots", "shots") if attempt.get(k) is not None]
+    if len(claims) > 1:
+        canonical = {json.dumps(c, sort_keys=True, default=str) for c in claims}
+        if len(canonical) > 1:
+            return True
     options = counts.execution.options
     matched = _match_entries(counts.circuits, options.get("entries")) or []
     by_name = {circuit.name: entry for circuit, entry in matched}
-    for circuit in counts.circuits:
-        if isinstance(claimed, Mapping):
-            if circuit.name not in claimed:
-                continue
-            want = claimed[circuit.name]
-        else:
-            want = claimed
-        if not _is_request(want):
+    for claimed in claims:
+        for circuit in counts.circuits:
+            if isinstance(claimed, Mapping):
+                if circuit.name not in claimed:
+                    continue
+                want = claimed[circuit.name]
+            else:
+                want = claimed
+            if not _is_request(want):
+                return True
+            recorded = _requested_shots(options, by_name.get(circuit.name), circuit.name)
+            if recorded is not None and recorded != want:
+                return True
+    total = attempt.get("total_requested_shots")
+    if total is not None:
+        if not _is_request(total):
             return True
-        recorded = _requested_shots(options, by_name.get(circuit.name), circuit.name)
-        if recorded is not None and recorded != want:
-            return True
+        recorded_list = [
+            _requested_shots(options, by_name.get(c.name), c.name) for c in counts.circuits
+        ]
+        if recorded_list and all(r is not None for r in recorded_list):
+            recorded_sum = sum(r for r in recorded_list if r is not None)
+            planned = _planned_items(attempt.get("planned_circuits"))
+            if planned is not None and len(planned) == len(counts.circuits):
+                if total != recorded_sum:
+                    return True
+            elif total < recorded_sum:
+                return True
     return False
 
 
@@ -996,11 +1050,9 @@ def publication_permitted(row: Mapping[str, Any]) -> bool:
         return True
     raw_counts = row.get("run_counts") or row.get("counts")
     hex_counts = _hex_digest(raw_counts)
-    canonical_counts = (
-        f"sha256:{hex_counts}"
-        if hex_counts is not None and _HEX64.fullmatch(hex_counts) is not None
-        else raw_counts
-    )
+    if hex_counts is None or _HEX64.fullmatch(hex_counts) is None:
+        return False
+    canonical_counts = f"sha256:{hex_counts}"
     return (
         row.get("scheduled_role") == "early"
         and row.get("route") == "ibm_open"

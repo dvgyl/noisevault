@@ -89,14 +89,19 @@ _IDENTITY_FIELDS = (
     "device",
     "replaces_date",
     "device_arn",
+    "profile_id",
     "profile_fingerprint",
     "raw_device_sha256",
     "pre_capture_sha256",
+    "stable_device_sha256",
     "route",
     "requested_shots",
     "shots",
+    "total_requested_shots",
 )
-_DIGEST_IDENTITY_FIELDS = frozenset({"manifest_sha256", "raw_device_sha256", "pre_capture_sha256"})
+_DIGEST_IDENTITY_FIELDS = frozenset(
+    {"manifest_sha256", "raw_device_sha256", "pre_capture_sha256", "stable_device_sha256"}
+)
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # Calibration flags that must agree between copies of one attempt record. A missing flag is false.
 _FLAG_FIELDS = ("calibration_fallback", "marked", "calibration_transition")
@@ -347,7 +352,9 @@ def row(
         "unresolved_shots": result.unresolved_shots,
         "counts": counts.sha256,
         "run_counts": counts.sha256,
-        "attempt_id": None if attempt is None else _safe_attempt_id(attempt),
+        "attempt_id": (
+            _safe_attempt_id(attempt) if attempt is not None else _unique_attempt_id(options)
+        ),
         "count_origin": qual.count_origin,
         "evidence_class": qual.evidence_class,
         "route": qual.route,
@@ -612,7 +619,7 @@ def build(
     sources = [*raw_attempts, *lineage]
     links = [_run_record(r, origin) for r, origin in zip(rows, origins, strict=True)]
     saved = [_with_digests(r) for r in early_rows]
-    _check_unresolved_restrictions(loaded, links, saved, sources)
+    _check_unresolved_restrictions(loaded, rows, links, saved, sources)
     reconciled = reconcile_publication([*links, *saved], sources)
     for r, found_row in zip(rows, reconciled, strict=False):
         if found_row.get("publication_permitted") is not None:
@@ -672,30 +679,87 @@ def _counts_links(sha: str, root: str, counts: MeasuredCounts) -> list[dict[str,
     return links
 
 
+def _device_norm(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _subset_conflicts_with_run(counts: MeasuredCounts, target: Mapping[str, Any]) -> bool:
+    """True when ``counts`` disagree with a matched acquired/saved row on device, calibration,
+    or run time."""
+    target_device = _device_norm(target.get("device"))
+    if target_device is not None and target_device not in {
+        _device_norm(counts.profile.id),
+        _device_norm(counts.backend),
+    }:
+        return True
+    cal = target.get("calibration")
+    target_fp = cal.get("fingerprint") if isinstance(cal, Mapping) else None
+    if target_fp is not None:
+        if _fingerprint_digest(target_fp) != _fingerprint_digest(counts.profile.fingerprint):
+            return True
+    target_run_at = target.get("run_at")
+    if isinstance(target_run_at, str) and target_run_at:
+        if target_run_at != iso_z(counts.run_at):
+            return True
+    else:
+        target_date = target.get("date")
+        if isinstance(target_date, str) and target_date:
+            if target_date != f"{counts.run_at:%Y-%m-%d}":
+                return True
+    return False
+
+
 def _check_unresolved_restrictions(
     loaded: Mapping[str, MeasuredCounts],
+    rows: Sequence[Mapping[str, Any]],
     links: Sequence[Mapping[str, Any]],
     saved: Sequence[Mapping[str, Any]],
     sources: Sequence[Mapping[str, Any]],
 ) -> None:
-    """Refuse to build a table when any restricted analytical subset fails to match a run."""
+    """Refuse to build a table when a restricted analytical subset fails to match an acquired
+    or saved run consistently."""
     records = [*links, *saved]
     if not records:
         return
+    all_rows = [*rows, *saved]
     groups = run_groups([*records, *sources])
     known_groups = set(groups[: len(records)])
     source_groups = groups[len(records) :]
+    acquisitions: dict[int, list[Mapping[str, Any]]] = {}
+    for index, record in enumerate(all_rows):
+        if record.get("run_counts") is not None or record.get("counts") is not None:
+            acquisitions.setdefault(groups[index], []).append(record)
     for sha in sorted(loaded):
         counts = loaded[sha]
         perm = counts.execution.options.get("publication_permitted")
         if not (is_analytical_subset(counts) and perm is not None and perm is not True):
             continue
-        matched = any(
-            group in known_groups
+        my_groups = {
+            group
             for group, src in zip(source_groups, sources, strict=True)
             if src.get("counts") == sha
-        )
-        if not matched:
+        }
+        if acquisitions:
+            matched_acqs = [acq for g in my_groups for acq in acquisitions.get(g, ())]
+            if not matched_acqs:
+                raise NoiseVaultError(
+                    f"restricted analytical subset {sha} holds a lineage that could not be"
+                    " reconciled with any acquired or saved run",
+                    hint="include its original counts, intermediate subset, or matching attempt_id"
+                    " before publishing",
+                )
+            for target in matched_acqs:
+                if _subset_conflicts_with_run(counts, target):
+                    target_id = target.get("run_counts") or target.get("counts")
+                    raise NoiseVaultError(
+                        f"restricted analytical subset {sha} conflicts with matched run"
+                        f" {target.get('device')} ({target_id})",
+                        hint="check root_counts_sha256, parent_counts_sha256, and attempt_id"
+                        " before publishing",
+                    )
+        elif my_groups.isdisjoint(known_groups):
             raise NoiseVaultError(
                 f"restricted analytical subset {sha} holds a lineage that could not be"
                 " reconciled with any run",
@@ -706,7 +770,15 @@ def _check_unresolved_restrictions(
 
 def _with_digests(r: Mapping[str, Any]) -> dict[str, Any]:
     """A copy of a saved row in which each counts digest has the form ``sha256:`` and 64
-    lowercase hex digits."""
+    lowercase hex digits. Raises NoiseVaultError if a key field is not a string."""
+    if not isinstance(r, Mapping):
+        raise NoiseVaultError(f"saved row must be a JSON object, not {type(r).__name__}")
+    for key in ("counts", "run_counts", "attempt_id", "device", "date", "run_at"):
+        val = r.get(key)
+        if val is not None and not isinstance(val, str):
+            raise NoiseVaultError(
+                f"saved row field {key!r} must be a string, not {type(val).__name__}"
+            )
     copy = dict(r)
     for key in ("counts", "run_counts"):
         digest = _digest(copy.get(key))
@@ -871,9 +943,11 @@ def _conflicts(counts: MeasuredCounts, root: str, attempt: Mapping[str, Any]) ->
     raw = attempt.get("ineligible_reasons")
     if isinstance(raw, list) and "contradictory_attempt" in raw:
         return True
-    claimed = _attempt_counts(attempt)
-    if claimed is not None and claimed not in {counts.sha256, root}:
-        return True
+    for field in ("counts_sha256", "run_counts", "counts"):
+        if field in attempt and attempt[field] is not None:
+            claimed = _digest(attempt[field])
+            if claimed is None or claimed not in {counts.sha256, root}:
+                return True
     recorded_id = options.get("attempt_id")
     attempt_id = attempt.get("attempt_id")
     if recorded_id is not None and attempt_id is not None and recorded_id != attempt_id:
@@ -1085,12 +1159,17 @@ def _distinct_attempts(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     for key in sorted(groups):
         group = sorted(groups[key], key=_canonical)
         base = dict(group[0])
-        statuses = [
-            _ATTEMPT_STATUS[str(item.get(field)).lower()]
-            for item in group
-            for field in ("completion", "status")
-            if str(item.get(field)).lower() in _ATTEMPT_STATUS
-        ]
+        statuses: list[str] = []
+        invalid_status = False
+        for item in group:
+            for field in ("completion", "status"):
+                raw = item.get(field)
+                if raw is None:
+                    continue
+                if isinstance(raw, str) and raw.strip().lower() in _ATTEMPT_STATUS:
+                    statuses.append(_ATTEMPT_STATUS[raw.strip().lower()])
+                else:
+                    invalid_status = True
         if statuses:
             worst = max(statuses, key=_COMPLETION_ORDER.index)
             base["completion"] = worst
@@ -1098,6 +1177,8 @@ def _distinct_attempts(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, 
                 base["status"] = worst
         if len(group) > 1:
             _merge_evidence(base, group)
+        if invalid_status:
+            _flag(base, "unreconciled_attempt")
         merged.append(base)
     return merged
 
@@ -1118,16 +1199,6 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
                     union.append(value)
         if union:
             base[key] = union
-    if any(
-        item.get(field) is not None
-        and (
-            not isinstance(item.get(field), str)
-            or item[field].strip().lower() not in _ATTEMPT_STATUS
-        )
-        for item in group
-        for field in ("completion", "status")
-    ):
-        _flag(base, "unreconciled_attempt")
     valid_counts: set[str] = set()
     for item in group:
         for field in ("counts_sha256", "run_counts", "counts"):
@@ -1168,11 +1239,10 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
     if None in captures or len(captures) > 1:
         _flag(base, "contradictory_attempt")
     shot_claims = {
-        _canonical(item["requested_shots"])
-        if item.get("requested_shots") is not None
-        else _canonical(item["shots"])
+        _canonical(item[k])
         for item in group
-        if item.get("requested_shots") is not None or item.get("shots") is not None
+        for k in ("requested_shots", "shots")
+        if item.get(k) is not None
     }
     if len(shot_claims) > 1:
         _flag(base, "contradictory_attempt")
@@ -1187,10 +1257,13 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
             base["series"] = with_series[0]
     _merge_plans(base, group)
     if base.get("counts_sha256") is None:
-        for item in group:
-            if item.get("counts_sha256") is not None:
-                base["counts_sha256"] = item["counts_sha256"]
-                break
+        if valid_counts:
+            base["counts_sha256"] = sorted(valid_counts)[0]
+        else:
+            for item in group:
+                if item.get("counts_sha256") is not None:
+                    base["counts_sha256"] = item["counts_sha256"]
+                    break
     role, _ = _resolve_role(*(item.get("scheduled_role") for item in group))
     if any(item.get("scheduled_role") is not None for item in group):
         base["scheduled_role"] = role
@@ -1241,17 +1314,35 @@ def _plan_entries(raw: Any) -> list[tuple[str, str | None]] | None:
 
 
 def _merge_plans(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) -> None:
-    """Check and merge ``planned_circuits`` across copies of one attempt.
+    """Check and merge ``planned_circuits`` and legacy ``circuits`` plans across copies.
 
-    Two copies whose ordered circuit names or program hashes disagree, or any copy with a
-    malformed plan entry, mark ``base`` contradictory. A copy without a plan never removes
-    another copy's plan, and hashes are merged per circuit position so no recorded hash is lost.
+    Two copies whose ordered modern circuit names or program hashes disagree, any copy with a
+    malformed plan entry, or any legacy ``circuits`` list that disagrees on the planned circuit
+    multiset marks ``base`` contradictory. A copy without any plan never removes another copy's
+    plan, and modern hashes are merged per circuit position so no recorded hash is lost.
     """
     with_plan = [
         item["planned_circuits"] for item in group if item.get("planned_circuits") is not None
     ]
+    legacy_copies = [
+        item
+        for item in group
+        if item.get("planned_circuits") is None and item.get("circuits") is not None
+    ]
+    legacy_parsed = [_legacy_planned(item) for item in legacy_copies]
+    if any(names is None for names in legacy_parsed):
+        _flag(base, "contradictory_attempt")
+    valid_legacy = [names for names in legacy_parsed if names is not None]
+
     if not with_plan:
+        if not legacy_copies:
+            return
+        if len({tuple(sorted(names)) for names in valid_legacy}) > 1:
+            _flag(base, "contradictory_attempt")
+        if base.get("circuits") is None:
+            base["circuits"] = legacy_copies[0]["circuits"]
         return
+
     parsed = [_plan_entries(raw) for raw in with_plan]
     if any(entries is None for entries in parsed):
         _flag(base, "contradictory_attempt")
@@ -1264,6 +1355,9 @@ def _merge_plans(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) -> No
         _flag(base, "contradictory_attempt")
         base["planned_circuits"] = with_plan[0]
         return
+    modern_sorted = tuple(sorted(name for name, _ in valid[0]))
+    if any(tuple(sorted(names)) != modern_sorted for names in valid_legacy):
+        _flag(base, "contradictory_attempt")
     merged_plan: list[dict[str, Any]] = []
     for pos, (name, _) in enumerate(valid[0]):
         hashes = sorted({entries[pos][1] for entries in valid if entries[pos][1] is not None})
@@ -1626,13 +1720,22 @@ def _rounded(value: float | None) -> float | None:
     return None if value is None else float(f"{value:.6g}")
 
 
+def _safe_key_part(value: Any) -> Any:
+    return value if isinstance(value, str | int | float | bool | type(None)) else _canonical(value)
+
+
 def _row_key(r: Mapping[str, Any]) -> tuple[Any, ...]:
     """The key of the run of a row: its counts digest in one form, its attempt id, or its
     device, date and run time."""
     digest = r.get("run_counts") or r.get("counts") or r.get("attempt_id")
     if digest:
-        return ("id", _digest(digest) or digest)
-    return ("meta", r.get("device"), r.get("date"), r.get("run_at"))
+        return ("id", _digest(digest) or _safe_key_part(digest))
+    return (
+        "meta",
+        _safe_key_part(r.get("device")),
+        _safe_key_part(r.get("date")),
+        _safe_key_part(r.get("run_at")),
+    )
 
 
 def _dedupe_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:

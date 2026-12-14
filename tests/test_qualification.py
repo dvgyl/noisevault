@@ -1753,3 +1753,61 @@ def test_profile_fingerprint_and_historical_allowlist_normalize_case_and_prefix(
             "run_counts": spelling,
         }
         assert publication_permitted(row) is True, spelling
+
+    # Malformed non-string historical digests return False without raising TypeError.
+    for bad_val in (["x"], {"a": 1}, 123, "x"):
+        row = {
+            "scheduled_role": "early",
+            "route": "ibm_open",
+            "counts": bad_val,
+            "run_counts": bad_val,
+        }
+        assert publication_permitted(row) is False, bad_val
+
+
+def test_attempt_reconciliation_checks_alt_counts_padded_status_stable_digest_and_dual_shots() -> (
+    None
+):
+    stable = "d" * 64
+    counts = _garnet_program_set(
+        {
+            "shots": 200,
+            "stable_device_sha256": stable,
+            "device_capture": {"pre": {"sha256": "c" * 64, "device_sha256": stable}},
+        }
+    )
+    wrong = "0" * 64
+    # Alternate counts keys and malformed empty/dict counts_sha256 all contradict.
+    for bad_attempt in (
+        {"status": "collected", "run_counts": f"sha256:{wrong}"},
+        {"status": "collected", "counts": f"sha256:{wrong}"},
+        {"status": "collected", "counts_sha256": ""},
+        {"status": "collected", "counts_sha256": {}},
+    ):
+        qual = qualify_run(counts, factors_identified=True, attempt=bad_attempt)
+        assert "contradictory_attempt" in qual.ineligible_reasons, bad_attempt
+
+    # Padded partial/failed status and invalid status alongside complete completion block credit.
+    q_fail = qualify_run(counts, factors_identified=True, attempt={"status": " failed "})
+    assert q_fail.completion == "failed" and not q_fail.interval_eligible
+    q_part = qualify_run(
+        counts, factors_identified=True, attempt={"status": "collected", "completion": " partial "}
+    )
+    assert q_part.completion == "partial" and not q_part.interval_eligible
+    q_unk = qualify_run(
+        counts,
+        factors_identified=True,
+        attempt={"completion": "complete", "status": "unrecognized"},
+    )
+    assert "unreconciled_attempt" in q_unk.ineligible_reasons and not q_unk.interval_eligible
+
+    # Stable digest, profile_id, total_requested_shots, and conflicting requested_shots+shots.
+    assert not attempt_contradicts(counts, {"stable_device_sha256": stable.upper()})
+    for bad in (
+        {"stable_device_sha256": wrong},
+        {"stable_device_sha256": stable[:-1]},
+        {"profile_id": "ibm_fez"},
+        {"requested_shots": 200, "shots": 10},
+        {"total_requested_shots": 10},
+    ):
+        assert attempt_contradicts(counts, bad), bad

@@ -66,6 +66,7 @@ from .score import (
     TrainingOverlap,
     _columns,
     _evidence_text,
+    _fit_has_lineage,
     _log,
     _number,
     overlap_note,
@@ -589,7 +590,7 @@ class EventScore:
             if shown:
                 text = f"largest differences, forecast against measured: {shown}"
                 lines += ["  " + part for part in _wrap(text, prose - 2, "  ")]
-            note = overlap_note(m.training_overlap)
+            note = overlap_note(m.training_overlap, has_lineage=_fit_has_lineage(m.profile))
             if note is not None:
                 lines += ["  " + part for part in _wrap(f"note: {note}", prose - 2, "  ")]
         for test in self.tests:
