@@ -687,16 +687,24 @@ def _states_reconstruction(block: Any) -> bool:
 
 
 def _planned_items(raw: Any) -> list[tuple[str, str | None]] | None:
-    """Names and program hashes of a planned-circuit list, or None for a malformed list."""
+    """Names and lowercase 64-hex program hashes of a planned-circuit list, or None if malformed."""
     if not _is_list(raw):
         return None
     items: list[tuple[str, str | None]] = []
     for item in raw:
-        if isinstance(item, str):
+        if isinstance(item, str) and item:
             items.append((item, None))
-        elif isinstance(item, Mapping) and isinstance(item.get("name"), str):
-            digest = item.get("program_hash")
-            items.append((item["name"], digest if isinstance(digest, str) else None))
+        elif isinstance(item, Mapping) and isinstance(item.get("name"), str) and item["name"]:
+            if "program_hash" in item and item["program_hash"] is not None:
+                raw_digest = item["program_hash"]
+                if not isinstance(raw_digest, str):
+                    return None
+                hex_digest = _hex_digest(raw_digest)
+                if hex_digest is None or _HEX64.fullmatch(hex_digest) is None:
+                    return None
+                items.append((item["name"], hex_digest))
+            else:
+                items.append((item["name"], None))
         else:
             return None
     return items
@@ -736,7 +744,11 @@ def _planned_issues(
             _add(found, "unexpected_circuit")
         for name, digest in items:
             circuit = by_name.get(name)
-            if circuit is not None and digest is not None and digest != program_hash(circuit):
+            if (
+                circuit is not None
+                and digest is not None
+                and digest != _hex_digest(program_hash(circuit))
+            ):
                 _add(found, "unexpected_circuit")
     return found
 
@@ -803,9 +815,20 @@ def _reconcile_attempt(
     ):
         _add(reasons, "missing_executed_mapping")
     options = counts.execution.options
-    for key in ("attempt_id", "manifest_sha256", "slot_id", "scheduled_role"):
+    for key in ("attempt_id", "slot_id", "scheduled_role"):
         mine, theirs = options.get(key), attempt.get(key)
         if mine is not None and theirs is not None and mine != theirs:
+            _add(reasons, "contradictory_attempt")
+    mine_m, theirs_m = options.get("manifest_sha256"), attempt.get("manifest_sha256")
+    if mine_m is not None and theirs_m is not None:
+        h_mine, h_theirs = _hex_digest(mine_m), _hex_digest(theirs_m)
+        if (
+            h_mine is None
+            or h_theirs is None
+            or _HEX64.fullmatch(h_mine) is None
+            or _HEX64.fullmatch(h_theirs) is None
+            or h_mine != h_theirs
+        ):
             _add(reasons, "contradictory_attempt")
     if _execution_conflicts(counts, attempt, route=route):
         _add(reasons, "contradictory_attempt")

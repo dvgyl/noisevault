@@ -1122,7 +1122,6 @@ def _edited_lineage(counts: MeasuredCounts, **changes: object) -> MeasuredCounts
         {"fraction": "0.5"},
         {"algorithm": ""},
         {"algorithm": None},
-        {"parent_counts_sha256": "sha256:short"},
         {"split_id": "sha256:" + "0" * 64},
         {"partition": []},
         {"partition": "third"},
@@ -1144,6 +1143,7 @@ def test_a_selection_of_a_half_with_invalid_split_parameters_records_no_split(
 @pytest.mark.parametrize(
     "changes",
     [
+        {"split_parent_sha256": "sha256:short"},
         {"split_counts_sha256": "sha256:short"},
         {"split_other_partition_sha256": None},
         {"split_seed": 4},
@@ -1230,3 +1230,23 @@ def test_a_damaged_lineage_record_is_an_analytical_subset_and_cannot_derive_or_c
             damaged.select(["readout"])
         with pytest.raises(CountsError, match="damaged lineage"):
             damaged.split(0.5, seed=1)
+
+    # Malformed root or parent digests, conflicting first-level split root, and JSON null lineage
+    # all count as damaged analytical subsets and refuse further selection or splitting.
+    null_data = first.to_dict()
+    null_data["execution"]["options"]["lineage"] = None
+    bad_cases = [
+        _edited_lineage(first, root_counts_sha256=whole.sha256[:-1]),
+        _edited_lineage(first, root_counts_sha256="x"),
+        _edited_lineage(first, root_counts_sha256=""),
+        _edited_lineage(first, root_counts_sha256=whole.sha256.upper()),
+        _edited_lineage(first, root_counts_sha256="sha256:" + "0" * 64),
+        _edited_lineage(first, parent_counts_sha256="sha256:short"),
+        MeasuredCounts.model_validate(null_data),
+    ]
+    for bad in bad_cases:
+        assert counts_lineage(bad) is None and is_analytical_subset(bad)
+        with pytest.raises(CountsError, match="damaged lineage"):
+            bad.select(["readout"])
+        with pytest.raises(CountsError, match="damaged lineage"):
+            bad.split(0.5, seed=1)

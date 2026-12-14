@@ -1400,3 +1400,169 @@ def test_merged_copies_with_conflicting_program_hashes_or_missing_plan_lose_coun
     (row_upper,) = built_upper["rows"]
     assert _summary(built_upper) == (1, 1)
     assert row_upper["interval_eligible"] is True and row_upper["ineligible_reasons"] == []
+
+    # Pre-counts reasons like fit_not_run or no_counts never erase a plan conflict.
+    for prior in ("fit_not_run", "no_counts"):
+        x = dict(a, ineligible_reasons=[prior])
+        y = dict(b, ineligible_reasons=[prior])
+        for pair in ([x, y], [y, x]):
+            built_prior = table_script.build(folder, attempts=pair)
+            (row_prior,) = built_prior["rows"]
+            assert _summary(built_prior) == (1, 0)
+            assert row_prior["interval_eligible"] is False
+            assert "contradictory_attempt" in row_prior["ineligible_reasons"]
+
+    # Partial plans with gaps merge per position so a wrong hash in a sparser copy blocks Count 2.
+    gap_copy = deepcopy(a)
+    del gap_copy["planned_circuits"][0]["program_hash"]
+    wrong_copy = deepcopy(a)
+    wrong_copy["planned_circuits"][0]["program_hash"] = a["planned_circuits"][1]["program_hash"]
+    for idx in (1, 2):
+        del wrong_copy["planned_circuits"][idx]["program_hash"]
+    for pair in ([gap_copy, wrong_copy], [wrong_copy, gap_copy]):
+        built_partial = table_script.build(folder, attempts=pair)
+        (row_partial,) = built_partial["rows"]
+        assert _summary(built_partial) == (1, 0)
+        assert row_partial["interval_eligible"] is False
+        assert "unexpected_circuit" in row_partial["ineligible_reasons"]
+
+    # A single copy with a malformed non-string program_hash loses interval credit.
+    bad_hash = deepcopy(a)
+    bad_hash["planned_circuits"][0]["program_hash"] = {}
+    built_bad = table_script.build(folder, attempts=[bad_hash])
+    (row_bad,) = built_bad["rows"]
+    assert _summary(built_bad) == (1, 0) and row_bad["interval_eligible"] is False
+
+    # Uppercase manifest_sha256 and program_hash (prefixed or bare hex) keep valid interval credit.
+    for variant in (
+        dict(a, manifest_sha256=a["manifest_sha256"].upper()),
+        deepcopy(a)
+        | {
+            "planned_circuits": [
+                {
+                    "name": a["planned_circuits"][0]["name"],
+                    "program_hash": "sha256:"
+                    + a["planned_circuits"][0]["program_hash"][7:].upper(),
+                },
+                *a["planned_circuits"][1:],
+            ]
+        },
+        deepcopy(a)
+        | {
+            "planned_circuits": [
+                {
+                    "name": a["planned_circuits"][0]["name"],
+                    "program_hash": a["planned_circuits"][0]["program_hash"][7:].upper(),
+                },
+                *a["planned_circuits"][1:],
+            ]
+        },
+    ):
+        built_case = table_script.build(folder, attempts=[variant])
+        (row_case,) = built_case["rows"]
+        assert _summary(built_case) == (1, 1)
+        assert row_case["interval_eligible"] is True and row_case["ineligible_reasons"] == []
+
+
+@pytest.mark.parametrize("damage", ["missing_root", "truncated_root", "conflicting_root"])
+@pytest.mark.parametrize("kind", ["one", "three", "split"])
+def test_missing_or_altered_root_digest_still_propagates_restriction_via_parent(
+    positive: Positive, tmp_path: Path, damage: str, kind: str
+) -> None:
+    root, _ = _early_garnet(positive, tmp_path / "root")
+    (saved,) = table_script.build(tmp_path / "root")["rows"]
+    saved = dict(saved, attempt_id=None)
+
+    def derive(source: MeasuredCounts) -> MeasuredCounts:
+        if kind == "one":
+            return source.select(["readout"])
+        if kind == "three":
+            return source.select([c.name for c in source.circuits[:3]])
+        return source.split(0.5, seed=3)[0]
+
+    def corrupt(subset: MeasuredCounts) -> MeasuredCounts:
+        data = subset.to_dict()
+        line = data["execution"]["options"]["lineage"]
+        if damage == "missing_root":
+            del line["root_counts_sha256"]
+        elif damage == "truncated_root":
+            line["root_counts_sha256"] = line["root_counts_sha256"][:-1]
+        else:
+            line["root_counts_sha256"] = "sha256:" + "0" * 64
+        return MeasuredCounts.model_validate(data)
+
+    # Against an anonymous saved early row, parent_counts_sha256 still hides the row.
+    part = corrupt(_changed(derive(root), publication_permitted=False))
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    part.save(alone / "part.counts.json")
+    (alone / "part.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    public = table_script.build(alone, early_rows=[saved])
+    assert _summary(public) == (0, 0)
+    assert public["rows"] == [] and "early_rows" not in public and not _shown(public)
+
+    # Beside an un-ID'd root run, the corrupted subset hides it too.
+    root_no_id = _changed(root, attempt_id=None)
+    part2 = corrupt(_changed(derive(root_no_id), publication_permitted=False))
+    beside = tmp_path / "beside"
+    beside.mkdir()
+    root_no_id.save(beside / "root.counts.json")
+    (beside / "root.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    part2.save(beside / "part.counts.json")
+    public2 = table_script.build(beside)
+    assert _summary(public2) == (0, 0) and public2["rows"] == [] and not _shown(public2)
+
+
+def test_null_lineage_stays_a_subset_and_unreconciled_damaged_restriction_refuses_to_publish(
+    positive: Positive, tmp_path: Path
+) -> None:
+    from noisevault.counts import is_analytical_subset
+    from noisevault.errors import NoiseVaultError
+
+    root, _ = _early_garnet(positive, tmp_path / "root")
+    (saved,) = table_script.build(tmp_path / "root")["rows"]
+    saved = dict(saved, attempt_id=None)
+
+    # A permitted split half with JSON null lineage stays an analytical subset (no new run).
+    half_data = _changed(root.split(0.5, seed=3)[0], attempt_id=None).to_dict()
+    half_data["execution"]["options"]["lineage"] = None
+    null_half = MeasuredCounts.model_validate(half_data)
+    assert is_analytical_subset(null_half) is True
+    only_null = tmp_path / "only_null"
+    only_null.mkdir()
+    null_half.save(only_null / "half.counts.json")
+    (only_null / "half.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    built = table_script.build(only_null)
+    assert _summary(built) == (0, 0) and built["rows"] == []
+
+    # A nested subset (sub2 -> sub1 -> root) with missing root still propagates through sub1.
+    sub1 = root.select([c.name for c in root.circuits[:3]])
+    sub2_data = _changed(
+        sub1.select(["readout"]), publication_permitted=False, attempt_id=None
+    ).to_dict()
+    del sub2_data["execution"]["options"]["lineage"]["root_counts_sha256"]
+    sub2 = MeasuredCounts.model_validate(sub2_data)
+    chain = tmp_path / "chain"
+    chain.mkdir()
+    sub1.save(chain / "sub1.counts.json")
+    sub2.save(chain / "sub2.counts.json")
+    (chain / "sub1.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    public_chain = table_script.build(chain, early_rows=[saved])
+    assert _summary(public_chain) == (0, 0) and "early_rows" not in public_chain
+
+    # Without sub1 (so sub2's damaged restriction cannot link to saved), build() refuses to publish.
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    sub2.save(broken / "sub2.counts.json")
+    (broken / "sub2.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    with pytest.raises(NoiseVaultError, match="damaged lineage"):
+        table_script.build(broken, early_rows=[saved])
+
+    # A restricted damaged file with zero valid links (lineage: null) also refuses to publish.
+    denied_null = _changed(null_half, publication_permitted=False)
+    broken_null = tmp_path / "broken_null"
+    broken_null.mkdir()
+    denied_null.save(broken_null / "null.counts.json")
+    (broken_null / "null.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    with pytest.raises(NoiseVaultError, match="damaged lineage"):
+        table_script.build(broken_null, early_rows=[saved])

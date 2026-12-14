@@ -1917,3 +1917,48 @@ def test_unhashable_op_and_overflow_fraction_withhold_tests_without_raising() ->
         ):
             found = score(fit, target)
             assert found.training_overlap == "reused" and found.p_value is None
+
+
+@pytest.mark.parametrize("fit_on", ["sub", "full"])
+@pytest.mark.parametrize(
+    "mode",
+    ["truncate", "flip_digit", "short_string", "empty", "uppercase", "null_lineage"],
+)
+def test_a_mutated_or_null_root_lineage_still_withholds_tests_on_training_shots(
+    fit_on: str, mode: str
+) -> None:
+    kingston = nv.load(KINGSTON)
+    first, second, fit_sub, fit_full = _split_fits()
+    fit = fit_sub if fit_on == "sub" else fit_full
+    root_sha = counts_lineage(first)["root_counts_sha256"]
+    other_last = "0" if root_sha[-1] != "0" else "1"
+
+    def mutate(counts: MeasuredCounts) -> MeasuredCounts:
+        data = counts.to_dict()
+        if mode == "null_lineage":
+            data["execution"]["options"]["lineage"] = None
+            return MeasuredCounts.model_validate(data)
+        line = data["execution"]["options"]["lineage"]
+        replacements = {
+            "truncate": root_sha[:-1],
+            "flip_digit": root_sha[:-1] + other_last,
+            "short_string": "x",
+            "empty": "",
+            "uppercase": root_sha.upper(),
+        }
+        line["root_counts_sha256"] = replacements[mode]
+        return MeasuredCounts.model_validate(data)
+
+    for original in (first, first.select(["readout"])):
+        edited = mutate(original)
+        found = score(fit, edited)
+        pair = paired(found, score(kingston, edited))
+        assert found.training_overlap == "reused"
+        assert found.p_value is None and found.excess_noise_95 is None
+        assert pair.log.p_value is None
+
+    # Disjoint held-out circuits and genuine opposite halves still keep their tests.
+    assert score(fit, mutate(first.select(HELD_FAR))).training_overlap is None
+    held = score(fit, second)
+    assert held.training_overlap is None and held.p_value is not None
+    assert score(fit, second.select(["readout"])).training_overlap is None

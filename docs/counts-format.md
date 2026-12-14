@@ -242,8 +242,10 @@ The original acquisition fields stay unchanged.
 - **`split_parent_sha256`, `split_fraction`, `split_seed`, and `split_algorithm`.** A selection of a split half only. They copy `parent_counts_sha256`, `fraction`, `seed`, and `algorithm` from that split, so a score can recompute the `split_id` at every selection depth. A selection records the split keys only when these parameters give the `split_id` of its parent, the `partition` is `first` or `second`, and both split digests are valid and different. Otherwise it records none of the split keys.
 - **`suite` and `circuit_roles`.** A part of a suite run only. `suite` is `true`, and `circuit_roles` gives the role of each kept circuit, such as `{"mirror": "test_far"}`. A part of a part keeps the roles of its parent. So `nv compare` refuses a selection of test circuits from a suite run, because a fit never uses a test circuit. A part of a `plan()` run has neither key.
 
-`is_analytical_subset(counts)` is true for a file with a lineage record, intact or damaged.
-The realism table never counts such a file as a new acquisition, a damaged lineage record is refused before further selection or fitting while keeping its root link for restrictions, and a hardware subset gets the reason `analytical_subset`.
+`is_analytical_subset(counts)` is true for any file that carries the `lineage` option, whether intact, damaged, or `null`.
+The realism table never counts such a file as a new acquisition, and a hardware subset gets the reason `analytical_subset`.
+A damaged lineage record (including a missing, malformed, or `null` field, or a first-level split whose root and parent differ) is refused before further selection, splitting, or fitting.
+For restrictions, the realism table follows every valid digest in the lineage (such as `root_counts_sha256` and `parent_counts_sha256`, across subset chains) and any unique `attempt_id`, and raises `NoiseVaultError` before writing results if a restricted damaged subset cannot be reconciled with a run.
 A fitted profile keeps the root, the split, and the two digests of the fitted split half in `split_counts` and `split_other_counts` (which must differ).
 It also keeps the name, program hash, shots, and histogram hash of each fitted circuit ([Profile format](profile-format.md#unmodeled-error)).
 `nv score` uses that record to detect a score on the training shots.
@@ -256,7 +258,8 @@ The other half of the fitted split keeps its test only when every check below pa
 4. No scored circuit with a fitted name or program has the same histogram as that fitted circuit.
 5. Each such circuit has a shot count consistent with a possible total that `split` could divide into the fitted shots and the scored shots. For example, a split at 0.5 of 4,000 shots gives 2,000 shots to each half, so a scored circuit with 1,000 shots fails this check, whereas an odd total such as 3,999 can divide into 2,000 and 1,999 shots.
 
-A missing, damaged, or invalid record, on the fit or on the scored counts, gives `"reused"` on every fitted program.
+On counts with a `lineage` key (intact, damaged, or `null`), a missing, damaged, or invalid split or lineage record, a split or lineage digest linked to the fit, or a copied fitted histogram gives `"reused"` on every fitted program.
+Unannotated counts without a `lineage` key that share the run time, calibration, and device of the fit give `"unknown"` when the evidence cannot establish reuse.
 Genuine disjoint selections of held-out circuits keep their test.
 
 The histogram check can withhold a genuine test.

@@ -788,9 +788,31 @@ def _flipped_partition_sha256(counts: MeasuredCounts) -> str:
     return counts.model_copy(update={"execution": execution}).sha256
 
 
+_LINEAGE_DIGEST_KEYS = (
+    "root_counts_sha256",
+    "parent_counts_sha256",
+    "split_parent_sha256",
+    "split_counts_sha256",
+    "split_other_partition_sha256",
+)
+
+
 def has_lineage_record(counts: MeasuredCounts) -> bool:
-    """True when ``counts`` carry a lineage field, intact or damaged."""
-    return counts.execution.options.get("lineage") is not None
+    """True when ``counts`` carry a lineage field, intact or damaged (including JSON null)."""
+    return "lineage" in counts.execution.options
+
+
+def lineage_digests(counts: MeasuredCounts) -> list[str]:
+    """Every valid ``sha256:`` digest recorded in a lineage field, even when damaged."""
+    raw = counts.execution.options.get("lineage")
+    if not isinstance(raw, Mapping):
+        return []
+    found: list[str] = []
+    for key in _LINEAGE_DIGEST_KEYS:
+        value = raw.get(key)
+        if is_sha256(value) and value not in found:
+            found.append(value)
+    return found
 
 
 def lineage_root(counts: MeasuredCounts) -> str | None:
@@ -812,7 +834,9 @@ def counts_lineage(counts: MeasuredCounts) -> dict[str, Any] | None:
     if not isinstance(op, str) or op not in _LINEAGE_OPS:
         return None
     root, parent = lineage.get("root_counts_sha256"), lineage.get("parent_counts_sha256")
-    if not (isinstance(root, str) and isinstance(parent, str)):
+    if not (is_sha256(root) and is_sha256(parent)):
+        return None
+    if op == "split" and "root_programs" not in lineage and root != parent:
         return None
     return json.loads(json.dumps(lineage))
 

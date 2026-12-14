@@ -45,9 +45,12 @@ sys.path.insert(0, str(ROOT / "src"))
 import noisevault as nv  # noqa: E402
 from noisevault.compare import NOTE, Comparison, FactorResult, NoEstimate  # noqa: E402
 from noisevault.counts import (  # noqa: E402
+    _LINEAGE_DIGEST_KEYS,
     MeasuredCounts,
     counts_lineage,
+    has_lineage_record,
     is_analytical_subset,
+    lineage_digests,
     lineage_root,
     load_counts,
     plan,
@@ -91,6 +94,7 @@ _IDENTITY_FIELDS = (
     "route",
     "requested_shots",
 )
+_DIGEST_IDENTITY_FIELDS = frozenset({"manifest_sha256", "raw_device_sha256"})
 # Calibration flags that must agree between copies of one attempt record. A missing flag is false.
 _FLAG_FIELDS = ("calibration_fallback", "marked", "calibration_transition")
 _ATTEMPT_STATUS = {
@@ -598,12 +602,14 @@ def build(
 
     # Every record of one run keeps the most restrictive permission of every copy and attempt,
     # so a saved early row never outlives a later restriction of the same run. Lineage records
-    # link the counts that ``select`` or ``split`` made to their root, with the permission and
-    # the unique attempt id that each counts file records.
-    lineage = [_counts_link(sha, roots[sha], loaded[sha]) for sha in sorted(loaded)]
+    # link every subset to its root and parent digests, with the permission and unique attempt id.
+    lineage = [
+        link for sha in sorted(loaded) for link in _counts_links(sha, roots[sha], loaded[sha])
+    ]
     sources = [*raw_attempts, *lineage]
     links = [_run_record(r, origin) for r, origin in zip(rows, origins, strict=True)]
     saved = [_with_digests(r) for r in early_rows]
+    _check_damaged_restrictions(loaded, links, saved, sources)
     reconciled = reconcile_publication([*links, *saved], sources)
     for r, found_row in zip(rows, reconciled, strict=False):
         if found_row.get("publication_permitted") is not None:
@@ -626,20 +632,74 @@ def build(
     return table
 
 
-def _counts_link(sha: str, root: str, counts: MeasuredCounts) -> dict[str, Any]:
-    """The record that links one loaded counts file to its root counts.
+def _counts_links(sha: str, root: str, counts: MeasuredCounts) -> list[dict[str, Any]]:
+    """Every lineage link record of one loaded counts file, for reconciling restrictions.
 
-    It holds the publication permission and the unique attempt id that the counts record, so a
-    restriction in counts that ``select`` or ``split`` made also restricts its run.
+    Each record carries the publication permission and unique attempt id of ``counts`` and links
+    ``sha`` to ``root`` and to every valid digest recorded in the lineage (such as
+    ``parent_counts_sha256``), so a restriction still reaches its run across subset chains or
+    when ``root_counts_sha256`` is missing, truncated or altered. Raises NoiseVaultError when a
+    restricted file with a damaged lineage carries no valid link to any run.
     """
     options = counts.execution.options
-    link: dict[str, Any] = {"counts": sha, "run_counts": root}
-    if options.get("publication_permitted") is not None:
-        link["publication_permitted"] = options["publication_permitted"]
+    perm = options.get("publication_permitted")
     unique = _unique_attempt_id(options)
-    if unique is not None:
-        link["attempt_id"] = unique
-    return link
+    digests = list(lineage_digests(counts))
+    raw_lineage = options.get("lineage")
+    if isinstance(raw_lineage, Mapping):
+        for key in _LINEAGE_DIGEST_KEYS:
+            normalized = _digest(raw_lineage.get(key))
+            if normalized is not None and normalized not in digests:
+                digests.append(normalized)
+    damaged = has_lineage_record(counts) and counts_lineage(counts) is None
+    if damaged and perm is not None and perm is not True and not digests and unique is None:
+        raise NoiseVaultError(
+            f"restricted counts {sha} hold a damaged lineage with no valid run link",
+            hint="restore root_counts_sha256, parent_counts_sha256 or attempt_id before publishing",
+        )
+    targets = list(dict.fromkeys([root, *digests]))
+    links: list[dict[str, Any]] = []
+    for target in targets:
+        link: dict[str, Any] = {"counts": sha, "run_counts": target}
+        if perm is not None:
+            link["publication_permitted"] = perm
+        if unique is not None:
+            link["attempt_id"] = unique
+        links.append(link)
+    return links
+
+
+def _check_damaged_restrictions(
+    loaded: Mapping[str, MeasuredCounts],
+    links: Sequence[Mapping[str, Any]],
+    saved: Sequence[Mapping[str, Any]],
+    sources: Sequence[Mapping[str, Any]],
+) -> None:
+    """Refuse to build a table when a damaged restricted subset fails to match any run."""
+    records = [*links, *saved]
+    if not records:
+        return
+    groups = run_groups([*records, *sources])
+    known_groups = set(groups[: len(records)])
+    source_groups = groups[len(records) :]
+    for sha in sorted(loaded):
+        counts = loaded[sha]
+        perm = counts.execution.options.get("publication_permitted")
+        damaged = has_lineage_record(counts) and counts_lineage(counts) is None
+        if not (damaged and perm is not None and perm is not True):
+            continue
+        matched = any(
+            group in known_groups
+            for group, src in zip(source_groups, sources, strict=True)
+            if src.get("counts") == sha
+        )
+        if not matched:
+            raise NoiseVaultError(
+                f"restricted counts {sha} hold a damaged lineage that could not be reconciled"
+                " with any run",
+                hint="restore root_counts_sha256, parent_counts_sha256 or attempt_id before"
+                " publishing",
+            )
 
 
 def _with_digests(r: Mapping[str, Any]) -> dict[str, Any]:
@@ -820,8 +880,11 @@ def _conflicts(counts: MeasuredCounts, root: str, attempt: Mapping[str, Any]) ->
         mine, theirs = options.get(key), attempt.get(key)
         if mine is None or theirs is None:
             continue
-        if key == "manifest_sha256" and _digest(mine) is not None:
-            mine, theirs = _digest(mine), _digest(theirs)
+        if key == "manifest_sha256":
+            hm, ht = _digest(mine), _digest(theirs)
+            if hm is None or ht is None or hm != ht:
+                return True
+            continue
         if mine != theirs:
             return True
     return attempt_contradicts(counts, attempt)
@@ -975,6 +1038,17 @@ def _digest(value: Any) -> str | None:
     return None if found is None else f"sha256:{found.group(1)}"
 
 
+def _fingerprint_digest(value: Any) -> str | None:
+    """``nv:`` and 64 lowercase hex digits, or None when ``value`` is no profile fingerprint."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if not cleaned.startswith("nv:"):
+        return None
+    found = _SAFE_DIGEST.fullmatch(cleaned.removeprefix("nv:"))
+    return None if found is None else f"nv:{found.group(1)}"
+
+
 def _attempt_counts(attempt: Mapping[str, Any]) -> str | None:
     for key in ("counts_sha256", "run_counts", "counts"):
         found = _digest(attempt.get(key))
@@ -1035,10 +1109,32 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
     Copies that disagree on the counts or on an identity field mark ``base`` contradictory.
     The role becomes the most restrictive role of the copies.
     """
+    for key in ("mapping_mismatches", "failed_circuits", "ineligible_reasons"):
+        union: list[Any] = []
+        for item in group:
+            raw = item.get(key)
+            for value in raw if isinstance(raw, list) else ():
+                if value not in union:
+                    union.append(value)
+        if union:
+            base[key] = union
     if len({_attempt_counts(item) for item in group} - {None}) > 1:
         _flag(base, "contradictory_attempt")
     for key in _IDENTITY_FIELDS:
-        values = {_canonical(item[key]) for item in group if item.get(key) is not None}
+        if key in _DIGEST_IDENTITY_FIELDS:
+            values = {
+                _digest(item[key]) or _canonical(item[key])
+                for item in group
+                if item.get(key) is not None
+            }
+        elif key == "profile_fingerprint":
+            values = {
+                _fingerprint_digest(item[key]) or _canonical(item[key])
+                for item in group
+                if item.get(key) is not None
+            }
+        else:
+            values = {_canonical(item[key]) for item in group if item.get(key) is not None}
         if len(values) > 1:
             _flag(base, "contradictory_attempt")
     for key in _FLAG_FIELDS:
@@ -1066,15 +1162,6 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
     ]
     if bindings:
         base["calibration_binding"] = max(bindings, key=_BINDING_ORDER.index)
-    for key in ("mapping_mismatches", "failed_circuits", "ineligible_reasons"):
-        union: list[Any] = []
-        for item in group:
-            raw = item.get(key)
-            for value in raw if isinstance(raw, list) else ():
-                if value not in union:
-                    union.append(value)
-        if union:
-            base[key] = union
     for key in (*_FLAG_FIELDS, "mapping_mismatch"):
         if any(item.get(key) is True for item in group):
             base[key] = True
@@ -1098,11 +1185,12 @@ def _plan_entries(raw: Any) -> list[tuple[str, str | None]] | None:
             name = item.get("name")
             if not isinstance(name, str) or not name:
                 return None
-            raw_hash = item.get("program_hash")
-            if raw_hash is None:
-                prog = None
+            if "program_hash" in item and item["program_hash"] is not None:
+                prog = _digest(item["program_hash"])
+                if prog is None:
+                    return None
             else:
-                prog = _digest(raw_hash) or _canonical(raw_hash)
+                prog = None
             entries.append((name, prog))
         elif isinstance(item, str) and item:
             entries.append((item, None))
@@ -1112,11 +1200,11 @@ def _plan_entries(raw: Any) -> list[tuple[str, str | None]] | None:
 
 
 def _merge_plans(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) -> None:
-    """Check and keep ``planned_circuits`` across copies of one attempt.
+    """Check and merge ``planned_circuits`` across copies of one attempt.
 
-    Two copies whose ordered circuit names or program hashes disagree mark ``base`` contradictory.
-    A copy without a plan never removes another copy's plan, and a copy with program hashes wins
-    over a copy with names only.
+    Two copies whose ordered circuit names or program hashes disagree, or any copy with a
+    malformed plan entry, mark ``base`` contradictory. A copy without a plan never removes
+    another copy's plan, and hashes are merged per circuit position so no recorded hash is lost.
     """
     with_plan = [
         item["planned_circuits"] for item in group if item.get("planned_circuits") is not None
@@ -1126,26 +1214,25 @@ def _merge_plans(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) -> No
     parsed = [_plan_entries(raw) for raw in with_plan]
     if any(entries is None for entries in parsed):
         _flag(base, "contradictory_attempt")
-    else:
-        valid = [entries for entries in parsed if entries is not None]
-        names_set = {tuple(name for name, _ in entries) for entries in valid}
-        if len(names_set) > 1:
+        bad = next(raw for raw, entries in zip(with_plan, parsed, strict=True) if entries is None)
+        base["planned_circuits"] = bad
+        return
+    valid = [entries for entries in parsed if entries is not None]
+    names_set = {tuple(name for name, _ in entries) for entries in valid}
+    if len(names_set) > 1:
+        _flag(base, "contradictory_attempt")
+        base["planned_circuits"] = with_plan[0]
+        return
+    merged_plan: list[dict[str, Any]] = []
+    for pos, (name, _) in enumerate(valid[0]):
+        hashes = sorted({entries[pos][1] for entries in valid if entries[pos][1] is not None})
+        if len(hashes) > 1:
             _flag(base, "contradictory_attempt")
-        elif valid:
-            for pos in range(len(valid[0])):
-                hashes = {entries[pos][1] for entries in valid if entries[pos][1] is not None}
-                if len(hashes) > 1:
-                    _flag(base, "contradictory_attempt")
-                    break
-    # Keep the copy with the most program hashes so no restriction or hash check is lost.
-    best = max(
-        zip(with_plan, parsed, strict=True),
-        key=lambda pair: (
-            pair[1] is not None,
-            sum(prog is not None for _, prog in (pair[1] or ())),
-        ),
-    )[0]
-    base["planned_circuits"] = best
+        entry: dict[str, Any] = {"name": name}
+        if hashes:
+            entry["program_hash"] = hashes[0]
+        merged_plan.append(entry)
+    base["planned_circuits"] = merged_plan
 
 
 def _series_differ(group: Sequence[Mapping[str, Any]]) -> bool:

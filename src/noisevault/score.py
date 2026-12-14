@@ -26,6 +26,7 @@ from .counts import (
     counts_lineage,
     has_lineage_record,
     is_sha256,
+    lineage_digests,
     lineage_root,
     outcome_probabilities,
     program_hash,
@@ -477,14 +478,26 @@ def training_overlap(
     fitted_names = set(fit.fit_circuits or ())
     reuses_name = any(c.name in fitted_names for c in chosen)
     lineage = counts_lineage(counts)
-    damaged_lineage = has_lineage_record(counts) and lineage is None
+    has_lineage = has_lineage_record(counts)
+    damaged_lineage = has_lineage and lineage is None
     recorded_root = lineage_root(counts) if damaged_lineage else None
     root = (
         lineage["root_counts_sha256"] if lineage is not None else (recorded_root or counts.sha256)
     )
+    raw_lineage = counts.execution.options.get("lineage")
+    counts_digests = set(lineage_digests(counts))
+    raw_split_id = raw_lineage.get("split_id") if isinstance(raw_lineage, Mapping) else None
+    fit_digests = {
+        d for d in (fit.counts, fit.root_counts, fit.split_counts, fit.split_other_counts) if d
+    }
+    linked_to_fit = (
+        counts.sha256 in fit_digests
+        or not counts_digests.isdisjoint(fit_digests)
+        or (fit.split_id is not None and raw_split_id == fit.split_id)
+    )
     same_counts = fit.counts == counts.sha256
     if not same_counts and fit.root_counts is None:
-        if root == fit.counts:
+        if root == fit.counts or fit.counts in counts_digests:
             contradicts = _fit_contradicts(fit, counts, lineage)
             return "reused" if shares_program or reuses_name or contradicts else None
         same_run = fit.calibration == counts.profile.fingerprint
@@ -497,8 +510,9 @@ def training_overlap(
             and fit.calibration == counts.profile.fingerprint
             and profile.device.name == counts.backend
         )
-        if damaged_lineage and (shares_program or reuses_name):
-            if same_run or any(_matches_fitted_histogram(fit, c) for c in chosen):
+        if (has_lineage or counts.sha256 in fit_digests) and (shares_program or reuses_name):
+            matches_histogram = any(_matches_fitted_histogram(fit, c) for c in chosen)
+            if linked_to_fit or matches_histogram or (damaged_lineage and same_run):
                 return "reused"
         return (
             "unknown"

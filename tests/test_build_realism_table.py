@@ -2024,3 +2024,64 @@ def test_copies_with_different_program_hashes_or_missing_plan_keep_restrictions(
     pair2 = [reversed_plan, no_plan] if edited_first else [no_plan, reversed_plan]
     (merged2,) = script._distinct_attempts(pair2)
     assert merged2["planned_circuits"] == [p1, p0]
+
+    # Existing pre-counts reasons never erase a contradictory plan merge.
+    for prior in ("fit_not_run", "no_counts"):
+        x = original | {"ineligible_reasons": [prior]}
+        y = swapped | {"ineligible_reasons": [prior]}
+        pair_prior = [y, x] if edited_first else [x, y]
+        (merged_prior,) = script._distinct_attempts(pair_prior)
+        assert "contradictory_attempt" in merged_prior["ineligible_reasons"]
+        assert prior in merged_prior["ineligible_reasons"]
+
+    # Partial plans merge hashes per position so a wrong hash in a sparser copy is kept.
+    p2 = {"name": "c", "program_hash": "sha256:" + "2" * 64}
+    sparse_gap = {
+        "attempt_id": AID,
+        "status": "collected",
+        "planned_circuits": [p0, {"name": "b"}, p2],
+    }
+    wrong_hash = "sha256:" + "f" * 64
+    sparse_wrong = {
+        "attempt_id": AID,
+        "status": "collected",
+        "planned_circuits": ["a", {"name": "b", "program_hash": wrong_hash}, "c"],
+    }
+    pair3 = [sparse_wrong, sparse_gap] if edited_first else [sparse_gap, sparse_wrong]
+    (merged3,) = script._distinct_attempts(pair3)
+    assert merged3["planned_circuits"][1]["program_hash"] == wrong_hash
+    assert merged3["planned_circuits"][0]["program_hash"] == p0["program_hash"]
+    assert merged3["planned_circuits"][2]["program_hash"] == p2["program_hash"]
+
+    # Malformed program hashes mark the merged attempt contradictory and stay in the plan.
+    malformed = {
+        "attempt_id": AID,
+        "status": "collected",
+        "planned_circuits": [{"name": "a", "program_hash": {}}, p1],
+    }
+    pair4 = [malformed, original] if edited_first else [original, malformed]
+    (merged4,) = script._distinct_attempts(pair4)
+    assert "contradictory_attempt" in merged4["ineligible_reasons"]
+
+    # Uppercase manifest, profile fingerprint, and program digests agree without false conflicts.
+    fp = "nv:" + "a" * 64
+    upper_copy = {
+        "attempt_id": AID,
+        "status": "collected",
+        "manifest_sha256": MANIFEST[7:].upper(),
+        "profile_fingerprint": fp.upper(),
+        "planned_circuits": [
+            {"name": "a", "program_hash": p0["program_hash"].upper()},
+            {"name": "b", "program_hash": p1["program_hash"][7:].upper()},
+        ],
+    }
+    lower_copy = {
+        "attempt_id": AID,
+        "status": "collected",
+        "manifest_sha256": MANIFEST,
+        "profile_fingerprint": fp,
+        "planned_circuits": [p0, p1],
+    }
+    pair5 = [upper_copy, lower_copy] if edited_first else [lower_copy, upper_copy]
+    (merged5,) = script._distinct_attempts(pair5)
+    assert "ineligible_reasons" not in merged5
