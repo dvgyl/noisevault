@@ -25,6 +25,7 @@ from noisevault.qualification import (
     qualify_attempt,
     qualify_run,
     reconcile_publication,
+    run_groups,
     series_conflict,
     validate_class_b_probabilities,
 )
@@ -1981,3 +1982,28 @@ def test_single_copy_manifest_series_explicit_plan_total_and_modern_order() -> N
     )
     assert not q_rev.interval_eligible
     assert "contradictory_attempt" in q_rev.ineligible_reasons
+
+
+def test_run_groups_and_reconcile_publication_follow_linked_counts_sha256() -> None:
+    d_hist = next(iter(HISTORICAL_EARLY_IBM_COUNTS))
+    d_extra = "sha256:" + "4" * 64
+    acq = {
+        "run_counts": d_hist,
+        "scheduled_role": "early",
+        "route": "ibm_open",
+        "linked_counts_sha256": [d_extra],
+    }
+    deny = {"counts_sha256": d_extra, "publication_permitted": False}
+    groups = run_groups([acq, deny])
+    assert groups[0] == groups[1]
+    (rec,) = reconcile_publication([acq], [deny])
+    assert rec["publication_permitted"] is False
+    # linked_counts_sha256 never confers default historical permission on a stub or row.
+    stub_only = {
+        "counts": None,
+        "run_counts": None,
+        "scheduled_role": "early",
+        "route": "ibm_open",
+        "linked_counts_sha256": [d_hist],
+    }
+    assert publication_permitted(stub_only) is False

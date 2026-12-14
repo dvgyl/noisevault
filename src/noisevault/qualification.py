@@ -1289,6 +1289,12 @@ def _run_keys(record: Mapping[str, Any]) -> set[tuple[str, str]]:
         digest = _hex_digest(record.get(field))
         if digest is not None and _HEX64.fullmatch(digest) is not None:
             keys.add(("counts", digest))
+    linked_counts = record.get("linked_counts_sha256")
+    if _is_list(linked_counts):
+        for item in linked_counts:
+            digest = _hex_digest(item)
+            if digest is not None and _HEX64.fullmatch(digest) is not None:
+                keys.add(("counts", digest))
     attempt_id = record.get("attempt_id")
     if isinstance(attempt_id, str) and _UNIQUE_ATTEMPT_ID.fullmatch(attempt_id):
         keys.add(("attempt", attempt_id))

@@ -50,6 +50,7 @@ from noisevault.compare import NOTE, Comparison, FactorResult, NoEstimate  # noq
 from noisevault.counts import (  # noqa: E402
     _LINEAGE_DIGEST_KEYS,
     MeasuredCounts,
+    SplitParams,
     _flipped_partition_sha256,
     counts_lineage,
     has_lineage_record,
@@ -265,12 +266,25 @@ def row(
         and _canonical(recorded_role) != _canonical(attempt_role)
     ):
         contradictory = True
-    hardware_credit = counts.source != "simulated" and scheduled_role in _CREDIT_ROLES
+    row_source = counts.source
+    row_device_type = qual.device_type
+    if attempt is not None:
+        att_src = attempt.get("source")
+        att_dt = attempt.get("device_type")
+        if _contradictory_source_type(attempt):
+            contradictory = True
+        if counts.source == "simulated" and (att_src == "hardware" or att_dt == "qpu"):
+            row_source = "hardware"
+            row_device_type = "qpu"
+            contradictory = True
+        elif counts.source == "hardware" and (att_src == "simulated" or att_dt == "simulator"):
+            contradictory = True
+    hardware_credit = row_source != "simulated" and scheduled_role in _CREDIT_ROLES
     if hardware_credit and (attempt is None or not _has_physical_link(counts, attempt)):
         unreconciled = True
     if (
         hardware_credit
-        and qual.device_type == "qpu"
+        and row_device_type == "qpu"
         and qual.route.startswith("braket_")
         and not _series_locked(counts, attempt)
     ):
@@ -364,7 +378,7 @@ def row(
         "technology": device.technology,
         "date": f"{counts.run_at:%Y-%m-%d}",
         "run_at": iso_z(counts.run_at),
-        "source": counts.source,
+        "source": row_source,
         "simulated_with": simulated_with,
         "scheduled_role": scheduled_role,
         "replaces_date": replaces_date,
@@ -394,7 +408,7 @@ def row(
         "count_origin": qual.count_origin,
         "evidence_class": qual.evidence_class,
         "route": qual.route,
-        "device_type": qual.device_type,
+        "device_type": row_device_type,
         "calibration_binding": qual.calibration_binding,
         "completion": qual.completion,
         "split_valid": qual.split_valid,
@@ -406,10 +420,17 @@ def row(
     return built
 
 
-def attempt_row(attempt: Mapping[str, Any]) -> dict[str, Any]:
+def attempt_row(
+    attempt: Mapping[str, Any],
+    *,
+    extra_digests: Sequence[str] | set[str] | None = None,
+) -> dict[str, Any]:
     """Build a descriptive row for a scheduled date that produced no counts file.
 
     Stores structured ``ineligible_reasons`` only. Never stores raw task IDs or file paths.
+    Direct counts claims stay in ``counts_sha256`` (with ``counts`` and ``run_counts`` left
+    ``None`` so the row remains a ``no_counts`` stub), and any extra or restriction-only digests
+    stay in ``linked_counts_sha256``.
     """
     qual = qualify_attempt(attempt)
     raw_date = attempt.get("date")
@@ -431,8 +452,21 @@ def attempt_row(attempt: Mapping[str, Any]) -> dict[str, Any]:
             fields["ineligible_reasons"].append("contradictory_attempt")
     if scheduled_role == "unknown" and "unknown_cohort" not in fields["ineligible_reasons"]:
         fields["ineligible_reasons"].append("unknown_cohort")
+    explicit_reasons: set[str] = set()
+    raw_att_reasons = attempt.get("ineligible_reasons")
+    if isinstance(raw_att_reasons, list | tuple):
+        explicit_reasons.update(r for r in raw_att_reasons if isinstance(r, str))
+    single_att_reason = attempt.get("ineligible_reason")
+    if isinstance(single_att_reason, str):
+        explicit_reasons.add(single_att_reason)
+    status_omitted = (
+        attempt.get("status") is None
+        and attempt.get("completion") is None
+        and "incomplete_run" not in explicit_reasons
+    )
+    role_omitted = raw_role is None and "unknown_cohort" not in explicit_reasons
     permission = _resolve_permission(attempt.get("publication_permitted"))
-    built = {
+    built: dict[str, Any] = {
         "device": str(attempt.get("device") or "unknown"),
         "vendor": attempt.get("vendor"),
         "technology": str(attempt.get("technology") or "other"),
@@ -463,6 +497,24 @@ def attempt_row(attempt: Mapping[str, Any]) -> dict[str, Any]:
         "attempt_id": _safe_attempt_id(attempt),
         **fields,
     }
+    direct_digests, _ = _all_counts_claims(attempt)
+    extra_pool = set(_linked_counts_digests(attempt))
+    if extra_digests:
+        for item in extra_digests:
+            if (d := _digest(item)) is not None:
+                extra_pool.add(d)
+    if direct_digests:
+        primary_d = sorted(direct_digests)[0]
+        built["counts_sha256"] = primary_d
+        linked_out = sorted((direct_digests | extra_pool) - {primary_d})
+    else:
+        linked_out = sorted(extra_pool)
+    if linked_out:
+        built["linked_counts_sha256"] = linked_out
+    if status_omitted and built.get("completion") == "failed":
+        built["status_unspecified"] = True
+    if role_omitted and scheduled_role == "unknown":
+        built["scheduled_role_unspecified"] = True
     if permission is not None:
         built["publication_permitted"] = permission
     return built
@@ -514,24 +566,47 @@ def summary_counts(
     by_device: dict[str, list[Mapping[str, Any]]] = {}
     for r in all_rows:
         by_device.setdefault(str(r.get("device") or "unknown"), []).append(r)
+    qualified_main_by_device: dict[str, list[Mapping[str, Any]]] = {}
+    for r in qualified_main:
+        qualified_main_by_device.setdefault(str(r.get("device") or "unknown"), []).append(r)
 
     per_device: dict[str, dict[str, int]] = {}
     for device in sorted(by_device):
         group = by_device[device]
-        named_stub_digests = {
-            d
-            for r in group
-            if not _is_saved_acquisition(r) and _unique_attempt_id(r) is not None
-            for d in _all_counts_claims(r)[0]
-        }
-        anon_overlap = sum(
-            1
+        named_stub_uids_by_d: dict[str, set[str]] = {}
+        persisted_ambig_digests: set[str] = set()
+        unnamed_stub_counts: dict[str, int] = {}
+        for r in group:
+            if _is_saved_acquisition(r):
+                continue
+            uid = _unique_attempt_id(r)
+            if uid is not None:
+                for d in _all_counts_claims(r)[0]:
+                    named_stub_uids_by_d.setdefault(d, set()).add(uid)
+                if (rc := _digest(r.get("run_counts"))) is not None:
+                    persisted_ambig_digests.add(rc)
+            else:
+                for d in _all_counts_claims(r)[0]:
+                    unnamed_stub_counts[d] = unnamed_stub_counts.get(d, 0) + 1
+        overlapped_anons = [
+            r
             for r in group
             if _is_saved_acquisition(r)
             and _unique_attempt_id(r) is None
-            and (_digest(r.get("run_counts")) or _digest(r.get("counts"))) in named_stub_digests
-        )
-        qualified = [r for r in group if _is_qualified(r)]
+            and (d := _digest(r.get("run_counts")) or _digest(r.get("counts"))) is not None
+            and (
+                d in persisted_ambig_digests
+                or len(named_stub_uids_by_d.get(d, ())) >= 2
+                or (
+                    unnamed_stub_counts.get(d, 0) >= 2
+                    and isinstance(r.get("ineligible_reasons"), list | tuple)
+                    and "contradictory_attempt" in r["ineligible_reasons"]
+                )
+            )
+        ]
+        anon_overlap = len(overlapped_anons)
+        anon_spare_overlap = sum(1 for r in overlapped_anons if r.get("scheduled_role") == "spare")
+        qualified = qualified_main_by_device.get(device, [])
         per_device[device] = {
             "attempted": len(group) - anon_overlap,
             "acquired": sum(1 for r in group if _is_acquired(r)),
@@ -540,7 +615,8 @@ def summary_counts(
             "qualified": len(qualified),
             "two_sided": sum(1 for r in qualified if _interval_sides(r) == "two_sided"),
             "one_sided": sum(1 for r in qualified if _interval_sides(r) == "one_sided"),
-            "spare": sum(1 for r in group if r.get("scheduled_role") == "spare"),
+            "spare": sum(1 for r in group if r.get("scheduled_role") == "spare")
+            - anon_spare_overlap,
             "distinct_dates": len(_run_dates(group)),
             "distinct_runs": sum(1 for r in group if _is_acquired(r)),
         }
@@ -628,10 +704,11 @@ def build(
             )
     for s_row in saved:
         valid_c, has_inv = _all_counts_claims(s_row)
+        all_saved_digests = valid_c | set(_linked_counts_digests(s_row))
         uids = _saved_unique_ids(s_row)
         if not uids:
             continue
-        for d in valid_c:
+        for d in all_saved_digests:
             sub_obj = loaded.get(d)
             if sub_obj is not None and is_analytical_subset(sub_obj):
                 for uid in uids:
@@ -650,7 +727,8 @@ def build(
     for raw_att in raw_attempts:
         if (uid := _unique_attempt_id(raw_att)) is not None:
             valid_c, has_inv = _all_counts_claims(raw_att)
-            for d in valid_c:
+            all_raw_digests = valid_c | set(_linked_counts_digests(raw_att))
+            for d in all_raw_digests:
                 sub_obj = loaded.get(d)
                 if sub_obj is not None and is_analytical_subset(sub_obj):
                     _record_subset_identity(
@@ -666,18 +744,38 @@ def build(
                 ambiguous_ids.add(uid)
     ambiguous_ids |= {uid for uid, ds in digests_by_aid.items() if len(ds) > 1}
 
+    # Pre-compute actual saved claimant IDs by direct counts digest BEFORE selecting live
+    # attempts, so an anonymous original with one raw claim and a second saved stub claim stays
+    # anonymous and never assigns the raw claimant's ID or another claimant's permission.
+    saved_pre_stub_claimant_uids: dict[str, set[str]] = {}
+    saved_pre_acq_own_uids: dict[str, set[str]] = {}
+    for s_row in saved:
+        s_uid = _unique_attempt_id(s_row)
+        if s_uid is None:
+            continue
+        if _is_saved_acquisition(s_row):
+            if (sd := _digest(s_row.get("run_counts")) or _digest(s_row.get("counts"))) is not None:
+                saved_pre_acq_own_uids.setdefault(sd, set()).add(s_uid)
+        else:
+            for sd in _all_counts_claims(s_row)[0]:
+                saved_pre_stub_claimant_uids.setdefault(sd, set()).add(s_uid)
+
     linked, contradictory, unlinked, design_only = _link_attempts(
         all_attempts, originals, roots, extra_digests=attempt_digests
     )
     rows: list[dict[str, Any]] = []
-    # The attempt record of each row: the attempt of an attempt row, the first claim of a counts
-    # row, or None.
+    # The attempt record of each row: the attempt of an attempt row, the selected claim of a
+    # counts row, or None.
     origins: list[Mapping[str, Any] | None] = []
+    live_ambiguous_anon_digests: set[str] = set()
+    ambiguous_role_live: set[int] = set()
     for sha in sorted(originals):
         counts = originals[sha]
         found = linked.get(sha, [])
         options = counts.execution.options
         cnt_uid = _unique_attempt_id(options)
+        unnamed_claims: list[dict[str, Any]] = []
+        is_ambig_anon = False
         if cnt_uid is not None:
             own_claims = [item for item in found if _unique_attempt_id(item) == cnt_uid]
             unnamed_claims = [item for item in found if _unique_attempt_id(item) is None]
@@ -686,22 +784,36 @@ def build(
                 for item in found
                 if (u := _unique_attempt_id(item)) is not None and u != cnt_uid
             ]
-            if len(own_claims) == 1 and not unnamed_claims:
+            if len(own_claims) == 1:
                 attempt = own_claims[0]
             elif not own_claims and len(unnamed_claims) == 1:
                 attempt = unnamed_claims[0]
             else:
                 attempt = None
-            extra_claims = [item for item in found if item is not attempt]
+            extra_claims = [
+                item
+                for item in found
+                if item is not attempt and _unique_attempt_id(item) != cnt_uid
+            ]
         else:
             foreign_claims = []
-            attempt = found[0] if len(found) == 1 else None
-            extra_claims = list(found[1:])
+            raw_claim_uids = {u for item in found if (u := _unique_attempt_id(item)) is not None}
+            saved_claim_uids = saved_pre_stub_claimant_uids.get(
+                sha, set()
+            ) | saved_pre_acq_own_uids.get(sha, set())
+            is_ambig_anon = len(raw_claim_uids | saved_claim_uids) > 1 or len(found) > 1
+            if is_ambig_anon:
+                live_ambiguous_anon_digests.add(sha)
+                attempt = None
+                extra_claims = list(found)
+            else:
+                attempt = found[0] if len(found) == 1 else None
+                extra_claims = []
         raw_sources = [src for item in found for src in sources_by_merged.get(id(item), (item,))]
         # Each other attempt that claims these counts stays in the inventory as an attempt.
         for extra in extra_claims:
             _flag(extra, "contradictory_attempt")
-            rows.append(attempt_row(extra))
+            rows.append(attempt_row(extra, extra_digests=attempt_digests.get(id(extra))))
             origins.append(extra)
         role, role_conflict = _resolve_role(
             options.get("scheduled_role"),
@@ -719,18 +831,24 @@ def build(
         conflict = (
             sha in contradictory
             or len(found) > 1
+            or is_ambig_anon
             or bool(foreign_claims)
             or role_conflict
             or id_collision
             or (attempt is not None and _conflicts(counts, roots[sha], attempt))
         )
         result = _profile_for_copies(copies[sha], counts).compare(counts)
+        role_unknown_from_ambiguity = (
+            (len(found) > 1 or is_ambig_anon) and attempt is None
+        ) and options.get("scheduled_role") is not None
         effective_role: ScheduledRole = (
             "unknown"
-            if (len(found) > 1 and attempt is None)
+            if (len(found) > 1 and attempt is None and not is_ambig_anon)
             or (conflict and options.get("scheduled_role") is None)
             else role
         )
+        if is_ambig_anon and options.get("scheduled_role") is None:
+            role_unknown_from_ambiguity = True
         built = row(
             counts,
             result,
@@ -742,6 +860,44 @@ def build(
             contradictory=conflict,
             unreconciled=(attempt is None or sha in design_only) and counts.source != "simulated",
         )
+        # Reconcile source/device_type against every raw source claiming this original so a
+        # hardware claim never stays default-permitted under a simulated counts label.
+        if counts.source == "simulated" and any(
+            src.get("source") == "hardware" or src.get("device_type") == "qpu"
+            for src in raw_sources
+        ):
+            built["source"] = "hardware"
+            built["device_type"] = "qpu"
+            reasons_b = list(built.get("ineligible_reasons") or ())
+            if "contradictory_attempt" not in reasons_b:
+                reasons_b.append("contradictory_attempt")
+            built["ineligible_reasons"] = sorted(reasons_b)
+            built["interval_eligible"] = False
+        # For a named original, an unnamed claim on its exact digest could belong to the same
+        # submission, so apply its conservative restrictions onto the counts row without duplicating
+        # the named submission.
+        if cnt_uid is not None:
+            for extra_unnamed in unnamed_claims:
+                if extra_unnamed is attempt:
+                    continue
+                _apply_stub_restrictions(
+                    built,
+                    attempt_row(
+                        extra_unnamed, extra_digests=attempt_digests.get(id(extra_unnamed))
+                    ),
+                    origin=extra_unnamed,
+                    extra_digests=attempt_digests,
+                )
+        # Preserve any secondary digests from raw sources as restriction links on the live row.
+        live_extra_digests: set[str] = set()
+        for src in raw_sources:
+            live_extra_digests.update(_all_counts_claims(src)[0])
+            live_extra_digests.update(_linked_counts_digests(src))
+        live_extra_digests.discard(counts.sha256)
+        if live_extra_digests:
+            built["linked_counts_sha256"] = sorted(
+                set(_linked_counts_digests(built)) | live_extra_digests
+            )
         # Resolve permission and submission ID once across all raw source copies of every linked
         # attempt, never combining one copy's digest with another copy's positive permission or
         # transferring an ambiguous ID-only permission across colliding originals.
@@ -753,11 +909,11 @@ def build(
         )
         if cnt_uid is not None:
             built["attempt_id"] = cnt_uid
+        elif is_ambig_anon:
+            built["attempt_id"] = None
         elif len(linked_uids) == 1:
             built["attempt_id"] = linked_uids[0]
-        elif linked_uids:
-            built["attempt_id"] = linked_uids[0]
-        elif linked_sources:
+        elif not linked_uids and linked_sources:
             built["attempt_id"] = _safe_attempt_id(linked_sources[0])
         else:
             built["attempt_id"] = None
@@ -775,6 +931,8 @@ def build(
             built.pop("publication_permitted", None)
         else:
             built["publication_permitted"] = permission
+        if role_unknown_from_ambiguity and built.get("scheduled_role") == "unknown":
+            ambiguous_role_live.add(len(rows))
         rows.append(built)
         origins.append(attempt)
     attempt_only = [
@@ -786,7 +944,9 @@ def build(
         ),
         *unlinked,
     ]
-    rows.extend(attempt_row(item) for item in attempt_only)
+    rows.extend(
+        attempt_row(item, extra_digests=attempt_digests.get(id(item))) for item in attempt_only
+    )
     origins.extend(attempt_only)
 
     # Every record of one run keeps the most restrictive permission of every copy and attempt,
@@ -822,8 +982,10 @@ def build(
     # Preserve verified physical submission IDs onto retained saved acquisitions strictly separate
     # from restriction-only ``linked_attempt_ids`` (which come from the full connected restriction
     # group so later denials by any linked stub, selection, or raw claim match across reloads,
-    # while never promoting into ``attempt_id`` or authorizing publication). Also detect ambiguous
-    # anonymous acquisitions (>1 distinct claiming unique ID) BEFORE assigning ``attempt_id``.
+    # while never promoting into ``attempt_id`` or authorizing publication). Actual claimants
+    # (``claiming_uids``) stay strictly separate from restriction-only ``linked_attempt_ids``, and
+    # loaded subsets supply a physical ID only when ``_validate_subset_chain`` validates every
+    # ancestor, parent, split half, and original consistently.
     saved_own_uids_by_digest: dict[str, set[str]] = {}
     saved_linked_uids_by_digest: dict[str, set[str]] = {}
     for s_row in saved:
@@ -835,11 +997,12 @@ def build(
             saved_own_uids_by_digest.setdefault(d, set()).add(own_uid)
         for uid in _saved_unique_ids(s_row):
             saved_linked_uids_by_digest.setdefault(d, set()).add(uid)
-    stub_uids_by_digest: dict[str, set[str]] = {}
+    stub_claimant_uids_by_digest: dict[str, set[str]] = {}
     for stub in saved_stubs:
+        if (stub_uid := _unique_attempt_id(stub)) is None:
+            continue
         for d in _all_counts_claims(stub)[0]:
-            for uid in _saved_unique_ids(stub):
-                stub_uids_by_digest.setdefault(d, set()).add(uid)
+            stub_claimant_uids_by_digest.setdefault(d, set()).add(stub_uid)
     raw_uids_by_digest: dict[str, set[str]] = {}
     for raw_att in raw_attempts:
         if (uid := _unique_attempt_id(raw_att)) is None:
@@ -854,7 +1017,11 @@ def build(
             ) is not None:
                 if (luid := _unique_attempt_id(r_live)) is not None:
                     live_uids_by_digest.setdefault(ld, set()).add(luid)
-    ambiguous_anon_digests: set[str] = set()
+    subset_validations: dict[str, tuple[set[str], bool]] = {}
+    for s_sha, c_obj in loaded.items():
+        if is_analytical_subset(c_obj):
+            subset_validations[s_sha] = _validate_subset_chain(c_obj, roots, loaded, originals)
+    ambiguous_anon_digests: set[str] = set(live_ambiguous_anon_digests)
     for item, grp in zip(saved_acqs, saved_acq_groups, strict=True):
         d = _digest(item.get("run_counts")) or _digest(item.get("counts"))
         if d is None:
@@ -863,14 +1030,17 @@ def build(
         if (orig_obj := originals.get(d)) is not None:
             if (uid := _unique_attempt_id(orig_obj.execution.options)) is not None:
                 verified_uids.add(uid)
-        for c_obj in loaded.values():
+        for s_sha, c_obj in loaded.items():
             if not is_analytical_subset(c_obj):
                 continue
-            lin = counts_lineage(c_obj)
-            if lin is None or lin["root_counts_sha256"] != d:
+            uid = _unique_attempt_id(c_obj.execution.options)
+            if uid is None:
                 continue
-            if (uid := _unique_attempt_id(c_obj.execution.options)) is not None and not (
-                _subset_conflicts_with_run(c_obj, item, originals=originals)
+            resolved_roots, chain_valid = subset_validations[s_sha]
+            if (
+                chain_valid
+                and resolved_roots == {d}
+                and not _subset_conflicts_with_run(c_obj, item, originals=originals)
             ):
                 verified_uids.add(uid)
         for raw_att in raw_attempts:
@@ -881,8 +1051,7 @@ def build(
                 verified_uids.add(uid)
         claiming_uids = (
             set(verified_uids)
-            | set(saved_linked_uids_by_digest.get(d, ()))
-            | set(stub_uids_by_digest.get(d, ()))
+            | set(stub_claimant_uids_by_digest.get(d, ()))
             | set(raw_uids_by_digest.get(d, ()))
             | set(live_uids_by_digest.get(d, ()))
         )
@@ -899,7 +1068,11 @@ def build(
             item["attempt_id"] = None
         elif _unique_attempt_id(item) is None and len(verified_uids) == 1:
             item["attempt_id"] = next(iter(verified_uids))
-        restriction_uids = set(claiming_uids) | set(group_uids.get(grp, ()))
+        restriction_uids = (
+            set(claiming_uids)
+            | set(saved_linked_uids_by_digest.get(d, ()))
+            | set(group_uids.get(grp, ()))
+        )
         own_uid = _unique_attempt_id(item)
         extra_links = restriction_uids - ({own_uid} if own_uid is not None else set())
         if extra_links:
@@ -920,6 +1093,7 @@ def build(
         saved_stubs,
         extra_digests=attempt_digests,
         ambiguous_anon_digests=ambiguous_anon_digests,
+        ambiguous_role_live=ambiguous_role_live,
     )
     early_list = [*saved_acqs, *_unique_rows(remaining_stubs)]
     rows = sorted(
@@ -937,8 +1111,16 @@ def build(
     )
     early_list.sort(key=_sort_key)
     if not include_unpermitted:
-        rows = [r for r in rows if _is_permitted(r)]
-        early_list = [r for r in early_list if _is_permitted(r)]
+        private_acq_digests: set[str] = set()
+        for r in (*rows, *early_list):
+            if _is_saved_acquisition(r) and not _is_permitted(r):
+                for key in ("run_counts", "counts"):
+                    if (pd := _digest(r.get(key))) is not None:
+                        private_acq_digests.add(pd)
+        rows = [_scrub_private_digests(r, private_acq_digests) for r in rows if _is_permitted(r)]
+        early_list = [
+            _scrub_private_digests(r, private_acq_digests) for r in early_list if _is_permitted(r)
+        ]
     summary = summary_counts(rows, early_list)
     table: dict[str, Any] = {
         "realism_table": TABLE_FORMAT,
@@ -993,25 +1175,67 @@ def _selection_conflicts_with_parent(child: MeasuredCounts, parent: MeasuredCoun
     return False
 
 
-def _record_subset_identity(
-    uid: str,
+def _split_conflicts_with_parent(
+    child: MeasuredCounts,
+    parent: MeasuredCounts,
+    params: SplitParams,
+    partition: str,
+) -> bool:
+    """True when split half ``child`` disagrees with its immediate loaded ``parent`` on device,
+    calibration fingerprint, UTC run time, full circuit set, program hashes, split shot totals,
+    or per-outcome upper bounds."""
+    parent_devices = {_device_norm(parent.profile.id), _device_norm(parent.backend)} - {None}
+    child_devices = {_device_norm(child.profile.id), _device_norm(child.backend)} - {None}
+    if not parent_devices or not child_devices or parent_devices.isdisjoint(child_devices):
+        return True
+    if _fingerprint_digest(parent.profile.fingerprint) != _fingerprint_digest(
+        child.profile.fingerprint
+    ):
+        return True
+    if child.run_at.astimezone(UTC) != parent.run_at.astimezone(UTC):
+        return True
+    parent_by_name = {c.name: c for c in parent.circuits}
+    child_by_name = {c.name: c for c in child.circuits}
+    if set(child_by_name) != set(parent_by_name):
+        return True
+    for name, sub_c in child_by_name.items():
+        par_c = parent_by_name[name]
+        if program_hash(sub_c) != program_hash(par_c):
+            return True
+        taken = round(params.fraction * par_c.shots)
+        if not 0 < taken < par_c.shots:
+            return True
+        expected_shots = taken if partition == "first" else par_c.shots - taken
+        if sub_c.shots != expected_shots:
+            return True
+        if any(v > par_c.counts.get(k, 0) for k, v in sub_c.counts.items()):
+            return True
+    return False
+
+
+def _validate_subset_chain(
     c_obj: MeasuredCounts,
     roots: Mapping[str, str],
     loaded: Mapping[str, MeasuredCounts],
     originals: Mapping[str, MeasuredCounts],
-    digests_by_aid: dict[str, set[str]],
-    ambiguous_ids: set[str],
-) -> None:
-    """Traverse all loaded ancestors of analytical subset ``c_obj`` for ``uid``, verifying each
-    subset's lineage, loaded split half, exact selection parent, cycles (distinct from shared
-    ancestors), unloaded ancestors, and loaded original evidence."""
+) -> tuple[set[str], bool]:
+    """Walk all loaded ancestors of analytical subset ``c_obj``, returning
+    ``(resolved_roots, is_valid)``.
+
+    Checks lineage integrity, optional declared ``selected_circuits`` and ``program_hashes``,
+    immediate parent consistency for both ``select`` and ``split``, loaded split-half identity,
+    cycle detection distinct from shared ancestors, and loaded original circuit evidence.
+    """
     visited: set[str] = set()
     path: set[str] = set()
+    resolved_roots: set[str] = set()
+    valid = True
 
     def visit(node: MeasuredCounts) -> None:
+        nonlocal valid
         sha = node.sha256
         if sha in path:
-            ambiguous_ids.add(uid)
+            valid = False
             return
         if sha in visited:
             return
@@ -1019,8 +1243,19 @@ def _record_subset_identity(
         try:
             lin = counts_lineage(node)
             if lin is None:
-                ambiguous_ids.add(uid)
+                valid = False
             else:
+                if "selected_circuits" in lin:
+                    sel_names = lin["selected_circuits"]
+                    if not isinstance(sel_names, list) or sel_names != [
+                        c.name for c in node.circuits
+                    ]:
+                        valid = False
+                if "program_hashes" in lin:
+                    ph_map = lin["program_hashes"]
+                    expected_ph = {c.name: program_hash(c) for c in node.circuits}
+                    if not isinstance(ph_map, Mapping) or dict(ph_map) != expected_ph:
+                        valid = False
                 if lin.get("op") == "select":
                     parent_sha = _digest(lin.get("parent_counts_sha256"))
                     if (
@@ -1028,7 +1263,20 @@ def _record_subset_identity(
                         and (parent_obj := loaded.get(parent_sha)) is not None
                     ):
                         if _selection_conflicts_with_parent(node, parent_obj):
-                            ambiguous_ids.add(uid)
+                            valid = False
+                elif lin.get("op") == "split":
+                    s_params = split_params(lin)
+                    part_label = lin.get("partition")
+                    if s_params is None or part_label not in ("first", "second"):
+                        valid = False
+                    else:
+                        parent_sha = _digest(lin.get("parent_counts_sha256"))
+                        if (
+                            parent_sha is not None
+                            and (parent_obj := loaded.get(parent_sha)) is not None
+                        ):
+                            if _split_conflicts_with_parent(node, parent_obj, s_params, part_label):
+                                valid = False
                 if "split_counts_sha256" in lin or "split_other_partition_sha256" in lin:
                     c_params = split_params(lin)
                     part_label = lin.get("partition")
@@ -1040,7 +1288,7 @@ def _record_subset_identity(
                         or half_sha is None
                         or other_sha is None
                     ):
-                        ambiguous_ids.add(uid)
+                        valid = False
                     elif (half := loaded.get(half_sha)) is not None:
                         half_lin = counts_lineage(half)
                         if (
@@ -1054,41 +1302,60 @@ def _record_subset_identity(
                                 and _selection_conflicts_with_parent(node, half)
                             )
                         ):
-                            ambiguous_ids.add(uid)
+                            valid = False
             ancestors = _subset_ancestor_links(node)
             if not ancestors:
-                ambiguous_ids.add(uid)
+                valid = False
             for anc in ancestors:
                 if anc in path:
-                    ambiguous_ids.add(uid)
+                    valid = False
                     continue
                 anc_obj = loaded.get(anc)
                 if anc_obj is not None and is_analytical_subset(anc_obj):
                     visit(anc_obj)
                     continue
                 if anc in originals:
-                    digests_by_aid.setdefault(uid, set()).add(anc)
+                    resolved_roots.add(anc)
                     orig_obj = originals[anc]
                     if _subset_conflicts_with_original(node, orig_obj) or (
                         node is not c_obj and _subset_conflicts_with_original(c_obj, orig_obj)
                     ):
-                        ambiguous_ids.add(uid)
+                        valid = False
                     continue
                 resolved, cycled = _resolve_root(anc, roots)
                 if cycled or resolved is None:
-                    ambiguous_ids.add(uid)
+                    valid = False
                 else:
-                    digests_by_aid.setdefault(uid, set()).add(resolved)
+                    resolved_roots.add(resolved)
                     if (orig_obj := originals.get(resolved)) is not None and (
                         _subset_conflicts_with_original(node, orig_obj)
                         or (node is not c_obj and _subset_conflicts_with_original(c_obj, orig_obj))
                     ):
-                        ambiguous_ids.add(uid)
+                        valid = False
             visited.add(sha)
         finally:
             path.discard(sha)
 
     visit(c_obj)
+    return resolved_roots, valid
+
+
+def _record_subset_identity(
+    uid: str,
+    c_obj: MeasuredCounts,
+    roots: Mapping[str, str],
+    loaded: Mapping[str, MeasuredCounts],
+    originals: Mapping[str, MeasuredCounts],
+    digests_by_aid: dict[str, set[str]],
+    ambiguous_ids: set[str],
+) -> None:
+    """Record resolved roots of analytical subset ``c_obj`` for ``uid`` and mark ``uid``
+    ambiguous whenever ``_validate_subset_chain`` finds any inconsistency."""
+    resolved_roots, valid = _validate_subset_chain(c_obj, roots, loaded, originals)
+    if resolved_roots:
+        digests_by_aid.setdefault(uid, set()).update(resolved_roots)
+    if not valid:
+        ambiguous_ids.add(uid)
 
 
 def _subset_valid_links(counts: MeasuredCounts) -> tuple[list[str], str | None]:
@@ -1505,15 +1772,108 @@ def _validate_saved_numerics(r: Mapping[str, Any]) -> None:
             _check_finite_number(sim_with.get(axis), f"simulated_with.{axis}", allow_none=False)
 
 
+def _linked_counts_digests(record: Mapping[str, Any]) -> list[str]:
+    """Every valid canonical SHA-256 digest stored in ``linked_counts_sha256``."""
+    raw = record.get("linked_counts_sha256")
+    if not isinstance(raw, list | tuple):
+        return []
+    found: list[str] = []
+    for item in raw:
+        digest = _digest(item)
+        if digest is not None and digest not in found:
+            found.append(digest)
+    return found
+
+
+def _contradictory_source_type(rec: Mapping[str, Any]) -> bool:
+    source = rec.get("source")
+    device_type = rec.get("device_type")
+    return (source == "hardware" and device_type == "simulator") or (
+        source == "simulated" and device_type == "qpu"
+    )
+
+
+def _reconcile_source_and_type(target: dict[str, Any], *others: Mapping[str, Any] | None) -> bool:
+    """Reconcile ``source`` and ``device_type`` across ``target`` and ``others``.
+
+    Preserves any intra-record contradiction (so direct summary and site checks both reject it
+    consistently), upgrades cross-copy hardware/simulator disagreements to ``hardware`` / ``qpu``
+    so hardware permission is required, and returns True whenever a contradiction exists.
+    """
+    records = [target, *(item for item in others if item is not None)]
+    intra_bad = [item for item in records if _contradictory_source_type(item)]
+    has_hw = any(
+        item.get("source") == "hardware" or item.get("device_type") == "qpu" for item in records
+    )
+    has_sim = any(
+        item.get("source") == "simulated" or item.get("device_type") == "simulator"
+        for item in records
+    )
+    if intra_bad:
+        target["source"] = intra_bad[0].get("source")
+        target["device_type"] = intra_bad[0].get("device_type")
+        return True
+    if has_hw:
+        target["source"] = "hardware"
+        target["device_type"] = "qpu"
+        return has_sim
+    if has_sim:
+        if target.get("source") is None:
+            target["source"] = "simulated"
+        if target.get("device_type") is None:
+            target["device_type"] = "simulator"
+    return False
+
+
+def _scrub_private_digests(row_dict: dict[str, Any], private_digests: set[str]) -> dict[str, Any]:
+    """Before public serialization, strip known private acquisition digests from every secondary
+    digest field (and from ``no_counts`` stubs) so unpermitted runs never leak their digest."""
+    if not private_digests:
+        return row_dict
+    is_acq = _is_saved_acquisition(row_dict)
+    primary = (
+        (_digest(row_dict.get("run_counts")) or _digest(row_dict.get("counts"))) if is_acq else None
+    )
+    changed = False
+    out = dict(row_dict)
+    if not is_acq:
+        for key in ("run_counts", "counts"):
+            if (d := _digest(out.get(key))) is not None and d in private_digests:
+                out[key] = None
+                changed = True
+        if (d := _digest(out.get("counts_sha256"))) is not None and d in private_digests:
+            out.pop("counts_sha256", None)
+            changed = True
+    else:
+        if (
+            (d := _digest(out.get("counts_sha256"))) is not None
+            and d != primary
+            and d in private_digests
+        ):
+            out.pop("counts_sha256", None)
+            changed = True
+    linked = _linked_counts_digests(out)
+    if linked:
+        kept = [d for d in linked if d not in private_digests]
+        if len(kept) != len(linked):
+            changed = True
+            if kept:
+                out["linked_counts_sha256"] = kept
+            else:
+                out.pop("linked_counts_sha256", None)
+    return out if changed else row_dict
+
+
 def _with_digests(r: Mapping[str, Any]) -> dict[str, Any]:
     """A copy of a saved row in which each counts digest has the form ``sha256:`` and 64
-    lowercase hex digits. Raises NoiseVaultError if a key, source/device_type, or numeric field
-    is invalid."""
+    lowercase hex digits. Raises NoiseVaultError if a key, source/device_type, marker, or numeric
+    field is invalid."""
     if not isinstance(r, Mapping):
         raise NoiseVaultError(f"saved row must be a JSON object, not {type(r).__name__}")
     for key in (
         "counts",
         "run_counts",
+        "counts_sha256",
         "attempt_id",
         "device",
         "vendor",
@@ -1543,9 +1903,31 @@ def _with_digests(r: Mapping[str, Any]) -> dict[str, Any]:
         not isinstance(linked_raw, list) or not all(isinstance(x, str) for x in linked_raw)
     ):
         raise NoiseVaultError("saved row field 'linked_attempt_ids' must be a list of strings")
+    linked_counts_raw = r.get("linked_counts_sha256")
+    normalized_linked_counts: list[str] | None = None
+    if linked_counts_raw is not None:
+        if not isinstance(linked_counts_raw, list):
+            raise NoiseVaultError(
+                "saved row field 'linked_counts_sha256' must be a list of SHA-256 digests"
+            )
+        normalized_linked_counts = []
+        for item in linked_counts_raw:
+            if not isinstance(item, str) or (digest := _digest(item)) is None:
+                raise NoiseVaultError(
+                    f"saved row field 'linked_counts_sha256' holds an invalid SHA-256 digest:"
+                    f" {item!r}"
+                )
+            if digest not in normalized_linked_counts:
+                normalized_linked_counts.append(digest)
+    for marker in ("status_unspecified", "scheduled_role_unspecified"):
+        val = r.get(marker)
+        if val is not None and not isinstance(val, bool):
+            raise NoiseVaultError(
+                f"saved row field {marker!r} must be a boolean, not {type(val).__name__}"
+            )
     _validate_saved_numerics(r)
     copy = dict(r)
-    for key in ("counts", "run_counts"):
+    for key in ("counts", "run_counts", "counts_sha256"):
         val = copy.get(key)
         if val is not None:
             digest = _digest(val)
@@ -1554,6 +1936,21 @@ def _with_digests(r: Mapping[str, Any]) -> dict[str, Any]:
                     f"saved row field {key!r} is not a valid SHA-256 digest: {val!r}"
                 )
             copy[key] = digest
+    if normalized_linked_counts is not None:
+        copy["linked_counts_sha256"] = sorted(normalized_linked_counts)
+    if copy.get("status_unspecified") is True and (
+        _is_saved_acquisition(copy) or copy.get("completion") != "failed"
+    ):
+        raise NoiseVaultError(
+            "saved row field 'status_unspecified' may be true only on a failed no_counts stub"
+        )
+    if copy.get("scheduled_role_unspecified") is True and (
+        _is_saved_acquisition(copy) or copy.get("scheduled_role") != "unknown"
+    ):
+        raise NoiseVaultError(
+            "saved row field 'scheduled_role_unspecified' may be true only on an unknown-role"
+            " no_counts stub"
+        )
     return copy
 
 
@@ -1641,36 +2038,55 @@ def _apply_stub_restrictions(
     stub: Mapping[str, Any],
     *,
     origin: Mapping[str, Any] | None = None,
+    extra_digests: Mapping[int, set[str]] | None = None,
 ) -> None:
-    """Apply worst completion, role restrictions, disqualifying reasons, and permission
-    restrictions from a same-submission stub or raw attempt onto ``acq`` (policy G3-A).
+    """Apply worst completion, role restrictions, source/device_type reconciliation, disqualifying
+    reasons, restriction-link digests, linked IDs, and permission restrictions from a
+    same-submission stub or raw attempt onto ``acq`` (policy G3-A).
 
-    When ``origin`` is a raw attempt that supplies neither ``status`` nor ``completion`` (such
-    as a permission-only record), it supplies no completion evidence and never turns an existing
-    acquisition into a failure. A stub's default Class C value describes missing counts and
-    never downgrades a measured acquisition's evidence class.
+    Unspecified status or role markers on stubs (or omitted fields on raw ``origin``) never turn
+    an existing acquisition into a failure or downgrade a known cohort, and merge cleanly when the
+    other side supplies explicit evidence. Explicit invalid fields and failures stay restrictive.
     """
-    has_status_evidence = True
+    target_is_acq = _is_saved_acquisition(acq)
+    target_status_unspec = (not target_is_acq) and acq.get("status_unspecified") is True
+    target_role_unspec = (not target_is_acq) and acq.get("scheduled_role_unspecified") is True
     if origin is not None:
         has_status_evidence = (
             origin.get("status") is not None or origin.get("completion") is not None
         )
-    invalid_comp = False
-    if has_status_evidence:
-        merged_comp, invalid_comp = _merge_completion(
-            (acq.get("completion"), stub.get("completion"))
-        )
-        if merged_comp is not None:
-            acq["completion"] = merged_comp
+    else:
+        has_status_evidence = stub.get("status_unspecified") is not True
+
     reasons: set[str] = set()
     raw_acq_reasons = acq.get("ineligible_reasons")
     if isinstance(raw_acq_reasons, list | tuple):
         reasons.update(r for r in raw_acq_reasons if isinstance(r, str))
     stub_reasons = stub.get("ineligible_reasons")
     bound = acq.get("calibration_binding") == "bound"
+
+    invalid_comp = False
+    if has_status_evidence:
+        if target_status_unspec:
+            merged_comp, invalid_comp = _merge_completion((stub.get("completion"),))
+            if merged_comp is not None:
+                acq["completion"] = merged_comp
+            acq.pop("status_unspecified", None)
+            if merged_comp == "complete" and not invalid_comp:
+                reasons.discard("incomplete_run")
+        else:
+            merged_comp, invalid_comp = _merge_completion(
+                (acq.get("completion"), stub.get("completion"))
+            )
+            if merged_comp is not None:
+                acq["completion"] = merged_comp
+
     if origin is not None:
         omit_unknown_cohort = origin.get("scheduled_role") is None
         raw_role = origin.get("scheduled_role")
+    elif stub.get("scheduled_role_unspecified") is True:
+        omit_unknown_cohort = True
+        raw_role = None
     else:
         raw_stub_role = stub.get("scheduled_role")
         stub_has_contradiction = isinstance(stub_reasons, list | tuple) and (
@@ -1678,6 +2094,7 @@ def _apply_stub_restrictions(
         )
         omit_unknown_cohort = raw_stub_role == "unknown" and not stub_has_contradiction
         raw_role = None if omit_unknown_cohort else raw_stub_role
+
     if isinstance(stub_reasons, list | tuple):
         explicit_origin_reasons: set[str] = set()
         if origin is not None:
@@ -1701,11 +2118,43 @@ def _apply_stub_restrictions(
             ):
                 continue
             reasons.add(reason)
+
     if raw_role is not None:
-        worst_role, role_conflict = _resolve_role(acq.get("scheduled_role"), raw_role)
-        acq["scheduled_role"] = worst_role
-        if role_conflict:
-            reasons.add("contradictory_attempt")
+        if target_role_unspec:
+            new_role = _role(raw_role)
+            acq["scheduled_role"] = new_role
+            acq.pop("scheduled_role_unspecified", None)
+            if new_role != "unknown":
+                reasons.discard("unknown_cohort")
+            if raw_role not in _ROLES:
+                reasons.update({"contradictory_attempt", "unknown_cohort"})
+        else:
+            worst_role, role_conflict = _resolve_role(acq.get("scheduled_role"), raw_role)
+            acq["scheduled_role"] = worst_role
+            if role_conflict:
+                reasons.add("contradictory_attempt")
+
+    if _reconcile_source_and_type(acq, stub, origin):
+        reasons.add("contradictory_attempt")
+
+    # Preserve every valid counts digest from the merged stub or raw origin as a restriction link
+    # (never converting a no_counts stub into an acquisition or authorizing positive permission).
+    incoming_digests = _submission_digests(stub, origin, extra_digests) | set(
+        _linked_counts_digests(stub)
+    )
+    if origin is not None:
+        incoming_digests.update(_linked_counts_digests(origin))
+    own_digests = (
+        {d for k in ("run_counts", "counts") if (d := _digest(acq.get(k))) is not None}
+        if target_is_acq
+        else ({d} if (d := _digest(acq.get("counts_sha256"))) is not None else set())
+    )
+    if target_is_acq and own_digests and any(d not in own_digests for d in incoming_digests):
+        reasons.add("contradictory_attempt")
+    combined_digests = (set(_linked_counts_digests(acq)) | incoming_digests) - own_digests
+    if combined_digests:
+        acq["linked_counts_sha256"] = sorted(combined_digests)
+
     if invalid_comp:
         reasons.update({"unreconciled_attempt", "incomplete_run"})
     if has_status_evidence and acq.get("completion") not in (None, "complete"):
@@ -1735,10 +2184,16 @@ def _apply_stub_restrictions(
         )
 
 
-def _merge_live_restrictions(saved_acq: dict[str, Any], live_row: Mapping[str, Any]) -> None:
-    """Merge worst completion, role, evidence class, reasons, and non-True permission
-    restrictions from a same-submission live row into the surviving ``saved_acq`` before the
-    live row is dropped. Never transfers positive permission to ``saved_acq``."""
+def _merge_live_restrictions(
+    saved_acq: dict[str, Any],
+    live_row: Mapping[str, Any],
+    *,
+    preserve_role: bool = False,
+) -> None:
+    """Merge worst completion, role, source/device_type, evidence class, reasons, restriction-link
+    digests, linked IDs, and non-True permission restrictions from a same-submission live row into
+    the surviving ``saved_acq`` before the live row is dropped. Never transfers positive
+    permission to ``saved_acq``."""
     merged_comp, invalid_comp = _merge_completion(
         (saved_acq.get("completion"), live_row.get("completion"))
     )
@@ -1749,14 +2204,28 @@ def _merge_live_restrictions(saved_acq: dict[str, Any], live_row: Mapping[str, A
         raw_r = src.get("ineligible_reasons")
         if isinstance(raw_r, list | tuple):
             reasons.update(r for r in raw_r if isinstance(r, str))
+    if preserve_role and live_row.get("scheduled_role") == "unknown":
+        if _role(saved_acq.get("scheduled_role")) != "unknown":
+            reasons.discard("unknown_cohort")
     if invalid_comp:
         reasons.update({"unreconciled_attempt", "incomplete_run"})
     live_role = live_row.get("scheduled_role")
-    if live_role is not None:
+    if live_role is not None and not (preserve_role and live_role == "unknown"):
         worst_role, role_conflict = _resolve_role(saved_acq.get("scheduled_role"), live_role)
         saved_acq["scheduled_role"] = worst_role
         if role_conflict:
             reasons.add("contradictory_attempt")
+    if _reconcile_source_and_type(saved_acq, live_row):
+        reasons.add("contradictory_attempt")
+    saved_own_digests = {
+        d for k in ("run_counts", "counts") if (d := _digest(saved_acq.get(k))) is not None
+    }
+    live_digests = _all_counts_claims(live_row)[0] | set(_linked_counts_digests(live_row))
+    if saved_own_digests and any(d not in saved_own_digests for d in live_digests):
+        reasons.add("contradictory_attempt")
+    combined_digests = (set(_linked_counts_digests(saved_acq)) | live_digests) - saved_own_digests
+    if combined_digests:
+        saved_acq["linked_counts_sha256"] = sorted(combined_digests)
     ev_valid: list[str] = []
     ev_invalid = False
     for src in (saved_acq, live_row):
@@ -1796,6 +2265,13 @@ def _merge_live_restrictions(saved_acq: dict[str, Any], live_row: Mapping[str, A
         saved_acq["publication_permitted"] = _resolve_permission(
             saved_acq.get("publication_permitted"), live_perm
         )
+    extra_uids = set(_saved_unique_ids(live_row))
+    own_uid = _unique_attempt_id(saved_acq)
+    combined_uids = set(_saved_unique_ids(saved_acq)) | extra_uids
+    if combined_uids - ({own_uid} if own_uid is not None else set()):
+        saved_acq["linked_attempt_ids"] = sorted(
+            combined_uids | ({own_uid} if own_uid is not None else set())
+        )
 
 
 def _persist_ambiguous_stub(
@@ -1803,13 +2279,18 @@ def _persist_ambiguous_stub(
     acq_d: str,
     src_row: Mapping[str, Any],
     origin: Mapping[str, Any] | None,
+    *,
+    extra_digests: Mapping[int, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Build a persisted ``no_counts`` stub for one conflicting named submission claiming
-    ambiguous anonymous acquisition ``acq``, preserving its counts digest and status across
-    reloads."""
+    ambiguous anonymous acquisition ``acq``, preserving its own status, role, digest, and
+    permission restrictions across reloads without inheriting positive permission."""
     if _is_saved_acquisition(src_row):
         if origin is not None:
-            stub = attempt_row(origin)
+            stub = attempt_row(
+                origin,
+                extra_digests=None if extra_digests is None else extra_digests.get(id(origin)),
+            )
         else:
             stub = attempt_row(
                 {
@@ -1822,12 +2303,11 @@ def _persist_ambiguous_stub(
                     "route": src_row.get("route"),
                     "scheduled_role": src_row.get("scheduled_role"),
                     "completion": src_row.get("completion"),
-                    "publication_permitted": src_row.get("publication_permitted"),
                     "ineligible_reasons": list(src_row.get("ineligible_reasons") or ()),
                 }
             )
         src_perm = src_row.get("publication_permitted")
-        if src_perm is not None:
+        if src_perm is not None and src_perm is not True:
             stub["publication_permitted"] = _resolve_permission(
                 stub.get("publication_permitted"), src_perm
             )
@@ -1861,17 +2341,19 @@ def _reconcile_superseded_stubs(
     *,
     extra_digests: Mapping[int, set[str]] | None = None,
     ambiguous_anon_digests: set[str] | None = None,
+    ambiguous_role_live: set[int] | None = None,
 ) -> tuple[list[dict[str, Any]], set[int], set[int]]:
     """Reconcile all saved no_counts stubs and raw non-acquisition attempt rows against saved
     and live acquisitions using strict same-submission matching.
 
-    Stubs superseded by a saved acquisition are dropped after persisting their restrictions and
-    linked IDs onto that saved acquisition. Live rows absorbed by a saved acquisition merge
-    their restrictions into the saved acquisition first. Ambiguous anonymous acquisitions
-    preserve their measured completion, flag ``contradictory_attempt``, and persist every
-    conflicting named submission as a digest-bearing ``no_counts`` stub in ``early_rows`` so
-    both ID orders and reloads stay stable at ``(k, 1)``. Stubs matching only a live acquisition
-    are retained in ``early_rows`` (and excluded from totals and Markdown when superseded).
+    Stubs superseded by a saved acquisition are dropped after persisting their restrictions,
+    linked IDs, and restriction-link digests onto that saved acquisition. Live rows absorbed by a
+    saved acquisition merge their restrictions into the saved acquisition first. Ambiguous
+    anonymous acquisitions preserve their measured completion, flag ``contradictory_attempt``,
+    and persist every conflicting named submission as a digest-bearing ``no_counts`` stub in
+    ``early_rows`` so both ID orders and reloads stay stable at ``(k, 1)``. Stubs matching only a
+    live acquisition are retained in ``early_rows`` (and excluded from totals and Markdown when
+    superseded).
     """
     live_acqs = [(idx, r) for idx, r in enumerate(rows) if _is_saved_acquisition(r)]
     raw_stubs = [
@@ -1894,6 +2376,7 @@ def _reconcile_superseded_stubs(
     absorbed_live: set[int] = set()
     persisted_stubs: list[dict[str, Any]] = []
     ambig_digests = ambiguous_anon_digests or set()
+    ambig_roles = ambiguous_role_live or set()
 
     for acq in saved_acqs:
         acq_uid = _unique_attempt_id(acq)
@@ -1939,10 +2422,12 @@ def _reconcile_superseded_stubs(
                     _apply_stub_restrictions(acq, stub)
                     dropped_stubs.add(s_idx)
                 for r_idx, r_row, r_origin in named_raw:
-                    _apply_stub_restrictions(acq, r_row, origin=r_origin)
+                    _apply_stub_restrictions(
+                        acq, r_row, origin=r_origin, extra_digests=extra_digests
+                    )
                     absorbed_raw.add(r_idx)
                 for l_idx, l_row in named_live:
-                    _merge_live_restrictions(acq, l_row)
+                    _merge_live_restrictions(acq, l_row, preserve_role=(l_idx in ambig_roles))
                     absorbed_live.add(l_idx)
             else:
                 unnamed_groups: dict[tuple[int, Any], list[tuple[str, Any]]] = {}
@@ -1967,17 +2452,21 @@ def _reconcile_superseded_stubs(
                             dropped_stubs.add(s_idx)
                         elif kind == "raw":
                             r_idx, r_row, r_origin = payload
-                            _apply_stub_restrictions(acq, r_row, origin=r_origin)
+                            _apply_stub_restrictions(
+                                acq, r_row, origin=r_origin, extra_digests=extra_digests
+                            )
                             absorbed_raw.add(r_idx)
                         else:
                             l_idx, l_row = payload
-                            _merge_live_restrictions(acq, l_row)
+                            _merge_live_restrictions(
+                                acq, l_row, preserve_role=(l_idx in ambig_roles)
+                            )
                             absorbed_live.add(l_idx)
-        elif acq_d is not None and (acq_d in ambig_digests or len(_saved_unique_ids(acq)) > 1):
-            # J5-A: ambiguous anonymous acquisition (>1 distinct claiming unique ID). Preserve
-            # measured completion, flag contradictory_attempt, and persist every conflicting
-            # named submission as a digest-bearing no_counts stub in early_rows so both ID
-            # orders and repeated reloads stay stable.
+        elif acq_d is not None and acq_d in ambig_digests:
+            # J5-A: ambiguous anonymous acquisition (>1 distinct actual claiming unique ID).
+            # Preserve measured completion, reconcile live restrictions/source, flag
+            # contradictory_attempt, and persist every conflicting named submission from its own
+            # record as a digest-bearing no_counts stub in early_rows.
             reasons = list(acq.get("ineligible_reasons") or ())
             if "contradictory_attempt" not in reasons:
                 reasons.append("contradictory_attempt")
@@ -1992,13 +2481,20 @@ def _reconcile_superseded_stubs(
                     _unique_attempt_id(r_origin) if r_origin is not None else None
                 )
                 if r_uid is not None:
-                    persisted_stubs.append(_persist_ambiguous_stub(acq, acq_d, r_row, r_origin))
+                    persisted_stubs.append(
+                        _persist_ambiguous_stub(
+                            acq, acq_d, r_row, r_origin, extra_digests=extra_digests
+                        )
+                    )
                     absorbed_raw.add(r_idx)
             for l_idx, l_row in matched_live:
+                _merge_live_restrictions(acq, l_row, preserve_role=(l_idx in ambig_roles))
                 l_uid = _unique_attempt_id(l_row)
-                if l_uid is not None:
+                if l_uid is not None and origins[l_idx] is not None:
                     persisted_stubs.append(
-                        _persist_ambiguous_stub(acq, acq_d, l_row, origins[l_idx])
+                        _persist_ambiguous_stub(
+                            acq, acq_d, l_row, origins[l_idx], extra_digests=extra_digests
+                        )
                     )
                 absorbed_live.add(l_idx)
         else:
@@ -2022,15 +2518,18 @@ def _reconcile_superseded_stubs(
                         dropped_stubs.add(s_idx)
                     elif kind == "raw":
                         r_idx, r_row, r_origin = payload
-                        _apply_stub_restrictions(acq, r_row, origin=r_origin)
+                        _apply_stub_restrictions(
+                            acq, r_row, origin=r_origin, extra_digests=extra_digests
+                        )
                         absorbed_raw.add(r_idx)
                     else:
                         l_idx, l_row = payload
-                        _merge_live_restrictions(acq, l_row)
+                        _merge_live_restrictions(acq, l_row, preserve_role=(l_idx in ambig_roles))
                         absorbed_live.add(l_idx)
 
     for _, live in live_acqs:
         live_uid = _unique_attempt_id(live)
+        live_d = _digest(live.get("run_counts")) or _digest(live.get("counts"))
         matched_saved = [
             stub for stub in saved_stubs if _same_submission(live, stub, uid_digests=uid_digests)
         ]
@@ -2047,6 +2546,16 @@ def _reconcile_superseded_stubs(
                     unnamed.setdefault(_submission_group_key(stub), []).append(stub)
                 for stub in unnamed[min(unnamed)]:
                     _apply_stub_restrictions(live, stub)
+        elif live_d is not None and live_d in ambig_digests:
+            reasons_live = list(live.get("ineligible_reasons") or ())
+            if "contradictory_attempt" not in reasons_live:
+                reasons_live.append("contradictory_attempt")
+            live["ineligible_reasons"] = sorted(reasons_live)
+            if "interval_eligible" in live:
+                live["interval_eligible"] = False
+            for stub in matched_saved:
+                if _unique_attempt_id(stub) is not None and stub.get("run_counts") is None:
+                    stub["run_counts"] = live_d
         else:
             groups_live: dict[tuple[int, Any], list[dict[str, Any]]] = {}
             for stub in matched_saved:
@@ -2097,7 +2606,7 @@ def _without_superseded_stubs(
             named_match_uids = {
                 uid for _, stub in matched if (uid := _unique_attempt_id(stub)) is not None
             }
-            if len(_saved_unique_ids(acq)) > 1 or len(named_match_uids) > 1:
+            if len(named_match_uids) > 1:
                 continue
             groups_s: dict[tuple[int, Any], list[int]] = {}
             for idx, stub in matched:
@@ -2168,9 +2677,15 @@ def _without_saved(
             _is_saved_acquisition(e) and _digest(e.get("run_counts")) == digest for e in holders
         ):
             if origin is not None:
-                replaced = attempt_row(origin)
-                if r.get("publication_permitted") is not None:
-                    replaced["publication_permitted"] = r["publication_permitted"]
+                merged_extra = set(_linked_counts_digests(r))
+                if extra_digests is not None:
+                    merged_extra.update(extra_digests.get(id(origin), set()))
+                replaced = attempt_row(origin, extra_digests=merged_extra)
+                r_perm = r.get("publication_permitted")
+                if r_perm is not None and r_perm is not True:
+                    replaced["publication_permitted"] = _resolve_permission(
+                        replaced.get("publication_permitted"), r_perm
+                    )
                 kept.append(replaced)
             continue
         if _row_key(r) not in saved_keys:
@@ -2192,10 +2707,10 @@ def _held_rows(
 
     Matches pending copies strictly by unique submission ID or identical unnamed ``_row_key``
     (never by ``run_groups`` alone across distinct unique IDs), and reconciles the incoming raw
-    attempt's completion, role, reasons, permission restrictions, and linked IDs onto the
-    retained stub before holding the raw row.
+    attempt's completion, role, source/device_type, reasons, restriction-link digests, permission
+    restrictions, and linked IDs onto the retained stub before holding the raw row.
     """
-    del groups, by_group, extra_digests
+    del groups, by_group
     skip = absorbed_raw or set()
     held: set[int] = set()
     saved_stubs = [e for e in saved if not _is_saved_acquisition(e)]
@@ -2219,13 +2734,13 @@ def _held_rows(
             matched_stubs = stubs_by_uid.get(r_uid)
             if matched_stubs:
                 for stub in matched_stubs:
-                    _apply_stub_restrictions(stub, r, origin=origin)
+                    _apply_stub_restrictions(stub, r, origin=origin, extra_digests=extra_digests)
                 held.add(index)
         else:
             matched_unnamed = unnamed_stubs_by_key.get(_row_key(r))
             if matched_unnamed:
                 for stub in matched_unnamed:
-                    _apply_stub_restrictions(stub, r, origin=origin)
+                    _apply_stub_restrictions(stub, r, origin=origin, extra_digests=extra_digests)
                 held.add(index)
     return held
 
@@ -2234,10 +2749,13 @@ def _unique_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """One row for each row key, at the place of its first copy.
 
     Every kept row resolves publication permission (neutral null never cancels True, any
-    non-True wins), worst completion, most restrictive role, most restrictive evidence class
-    (for counts-bearing rows, suppressing Class C statistics on hardware including single
-    copies), union of ``linked_attempt_ids``, and sorted union of disqualifying reasons across
-    all its copies.
+    non-True wins), source/device_type conflicts (preserving intra-row contradictions and
+    upgrading cross-copy hardware conflicts to hardware/qpu), worst completion and role
+    (respecting ``status_unspecified`` and ``scheduled_role_unspecified`` stub markers), most
+    restrictive evidence class (suppressing hardware Class C statistics including single copies),
+    uniform acquisition eligibility (requiring ``interval_eligible is True`` on every copy),
+    union of ``linked_attempt_ids`` and ``linked_counts_sha256``, and sorted union of
+    disqualifying reasons across all copies.
     """
     grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for r in _reconciled(rows)[0]:
@@ -2245,44 +2763,132 @@ def _unique_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for copies in grouped.values():
         chosen = dict(min(copies, key=_canonical))
+        raw_single_reasons = chosen.get("ineligible_reasons")
+        is_no_counts_stub = isinstance(raw_single_reasons, list | tuple) and (
+            "no_counts" in raw_single_reasons
+        )
         is_acq = _is_saved_acquisition(chosen)
+        is_acq_like = (not is_no_counts_stub) and (
+            chosen.get("run_counts") is not None or chosen.get("counts") is not None
+        )
         norm_single, bad_single = _normalize_completion(chosen.get("completion"))
-        needs_class_c_strip = is_acq and _is_class_c_hardware(chosen)
+        needs_class_c_strip = is_acq_like and _is_class_c_hardware(chosen)
+        single_intra_conflict = _contradictory_source_type(chosen)
+        single_own_digests = (
+            {d for k in ("run_counts", "counts") if (d := _digest(chosen.get(k))) is not None}
+            if is_acq
+            else set()
+        )
+        single_extra_digests = (
+            (
+                (_all_counts_claims(chosen)[0] | set(_linked_counts_digests(chosen)))
+                - single_own_digests
+            )
+            if is_acq and single_own_digests
+            else set()
+        )
+        has_single_reasons = isinstance(raw_single_reasons, list | tuple) and any(
+            isinstance(x, str) and x for x in raw_single_reasons
+        )
+        stale_single_elig = is_acq_like and (
+            chosen.get("interval_eligible") is True
+            and (
+                norm_single != "complete"
+                or bad_single
+                or has_single_reasons
+                or needs_class_c_strip
+                or single_intra_conflict
+                or bool(single_extra_digests)
+                or _role(chosen.get("scheduled_role")) not in _CREDIT_ROLES
+            )
+        )
         if (
             len(copies) > 1
             or bad_single
             or norm_single != chosen.get("completion")
             or needs_class_c_strip
+            or single_intra_conflict
+            or bool(single_extra_digests)
+            or stale_single_elig
         ):
-            if any(c.get("source") == "hardware" for c in copies):
-                chosen["source"] = "hardware"
-                chosen["device_type"] = "qpu"
+            source_conflict = _reconcile_source_and_type(chosen, *copies)
             resolved_perm = _resolve_permission(*(c.get("publication_permitted") for c in copies))
             if resolved_perm is None:
                 chosen.pop("publication_permitted", None)
             else:
                 chosen["publication_permitted"] = resolved_perm
-            merged_comp, invalid_comp = _merge_completion([c.get("completion") for c in copies])
-            if merged_comp is not None:
-                chosen["completion"] = merged_comp
+            status_copies = [c for c in copies if c.get("status_unspecified") is not True]
+            if status_copies:
+                merged_comp, invalid_comp = _merge_completion(
+                    [c.get("completion") for c in status_copies]
+                )
+                if merged_comp is not None:
+                    chosen["completion"] = merged_comp
+                chosen.pop("status_unspecified", None)
+            else:
+                merged_comp, invalid_comp = _merge_completion([c.get("completion") for c in copies])
+                if merged_comp is not None:
+                    chosen["completion"] = merged_comp
+            role_copies = [
+                c
+                for c in copies
+                if c.get("scheduled_role_unspecified") is not True
+                and c.get("scheduled_role") is not None
+            ]
             reasons: set[str] = set()
             for c in copies:
+                c_status_unspec = c.get("status_unspecified") is True and bool(status_copies)
+                c_role_unspec = c.get("scheduled_role_unspecified") is True and bool(role_copies)
                 raw_reasons = c.get("ineligible_reasons")
                 if isinstance(raw_reasons, list | tuple):
-                    reasons.update(r for r in raw_reasons if isinstance(r, str))
-            if len({c.get("source") for c in copies if c.get("source") is not None}) > 1:
+                    for reason in raw_reasons:
+                        if not isinstance(reason, str):
+                            continue
+                        if reason == "incomplete_run" and c_status_unspec:
+                            continue
+                        if reason == "unknown_cohort" and c_role_unspec:
+                            continue
+                        reasons.add(reason)
+            if source_conflict:
                 reasons.add("contradictory_attempt")
             if invalid_comp:
                 reasons.update({"unreconciled_attempt", "incomplete_run"})
-            roles_present = [
-                c.get("scheduled_role") for c in copies if c.get("scheduled_role") is not None
-            ]
-            if roles_present:
-                worst_role, role_conflict = _resolve_role(*roles_present)
+            if role_copies:
+                worst_role, role_conflict = _resolve_role(
+                    *(c.get("scheduled_role") for c in role_copies)
+                )
                 chosen["scheduled_role"] = worst_role
+                chosen.pop("scheduled_role_unspecified", None)
                 if role_conflict:
                     reasons.add("contradictory_attempt")
-            if is_acq:
+            else:
+                roles_present = [
+                    c.get("scheduled_role") for c in copies if c.get("scheduled_role") is not None
+                ]
+                if roles_present:
+                    worst_role, role_conflict = _resolve_role(*roles_present)
+                    chosen["scheduled_role"] = worst_role
+                    if role_conflict:
+                        reasons.add("contradictory_attempt")
+            all_digests: set[str] = set()
+            for c in copies:
+                all_digests.update(_all_counts_claims(c)[0])
+                all_digests.update(_linked_counts_digests(c))
+            own_digests_out = (
+                {d for k in ("run_counts", "counts") if (d := _digest(chosen.get(k))) is not None}
+                if is_acq
+                else ({d} if (d := _digest(chosen.get("counts_sha256"))) is not None else set())
+            )
+            extra_digests_out = all_digests - own_digests_out
+            if is_acq and extra_digests_out:
+                reasons.add("contradictory_attempt")
+                if (
+                    cd := _digest(chosen.get("counts_sha256"))
+                ) is not None and cd not in own_digests_out:
+                    chosen.pop("counts_sha256", None)
+            if extra_digests_out:
+                chosen["linked_counts_sha256"] = sorted(extra_digests_out)
+            if is_acq_like:
                 ev_valid: list[str] = []
                 ev_invalid = False
                 for c in copies:
@@ -2310,14 +2916,16 @@ def _unique_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 reasons.add("incomplete_run")
             if reasons or "ineligible_reasons" in chosen:
                 chosen["ineligible_reasons"] = sorted(reasons)
-            if (
-                any(c.get("interval_eligible") is False for c in copies)
-                or chosen.get("completion") not in (None, "complete")
+            if is_acq_like and (
+                any(c.get("interval_eligible") is not True for c in copies)
+                or chosen.get("completion") != "complete"
                 or bool(reasons)
-                or (is_acq and _role(chosen.get("scheduled_role")) not in _CREDIT_ROLES)
+                or _role(chosen.get("scheduled_role")) not in _CREDIT_ROLES
             ):
-                if "interval_eligible" in chosen:
+                if "interval_eligible" in chosen or len(copies) > 1:
                     chosen["interval_eligible"] = False
+            elif is_no_counts_stub and "interval_eligible" in chosen:
+                chosen["interval_eligible"] = False
             all_linked: set[str] = set()
             for c in copies:
                 all_linked.update(_saved_unique_ids(c))
@@ -3564,9 +4172,16 @@ def _run_dates(rows: Sequence[Mapping[str, Any]]) -> set[str]:
 
 
 def _is_qualified(r: Mapping[str, Any]) -> bool:
+    reasons = r.get("ineligible_reasons")
+    has_reasons = isinstance(reasons, list | tuple) and any(
+        isinstance(item, str) and item for item in reasons
+    )
     return (
         _is_hardware_scored(r)
         and _is_permitted(r)
+        and not _is_class_c_hardware(r)
+        and _normalize_completion(r.get("completion"))[0] == "complete"
+        and not has_reasons
         and r.get("interval_eligible") is True
         and r.get("scheduled_role") in _CREDIT_ROLES
     )

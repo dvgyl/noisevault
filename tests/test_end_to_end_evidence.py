@@ -2642,3 +2642,92 @@ def test_source_level_permission_collisions_saved_id_retention_and_site_renderin
     ):
         z_sim = table_script.build(folder, attempts=[dict(id_only, **sim_label)])
         assert _summary(z_sim) == (0, 0) and c.sha256 not in json.dumps(z_sim)
+
+
+def test_anonymous_and_named_live_originals_keep_claim_identities_order_independent(
+    plan: list[PlannedCircuit], tmp_path: Path, _stub_braket_aws: None
+) -> None:
+    live = acquire(plan, tmp_path / "live")
+
+    def make_folder(name: str, counts: MeasuredCounts) -> Path:
+        dest = tmp_path / name
+        dest.mkdir()
+        counts.save(dest / "run.counts.json")
+        (dest / "run.profile.json").write_bytes(live.profile_path.read_bytes())
+        return dest
+
+    # Opus R16-1 / Astra R16-4: anonymous live counts with two named claims (collected + failed)
+    # stay anonymous and preserve both claims' statuses identically in both ID sort orders.
+    un = _changed(live.counts, attempt_id=_DROP)
+    f_anon = make_folder("anon", un)
+    for good, bad in (("1", "f"), ("f", "1")):
+        good_id = "att_" + good * 16
+        bad_id = "att_" + bad * 16
+        ok = dict(
+            live.attempt,
+            attempt_id=good_id,
+            counts_sha256=un.sha256,
+            status="collected",
+            publication_permitted=True,
+        )
+        no = dict(
+            live.attempt,
+            attempt_id=bad_id,
+            counts_sha256=un.sha256,
+            status="failed",
+            completion="failed",
+            publication_permitted=True,
+        )
+        z = table_script.build(f_anon, attempts=[ok, no])
+        st = z["summary"]["per_device"]["iqm_garnet"]
+        assert (st["attempted"], st["acquired"]) == (2, 1)
+        acqs = [r for r in z["rows"] if r.get("counts")]
+        assert len(acqs) == 1 and acqs[0]["attempt_id"] is None
+        assert "contradictory_attempt" in acqs[0]["ineligible_reasons"]
+        by_id = {r["attempt_id"]: r for r in z["rows"] if r["attempt_id"] is not None}
+        assert by_id[good_id]["completion"] == "complete"
+        assert by_id[bad_id]["completion"] == "failed"
+
+    # Opus R16-2 / Astra R16-5: named live counts reconcile with their own claim without emitting
+    # a duplicate row for that ID when an unnamed copy also names the digest.
+    own_id = "att_" + "8" * 16
+    c_own = _changed(live.counts, attempt_id=own_id)
+    f_own = make_folder("own", c_own)
+    a_own = dict(live.attempt, attempt_id=own_id, counts_sha256=c_own.sha256)
+    unnamed = {k: v for k, v in a_own.items() if k != "attempt_id"}
+    z_own = table_script.build(f_own, attempts=[a_own, unnamed], include_unpermitted=True)
+    st_own = z_own["summary"]["per_device"]["iqm_garnet"]
+    assert (st_own["attempted"], st_own["acquired"]) == (2, 1)
+    assert [r["attempt_id"] for r in z_own["rows"] if r.get("attempt_id") == own_id] == [own_id]
+
+    # Astra K3 safeguard: raw failed unpermitted A + saved permitted stub B on an anonymous
+    # permitted original keeps the original anonymous and never confers permission onto A.
+    un_perm = _changed(un, publication_permitted=True)
+    f_sg = make_folder("sg", un_perm)
+    raw_a = {
+        k: v
+        for k, v in dict(
+            live.attempt,
+            attempt_id="att_" + "a" * 16,
+            counts_sha256=un_perm.sha256,
+            status="failed",
+            completion="failed",
+        ).items()
+        if k != "publication_permitted"
+    }
+    saved_b = table_script.attempt_row(
+        dict(
+            live.attempt,
+            attempt_id="att_" + "c" * 16,
+            counts_sha256=un_perm.sha256,
+            status="collected",
+            publication_permitted=True,
+        )
+    )
+    z_sg = table_script.build(f_sg, attempts=[raw_a], early_rows=[saved_b])
+    st_sg = z_sg["summary"]["per_device"]["iqm_garnet"]
+    assert (st_sg["attempted"], st_sg["acquired"]) == (1, 1)
+    assert all(
+        r.get("attempt_id") != raw_a["attempt_id"]
+        for r in z_sg["rows"] + z_sg.get("early_rows", [])
+    )

@@ -2821,3 +2821,330 @@ def test_r15_group_links_pending_stubs_anonymous_ambiguity_ibm_perm_and_direct_c
     ):
         r_kind = script.row(hw, res, scheduled_role="scheduled", attempt=id_only_hw | bad_kind)
         assert r_kind.get("publication_permitted") is not True
+
+
+def test_private_stub_preserves_denial_and_collision_digests_across_reloads(
+    tmp_path: Path,
+) -> None:
+    hist_row = script.load_early_rows(ROOT / "docs" / "realism" / "table.json")[0]
+    d = hist_row["run_counts"]
+    base = {
+        "attempt_id": AID,
+        "status": "collected",
+        "device": hist_row["device"],
+        "scheduled_role": "early",
+        "route": "ibm_open",
+        "publication_permitted": True,
+    }
+    stub = script.attempt_row(base)
+    deny = dict(base, counts_sha256=d, publication_permitted=False)
+    failed = dict(deny, status="failed")
+    for idx, (saved, raw) in enumerate(
+        [([stub], [deny]), ([stub, dict(script.attempt_row(failed), counts_sha256=d)], [])]
+    ):
+        first = script.build(None, early_rows=saved, attempts=raw, include_unpermitted=True)
+        (kept,) = first["early_rows"]
+        assert kept["publication_permitted"] is False
+        assert d in kept.get("linked_counts_sha256", [])
+        assert kept["counts"] is None and kept["run_counts"] is None
+        out = tmp_path / f"priv_{idx}.json"
+        out.write_bytes(script.write(first, out, "T")[out])
+        reloaded = script.build(None, early_rows=[hist_row, *script.load_early_rows(out)])
+        direct = script.build(None, early_rows=[hist_row, *saved], attempts=raw)
+        for z in (direct, reloaded):
+            assert d not in json.dumps(z)
+            assert hist_row["device"] not in script.markdown(z, "T")
+            assert z["summary"]["distinct_runs"] == 0
+
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c = _hardware(opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    att = {
+        "attempt_id": AID,
+        "status": "collected",
+        "device": "line",
+        "scheduled_role": "scheduled",
+    }
+    stub2 = script.attempt_row(att)
+    other = dict(att, counts_sha256="4" * 64)
+    perm = dict(att, publication_permitted=True)
+    priv = script.build(None, early_rows=[stub2], attempts=[other], include_unpermitted=True)
+    folder = tmp_path / "r16_1_col"
+    _save(folder, c, "run.counts.json")
+    for rows, attempts in (([stub2], [other, perm]), (priv["early_rows"], [perm])):
+        z = script.build(folder, early_rows=rows, attempts=attempts)
+        assert (z["summary"]["distinct_runs"], z["summary"]["count_2_devices"]) == (0, 0)
+
+
+def test_saved_acquisition_preserves_secondary_restriction_digest_across_reloads() -> None:
+    s = _saved_early(interval_eligible=False)
+    x = "sha256:" + "4" * 64
+    a = _claim(s, attempt_id=AID, publication_permitted=True)
+    stub = dict(script.attempt_row(a), run_counts=s["run_counts"], counts_sha256=x)
+    copy = dict(s, completion="partial", counts_sha256=x)
+    deny = {"counts_sha256": x, "publication_permitted": False}
+    for extra in (stub, copy):
+        for private in (True, False):
+            rows = [s, extra]
+            first = script.build(None, early_rows=rows, include_unpermitted=private)
+            (kept,) = first["early_rows"]
+            assert x in kept.get("linked_counts_sha256", [])
+            assert "contradictory_attempt" in kept["ineligible_reasons"]
+            for bucket in (rows, first["early_rows"]):
+                z = script.build(None, early_rows=bucket, attempts=[deny])
+                assert z["summary"]["distinct_runs"] == 0
+                assert "iqm_garnet" not in script.markdown(z, "T")
+
+
+def test_simulator_labels_never_override_hardware_evidence_across_merges(tmp_path: Path) -> None:
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c = _hardware(opts | {"scheduled_role": "early", "attempt_id": AID})
+    folder = tmp_path / "hw_sim"
+    _save(folder, c, "run.counts.json")
+    (hw_row,) = script.build(folder, include_unpermitted=True)["rows"]
+    sim_row = dict(hw_row, source="simulated", device_type="simulator")
+    for early in ([], [hw_row], [sim_row], [hw_row, sim_row]):
+        z = script.build(folder, early_rows=early)
+        assert c.sha256 not in json.dumps(z)
+        assert "| `line` |" not in script.markdown(z, "T")
+    a_hw = _collected(c, source="hardware", device_type="qpu")
+    a_sim = dict(a_hw, source="simulated", device_type="simulator")
+    stub_sim = script.attempt_row(a_sim)
+    assert script.build(None, attempts=[a_hw, a_sim])["rows"] == []
+    z_stub = script.build(None, early_rows=[stub_sim], attempts=[a_hw])
+    assert z_stub.get("early_rows", []) == []
+    z_priv = script.build(None, early_rows=[stub_sim], attempts=[a_hw], include_unpermitted=True)
+    assert z_priv["early_rows"][0]["source"] == "hardware"
+    assert z_priv["early_rows"][0]["device_type"] == "qpu"
+    assert "contradictory_attempt" in z_priv["early_rows"][0]["ineligible_reasons"]
+
+
+def test_anonymous_original_with_conflicting_claims_keeps_identity_and_permissions_separate(
+    tmp_path: Path,
+) -> None:
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c = _hardware(opts | {"scheduled_role": "early"})
+    folder = tmp_path / "anon_perm"
+    _save(folder, c, "run.counts.json")
+    base = _collected(c, publication_permitted=True)
+    (saved_row,) = script.build(folder, attempts=[base])["rows"]
+    saved_anon = [dict(saved_row, attempt_id=None)]
+    for bad_id, ok_id in ((AID, OTHER_AID), (OTHER_AID, AID)):
+        bad_att = _collected(c, attempt_id=bad_id, status="failed", completion="failed")
+        ok_att = dict(base, attempt_id=ok_id)
+        for src_folder, private, want_stats, want_bad in (
+            (None, False, (1, 1), []),
+            (folder, False, (1, 1), []),
+            (folder, True, (2, 1), [("failed", None)]),
+        ):
+            z = script.build(
+                src_folder,
+                attempts=[bad_att, ok_att],
+                early_rows=saved_anon,
+                include_unpermitted=private,
+            )
+            assert _stats(z, "line") == want_stats
+            assert z["summary"]["per_device"]["line"]["permitted"] == 1
+            got_bad = [
+                (v["completion"], v.get("publication_permitted"))
+                for v in z["early_rows"]
+                if v.get("attempt_id") == bad_id
+            ]
+            assert got_bad == want_bad
+            acqs = [v for v in z["early_rows"] if v.get("counts")]
+            assert len(acqs) == 1 and acqs[0]["attempt_id"] is None
+
+    # Opus R16-4: public persisted stubs never expose the digest of an unpermitted saved run,
+    # while private output preserves the full link.
+    s = _saved_early(interval_eligible=False)
+    d = s["run_counts"]
+    unperm_anon = dict(s, attempt_id=None, publication_permitted=None)
+    claims = [
+        _claim(s, attempt_id=AID, counts_sha256=d, publication_permitted=True),
+        _claim(
+            s, attempt_id=OTHER_AID, counts_sha256=d, status="failed", publication_permitted=True
+        ),
+    ]
+    for count in (1, 2):
+        pub = script.build(None, early_rows=[unperm_anon], attempts=claims[:count])
+        assert d not in json.dumps(pub)
+    priv = script.build(None, early_rows=[unperm_anon], attempts=claims, include_unpermitted=True)
+    assert d in json.dumps(priv) and _stats(priv, "iqm_garnet") == (2, 1)
+
+
+def test_named_original_reconciles_own_claim_without_duplicating_beside_unnamed_claim(
+    tmp_path: Path,
+) -> None:
+    c = _hardware(QUALIFIED_OPTIONS | {"scheduled_role": "early", "attempt_id": AID})
+    failed = _collected(c, status="failed", completion="failed", publication_permitted=True)
+    unnamed = {
+        k: v for k, v in _collected(c, publication_permitted=True).items() if k != "attempt_id"
+    }
+    folder = tmp_path / "named_unnamed"
+    _save(folder, c, "run.counts.json")
+    for recs, want in (([failed], (1, 0)), ([failed, unnamed], (2, 0))):
+        z = script.build(folder, attempts=recs, include_unpermitted=True)
+        assert _stats(z, "line") == want
+        own_rows = [r for r in z["rows"] if r.get("attempt_id") == AID]
+        assert len(own_rows) == 1
+        assert own_rows[0]["completion"] == "failed" and bool(own_rows[0]["counts"])
+
+
+def test_restriction_only_linked_attempt_ids_never_suppress_sole_claimant_failure() -> None:
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    a = _claim(s, attempt_id=AID, status="failed", publication_permitted=True)
+    stub = dict(script.attempt_row(a), counts_sha256=s["run_counts"])
+    for ids in ([], [OTHER_AID]):
+        z = script.build(None, early_rows=[s, dict(stub, linked_attempt_ids=ids)])
+        assert _stats(z, "iqm_garnet") == (1, 0)
+        assert z["summary"]["count_1_vendors"] == 0
+        assert z["early_rows"][0]["completion"] == "failed"
+
+
+def test_nested_split_parent_selection_physical_id_and_declared_lineage_metadata(
+    tmp_path: Path,
+) -> None:
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c = _hardware(opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    parent = c.select([v.name for v in c.circuits[:2]])
+    valid = parent.split(0.5, seed=2)[0]
+    bad_dict = c.split(0.5, seed=2)[0].to_dict()
+    lin = bad_dict["execution"]["options"]["lineage"]
+    actual = {k: lin[k] for k in ("program_hashes", "circuit_roles") if k in lin}
+    lin.update(valid.to_dict()["execution"]["options"]["lineage"])
+    lin.update(actual)
+    wrong = MeasuredCounts.model_validate(bad_dict)
+    perm = {"attempt_id": AID, "status": "collected", "publication_permitted": True}
+
+    d_split = tmp_path / "split_parent"
+    _save(d_split, c, "run.counts.json")
+    parent.save(d_split / "parent.counts.json")
+    for obj, want in ((valid, (1, 1)), (wrong, (0, 0))):
+        obj.save(d_split / "part.counts.json")
+        z = script.build(d_split, attempts=[perm])
+        assert (z["summary"]["distinct_runs"], z["summary"]["count_2_devices"]) == want
+
+    # Wrong-half selection never supplies a physical attempt_id while keeping denial link.
+    c_early = _hardware(QUALIFIED_OPTIONS | {"scheduled_role": "early"})
+    left, right = c_early.split(0.5, seed=1)
+    cname = c_early.circuits[0].name
+    bad_sel_data = _with_options(left.select([cname]), attempt_id=AID).to_dict()
+    bad_sel_data["circuits"][0] = right.select([cname]).to_dict()["circuits"][0]
+    bad_sel = MeasuredCounts.model_validate(bad_sel_data)
+    d_sel = tmp_path / "wrong_half_id"
+    _save(d_sel, c_early, "run.counts.json")
+    saved = script.build(d_sel)["rows"]
+    for idx, obj in enumerate((left, right, bad_sel)):
+        obj.save(d_sel / f"{idx}.counts.json")
+    z_sel = script.build(d_sel, early_rows=saved)
+    assert z_sel["early_rows"][0]["attempt_id"] is None
+    assert AID in z_sel["early_rows"][0].get("linked_attempt_ids", [])
+    after_fail = script.build(
+        None, early_rows=z_sel["early_rows"], attempts=[{"attempt_id": AID, "status": "failed"}]
+    )
+    assert after_fail["early_rows"][0]["completion"] == "complete"
+    assert after_fail["summary"]["distinct_runs"] == 1
+    after_deny = script.build(
+        None,
+        early_rows=z_sel["early_rows"],
+        attempts=[{"attempt_id": AID, "publication_permitted": False}],
+    )
+    assert after_deny["summary"]["distinct_runs"] == 0
+
+    # Declared selected_circuits and program_hashes must match actual circuits when present.
+    d_meta = tmp_path / "declared_meta"
+    _save(d_meta, c, "run.counts.json")
+    c0 = c.circuits[0].name
+    for key, value in (
+        ("selected_circuits", [c.circuits[1].name]),
+        ("program_hashes", {c0: "sha256:" + "4" * 64}),
+    ):
+        sel = c.select([c0]).to_dict()
+        sel["execution"]["options"]["lineage"][key] = value
+        MeasuredCounts.model_validate(sel).save(d_meta / "part.counts.json")
+        z_meta = script.build(d_meta, attempts=[perm])
+        assert (z_meta["summary"]["distinct_runs"], z_meta["summary"]["count_2_devices"]) == (0, 0)
+
+
+def test_saved_stubs_preserve_unspecified_role_and_status_markers_until_explicit_evidence(
+    tmp_path: Path,
+) -> None:
+    s = _saved_early(interval_eligible=False)
+    a = _claim(s, attempt_id=AID, publication_permitted=True)
+    sparse = {k: v for k, v in a.items() if k != "scheduled_role"}
+    pending = script.attempt_row(sparse)
+    assert pending.get("scheduled_role_unspecified") is True
+    merged_pending = script.build(None, early_rows=[pending], attempts=[a])
+    assert merged_pending["early_rows"][0]["scheduled_role"] == "early"
+    assert "scheduled_role_unspecified" not in merged_pending["early_rows"][0]
+    perm_only = {"attempt_id": AID, "publication_permitted": True}
+    perm_stub = script.attempt_row(perm_only)
+    assert perm_stub.get("status_unspecified") is True
+    assert perm_stub.get("scheduled_role_unspecified") is True
+    for early, atts in (
+        ([s, pending], [a]),
+        ([s, *merged_pending["early_rows"]], []),
+        ([s], [perm_only]),
+        ([s, perm_stub], []),
+    ):
+        z = script.build(None, early_rows=early, attempts=atts)
+        (kept,) = z["early_rows"]
+        assert kept["completion"] == "complete" and kept["scheduled_role"] == "early"
+        assert z["summary"]["count_1_vendor_names"] == ["iqm"]
+
+    # Explicitly supplied incomplete_run stays restrictive even without status/completion.
+    explicit_inc = dict(perm_only, ineligible_reasons=["incomplete_run"])
+    inc_stub = script.attempt_row(explicit_inc)
+    assert "status_unspecified" not in inc_stub
+    z_inc = script.build(None, early_rows=[s, inc_stub])
+    assert z_inc["early_rows"][0]["completion"] == "failed"
+
+    # Saved-row reader rejects invalid counts_sha256, linked_counts_sha256, and forged markers.
+    bad_path = tmp_path / "bad_early.json"
+    for key in ("run_counts", "counts", "counts_sha256"):
+        bad_path.write_text(json.dumps([dict(s, **{key: ["bad"]})]), encoding="utf-8")
+        assert script.main(["--early-rows", str(bad_path), "-o", str(tmp_path / "out")]) == 1
+    for forged in (
+        dict(s, status_unspecified=True),
+        dict(s, scheduled_role_unspecified=True),
+        dict(script.attempt_row(a), status_unspecified=True),
+        dict(script.attempt_row(a), scheduled_role_unspecified=True),
+        dict(s, linked_counts_sha256=["not-a-digest"]),
+    ):
+        with pytest.raises(NoiseVaultError):
+            script._with_digests(forged)
+
+
+def test_single_copy_qualification_main_only_device_totals_spares_and_contradictory_summaries() -> (
+    None
+):
+    partial_sched = _saved_early(scheduled_role="scheduled", completion="partial")
+    for count in (1, 2):
+        z = script.build(None, early_rows=[partial_sched] * count)
+        assert z["summary"]["per_device"]["iqm_garnet"]["qualified"] == 0
+        assert z["summary"]["count_2_devices"] == 0
+        assert script.summary_counts([partial_sched] * count)["count_2_devices"] == 0
+    complete_early_sched = script.build(
+        None, early_rows=[dict(partial_sched, completion="complete")]
+    )
+    assert complete_early_sched["summary"]["per_device"]["iqm_garnet"]["qualified"] == 0
+    assert complete_early_sched["summary"]["count_2_devices"] == 0
+
+    # Two spare submissions claiming an anonymous spare acquisition give attempted=2, spare=2.
+    anon_spare = dict(partial_sched, scheduled_role="spare", completion="complete", attempt_id=None)
+    claims = [
+        _claim(
+            anon_spare,
+            attempt_id=uid,
+            counts_sha256=partial_sched["run_counts"],
+            publication_permitted=True,
+        )
+        for uid in (AID, OTHER_AID)
+    ]
+    z_spare = script.build(None, early_rows=[anon_spare], attempts=claims)
+    dev_stats = z_spare["summary"]["per_device"]["iqm_garnet"]
+    assert (dev_stats["attempted"], dev_stats["spare"]) == (2, 2)
+
+    # Contradictory hardware/simulator stays rejected on direct summary calls for any copy count.
+    bad = _saved_early(device_type="simulator", interval_eligible=False)
+    for rows in ([bad], [bad, bad], [dict(bad, evidence_class="C")]):
+        assert script.summary_counts(rows)["count_1_vendors"] == 0

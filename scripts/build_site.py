@@ -307,12 +307,27 @@ def _merge_site_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         chosen["publication_permitted"] = non_true[0] if non_true else True
     else:
         chosen.pop("publication_permitted", None)
-    if any(c.get("source") == "hardware" for c in copies):
+    reasons: set[str] = set()
+    for c in copies:
+        raw_reasons = c.get("ineligible_reasons")
+        if isinstance(raw_reasons, list | tuple):
+            for reason in raw_reasons:
+                if isinstance(reason, str):
+                    reasons.add(reason)
+    intra_bad = [c for c in copies if _has_contradictory_source_type(c)]
+    has_hw = any(c.get("source") == "hardware" or c.get("device_type") == "qpu" for c in copies)
+    has_sim = any(
+        c.get("source") == "simulated" or c.get("device_type") == "simulator" for c in copies
+    )
+    if intra_bad:
+        chosen["source"] = intra_bad[0].get("source")
+        chosen["device_type"] = intra_bad[0].get("device_type")
+        reasons.add("contradictory_attempt")
+    elif has_hw:
         chosen["source"] = "hardware"
-        if any(c.get("device_type") == "simulator" for c in copies):
-            chosen["device_type"] = "simulator"
-        else:
-            chosen["device_type"] = "qpu"
+        chosen["device_type"] = "qpu"
+        if has_sim:
+            reasons.add("contradictory_attempt")
     valid_comps: list[str] = []
     invalid_comps: list[str] = []
     for c in copies:
@@ -323,13 +338,6 @@ def _merge_site_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             invalid_comps.append(comp)
         else:
             valid_comps.append(comp)
-    reasons: set[str] = set()
-    for c in copies:
-        raw_reasons = c.get("ineligible_reasons")
-        if isinstance(raw_reasons, list | tuple):
-            for reason in raw_reasons:
-                if isinstance(reason, str):
-                    reasons.add(reason)
     if "failed" in valid_comps:
         chosen["completion"] = "failed"
     elif invalid_comps:

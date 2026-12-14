@@ -492,3 +492,22 @@ def test_site_normalizes_dates_ignores_blank_devices_and_suppresses_class_c_mism
     )
     st_eh = SITE.hardware_status({"rows": [empty_held], "early_rows": []})
     assert (st_eh["count1"], st_eh["count2"], st_eh["count2Devices"]) == ([], [], 0)
+
+
+def test_site_matches_table_on_cross_copy_hardware_sim_and_missing_interval_eligible() -> None:
+    hw = weekly("iqm_garnet", "iqm", "2027-01-04", "scheduled", True)
+    sim = dict(hw, source="simulated", device_type="simulator")
+    for pair in ([hw, sim], [sim, hw]):
+        t_sum = TABLES.summary_counts(pair)
+        s_st = SITE.hardware_status({"rows": pair, "early_rows": []})
+        assert t_sum["count_1_vendor_names"] == s_st["count1"] == ["iqm"]
+        assert t_sum["count_2_devices"] == s_st["count2Devices"] == 0
+    no_elig = {k: v for k, v in hw.items() if k != "interval_eligible"}
+    for pair in ([hw, no_elig], [no_elig, hw]):
+        t_sum = TABLES.summary_counts(pair)
+        s_st = SITE.hardware_status({"rows": pair, "early_rows": []})
+        assert t_sum["count_2_devices"] == s_st["count2Devices"] == 0
+    bad_intra = dict(hw, device_type="simulator")
+    for rows in ([bad_intra], [bad_intra, bad_intra], [dict(bad_intra, evidence_class="C")]):
+        assert TABLES.summary_counts(rows)["count_1_vendors"] == 0
+        assert SITE.hardware_status({"rows": rows, "early_rows": []})["count1"] == []
