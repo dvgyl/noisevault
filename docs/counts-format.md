@@ -243,9 +243,11 @@ The original acquisition fields stay unchanged.
 - **`suite` and `circuit_roles`.** A part of a suite run only. `suite` is `true`, and `circuit_roles` gives the role of each kept circuit, such as `{"mirror": "test_far"}`. A part of a part keeps the roles of its parent. So `nv compare` refuses a selection of test circuits from a suite run, because a fit never uses a test circuit. A part of a `plan()` run has neither key.
 
 `is_analytical_subset(counts)` is true for any file that carries the `lineage` option, whether intact, damaged, or `null`.
-The realism table never counts such a file as a new acquisition, and a hardware subset gets the reason `analytical_subset`.
-A damaged lineage record (including a missing, malformed, or `null` field, or a first-level split whose root and parent differ) is refused before further selection, splitting, or fitting.
-For restrictions, the realism table follows every valid digest in the lineage (such as `root_counts_sha256` and `parent_counts_sha256`, across subset chains) and any unique `attempt_id`, and raises `NoiseVaultError` before writing results if a restricted damaged subset cannot be reconciled with a run.
+A file without a `lineage` key is treated as an original run for publication and as unannotated for scoring.
+The realism table never counts an analytical subset as a new acquisition or a duplicate attempt, and a hardware subset gets the reason `analytical_subset`.
+A damaged lineage container (including `null`), an invalid `op`, a missing or malformed `root_counts_sha256` or `parent_counts_sha256`, or a first-level split without `root_programs` whose root and parent differ is refused before further selection, splitting, or fitting (whereas missing or invalid split parameters such as `seed` or `fraction` omit the split keys on further selection).
+For restrictions, the realism table follows every valid digest in the lineage (such as `root_counts_sha256` and `parent_counts_sha256`, across subset chains) and any unique `attempt_id`.
+If a restricted analytical subset (intact or damaged) cannot be reconciled with any run in a non-empty inventory, or if a damaged restricted subset carries no valid link at all, the builder raises `NoiseVaultError` before writing results.
 A fitted profile keeps the root, the split, and the two digests of the fitted split half in `split_counts` and `split_other_counts` (which must differ).
 It also keeps the name, program hash, shots, and histogram hash of each fitted circuit ([Profile format](profile-format.md#unmodeled-error)).
 `nv score` uses that record to detect a score on the training shots.
@@ -258,8 +260,9 @@ The other half of the fitted split keeps its test only when every check below pa
 4. No scored circuit with a fitted name or program has the same histogram as that fitted circuit.
 5. Each such circuit has a shot count consistent with a possible total that `split` could divide into the fitted shots and the scored shots. For example, a split at 0.5 of 4,000 shots gives 2,000 shots to each half, so a scored circuit with 1,000 shots fails this check, whereas an odd total such as 3,999 can divide into 2,000 and 1,999 shots.
 
-On counts with a `lineage` key (intact, damaged, or `null`), a missing, damaged, or invalid split or lineage record, a split or lineage digest linked to the fit, or a copied fitted histogram gives `"reused"` on every fitted program.
-Unannotated counts without a `lineage` key that share the run time, calibration, and device of the fit give `"unknown"` when the evidence cannot establish reuse.
+Outside a verified opposite split half, counts with a `lineage` key (intact, damaged, or `null`) give `"reused"` on every fitted program whenever they come from the same run (time, calibration, and device), link to the fit by any lineage digest or `split_id`, copy a fitted histogram, or carry a missing, damaged, or invalid split or lineage record.
+A partial fit record that lacks `root_counts` still gives `"reused"` when its remaining split digests, `split_id`, fitted histograms, or same-run lineage show overlap.
+Genuine seven-field legacy fits and unannotated counts without a `lineage` key keep the `"unknown"` warning when the evidence cannot establish reuse.
 Genuine disjoint selections of held-out circuits keep their test.
 
 The histogram check can withhold a genuine test.

@@ -2063,25 +2063,54 @@ def test_copies_with_different_program_hashes_or_missing_plan_keep_restrictions(
     (merged4,) = script._distinct_attempts(pair4)
     assert "contradictory_attempt" in merged4["ineligible_reasons"]
 
-    # Uppercase manifest, profile fingerprint, and program digests agree without false conflicts.
-    fp = "nv:" + "a" * 64
-    upper_copy = {
-        "attempt_id": AID,
-        "status": "collected",
-        "manifest_sha256": MANIFEST[7:].upper(),
-        "profile_fingerprint": fp.upper(),
-        "planned_circuits": [
-            {"name": "a", "program_hash": p0["program_hash"].upper()},
-            {"name": "b", "program_hash": p1["program_hash"][7:].upper()},
-        ],
-    }
-    lower_copy = {
-        "attempt_id": AID,
-        "status": "collected",
-        "manifest_sha256": MANIFEST,
-        "profile_fingerprint": fp,
-        "planned_circuits": [p0, p1],
-    }
-    pair5 = [upper_copy, lower_copy] if edited_first else [lower_copy, upper_copy]
-    (merged5,) = script._distinct_attempts(pair5)
-    assert "ineligible_reasons" not in merged5
+    # Uppercase manifest, bare or nv:-prefixed fingerprint, and program digests agree cleanly.
+    fp = "a" * 64
+    for fp_variant in (fp.upper(), f"nv:{fp}", f"NV:{fp.upper()}"):
+        upper_copy = {
+            "attempt_id": AID,
+            "status": "collected",
+            "manifest_sha256": MANIFEST[7:].upper(),
+            "profile_fingerprint": fp_variant,
+            "planned_circuits": [
+                {"name": "a", "program_hash": p0["program_hash"].upper()},
+                {"name": "b", "program_hash": p1["program_hash"][7:].upper()},
+            ],
+        }
+        lower_copy = {
+            "attempt_id": AID,
+            "status": "collected",
+            "manifest_sha256": MANIFEST,
+            "profile_fingerprint": fp,
+            "planned_circuits": [p0, p1],
+        }
+        pair5 = [upper_copy, lower_copy] if edited_first else [lower_copy, upper_copy]
+        (merged5,) = script._distinct_attempts(pair5)
+        assert "ineligible_reasons" not in merged5
+
+    # Sole identity fields, capture mismatches, malformed counts, and bad binding/status survive.
+    base_copy = {"attempt_id": AID, "status": "collected", "raw_device_sha256": "1" * 64}
+    pre_copy = base_copy | {"pre_capture_sha256": "f" * 64}
+    (merged_cap,) = script._distinct_attempts(
+        [pre_copy, base_copy] if edited_first else [base_copy, pre_copy]
+    )
+    assert merged_cap["pre_capture_sha256"] == "f" * 64
+    assert "contradictory_attempt" in merged_cap["ineligible_reasons"]
+
+    truncated_counts = base_copy | {"counts_sha256": "sha256:" + "a" * 63}
+    (merged_trunc,) = script._distinct_attempts(
+        [truncated_counts, base_copy] if edited_first else [base_copy, truncated_counts]
+    )
+    assert "contradictory_attempt" in merged_trunc["ineligible_reasons"]
+
+    bad_binding = base_copy | {"calibration_binding": "unrecognized"}
+    good_binding = base_copy | {"calibration_binding": "bound"}
+    (merged_bind,) = script._distinct_attempts(
+        [bad_binding, good_binding] if edited_first else [good_binding, bad_binding]
+    )
+    assert merged_bind["calibration_binding"] == "inconclusive"
+
+    bad_status = {"attempt_id": AID, "status": "unrecognized"}
+    (merged_stat,) = script._distinct_attempts(
+        [bad_status, base_copy] if edited_first else [base_copy, bad_status]
+    )
+    assert "unreconciled_attempt" in merged_stat["ineligible_reasons"]

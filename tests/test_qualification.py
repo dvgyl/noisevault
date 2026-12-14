@@ -1732,3 +1732,24 @@ def test_two_series_records_conflict_on_any_field_of_the_locked_design() -> None
         attempt={"status": "collected", "series": series | {"order_seed": 10}},
     )
     assert "contradictory_attempt" in qual.ineligible_reasons
+
+
+def test_profile_fingerprint_and_historical_allowlist_normalize_case_and_prefix() -> None:
+    from noisevault.qualification import HISTORICAL_EARLY_IBM_COUNTS, publication_permitted
+
+    counts = _garnet_program_set({"shots": 200})
+    fp = counts.profile.fingerprint
+    for valid in (fp, fp.upper(), f"nv:{fp}", f"NV:{fp.upper()}"):
+        assert not attempt_contradicts(counts, {"profile_fingerprint": valid}), valid
+    for invalid in (f"sha256:{fp}", "0" * 64, "nv:short", "not-hex"):
+        assert attempt_contradicts(counts, {"profile_fingerprint": invalid}), invalid
+
+    sample = next(iter(HISTORICAL_EARLY_IBM_COUNTS))
+    for spelling in (sample.upper(), sample[7:].upper(), sample[7:]):
+        row = {
+            "scheduled_role": "early",
+            "route": "ibm_open",
+            "counts": spelling,
+            "run_counts": spelling,
+        }
+        assert publication_permitted(row) is True, spelling

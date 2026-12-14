@@ -867,6 +867,14 @@ def _hex_digest(value: Any) -> str | None:
     return value.strip().lower().removeprefix("sha256:")
 
 
+def _fingerprint_hex(value: Any) -> str | None:
+    """64 lowercase hex digits of a profile fingerprint (bare or ``nv:`` prefixed), or None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    cleaned = value.strip().lower().removeprefix("nv:")
+    return cleaned if _HEX64.fullmatch(cleaned) is not None else None
+
+
 def _capture_digests(options: Mapping[str, Any]) -> set[str]:
     """The digests of the device capture before the run that the counts record."""
     found = {_hex_digest(options.get(key)) for key in ("pre_capture_sha256", "raw_device_sha256")}
@@ -891,10 +899,11 @@ def _execution_conflicts(counts: MeasuredCounts, attempt: Mapping[str, Any], *, 
     if arn is not None and recorded_arn is not None and arn != recorded_arn:
         return True
     fingerprint = attempt.get("profile_fingerprint")
-    if fingerprint is not None and _hex_digest(fingerprint) != _hex_digest(
-        counts.profile.fingerprint
-    ):
-        return True
+    if fingerprint is not None:
+        claimed_fp = _fingerprint_hex(fingerprint)
+        actual_fp = _fingerprint_hex(counts.profile.fingerprint)
+        if claimed_fp is None or actual_fp is None or claimed_fp != actual_fp:
+            return True
     recorded = _capture_digests(options)
     claimed_digests: set[str] = set()
     for key in ("raw_device_sha256", "pre_capture_sha256"):
@@ -985,10 +994,17 @@ def publication_permitted(row: Mapping[str, Any]) -> bool:
         return value is True
     if row.get("source") == "simulated" or row.get("device_type") == "simulator":
         return True
+    raw_counts = row.get("run_counts") or row.get("counts")
+    hex_counts = _hex_digest(raw_counts)
+    canonical_counts = (
+        f"sha256:{hex_counts}"
+        if hex_counts is not None and _HEX64.fullmatch(hex_counts) is not None
+        else raw_counts
+    )
     return (
         row.get("scheduled_role") == "early"
         and row.get("route") == "ibm_open"
-        and (row.get("run_counts") or row.get("counts")) in HISTORICAL_EARLY_IBM_COUNTS
+        and canonical_counts in HISTORICAL_EARLY_IBM_COUNTS
     )
 
 

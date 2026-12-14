@@ -91,10 +91,13 @@ _IDENTITY_FIELDS = (
     "device_arn",
     "profile_fingerprint",
     "raw_device_sha256",
+    "pre_capture_sha256",
     "route",
     "requested_shots",
+    "shots",
 )
-_DIGEST_IDENTITY_FIELDS = frozenset({"manifest_sha256", "raw_device_sha256"})
+_DIGEST_IDENTITY_FIELDS = frozenset({"manifest_sha256", "raw_device_sha256", "pre_capture_sha256"})
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # Calibration flags that must agree between copies of one attempt record. A missing flag is false.
 _FLAG_FIELDS = ("calibration_fallback", "marked", "calibration_transition")
 _ATTEMPT_STATUS = {
@@ -530,7 +533,7 @@ def build(
         elif is_analytical_subset(counts):
             roots[sha] = lineage_root(counts) or sha
 
-    linked, contradictory, unlinked, design_only = _link_attempts(all_attempts, loaded, roots)
+    linked, contradictory, unlinked, design_only = _link_attempts(all_attempts, originals, roots)
     rows: list[dict[str, Any]] = []
     # The attempt record of each row: the attempt of an attempt row, the first claim of a counts
     # row, or None.
@@ -609,7 +612,7 @@ def build(
     sources = [*raw_attempts, *lineage]
     links = [_run_record(r, origin) for r, origin in zip(rows, origins, strict=True)]
     saved = [_with_digests(r) for r in early_rows]
-    _check_damaged_restrictions(loaded, links, saved, sources)
+    _check_unresolved_restrictions(loaded, links, saved, sources)
     reconciled = reconcile_publication([*links, *saved], sources)
     for r, found_row in zip(rows, reconciled, strict=False):
         if found_row.get("publication_permitted") is not None:
@@ -669,13 +672,13 @@ def _counts_links(sha: str, root: str, counts: MeasuredCounts) -> list[dict[str,
     return links
 
 
-def _check_damaged_restrictions(
+def _check_unresolved_restrictions(
     loaded: Mapping[str, MeasuredCounts],
     links: Sequence[Mapping[str, Any]],
     saved: Sequence[Mapping[str, Any]],
     sources: Sequence[Mapping[str, Any]],
 ) -> None:
-    """Refuse to build a table when a damaged restricted subset fails to match any run."""
+    """Refuse to build a table when any restricted analytical subset fails to match a run."""
     records = [*links, *saved]
     if not records:
         return
@@ -685,8 +688,7 @@ def _check_damaged_restrictions(
     for sha in sorted(loaded):
         counts = loaded[sha]
         perm = counts.execution.options.get("publication_permitted")
-        damaged = has_lineage_record(counts) and counts_lineage(counts) is None
-        if not (damaged and perm is not None and perm is not True):
+        if not (is_analytical_subset(counts) and perm is not None and perm is not True):
             continue
         matched = any(
             group in known_groups
@@ -695,10 +697,10 @@ def _check_damaged_restrictions(
         )
         if not matched:
             raise NoiseVaultError(
-                f"restricted counts {sha} hold a damaged lineage that could not be reconciled"
-                " with any run",
-                hint="restore root_counts_sha256, parent_counts_sha256 or attempt_id before"
-                " publishing",
+                f"restricted analytical subset {sha} holds a lineage that could not be"
+                " reconciled with any run",
+                hint="include its original counts, intermediate subset, or matching attempt_id"
+                " before publishing",
             )
 
 
@@ -1039,14 +1041,11 @@ def _digest(value: Any) -> str | None:
 
 
 def _fingerprint_digest(value: Any) -> str | None:
-    """``nv:`` and 64 lowercase hex digits, or None when ``value`` is no profile fingerprint."""
+    """64 lowercase hex digits of a profile fingerprint (bare or ``nv:`` prefixed), or None."""
     if not isinstance(value, str):
         return None
-    cleaned = value.strip().lower()
-    if not cleaned.startswith("nv:"):
-        return None
-    found = _SAFE_DIGEST.fullmatch(cleaned.removeprefix("nv:"))
-    return None if found is None else f"nv:{found.group(1)}"
+    cleaned = value.strip().lower().removeprefix("nv:")
+    return cleaned if _HEX64.fullmatch(cleaned) is not None else None
 
 
 def _attempt_counts(attempt: Mapping[str, Any]) -> str | None:
@@ -1107,7 +1106,8 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
     """Merge copies of one attempt into ``base``, keeping every restriction of every copy.
 
     Copies that disagree on the counts or on an identity field mark ``base`` contradictory.
-    The role becomes the most restrictive role of the copies.
+    Every supplied identity value is preserved so a missing field on one copy never hides a
+    conflict on another. The role becomes the most restrictive role of the copies.
     """
     for key in ("mapping_mismatches", "failed_circuits", "ineligible_reasons"):
         union: list[Any] = []
@@ -1118,25 +1118,64 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
                     union.append(value)
         if union:
             base[key] = union
-    if len({_attempt_counts(item) for item in group} - {None}) > 1:
+    if any(
+        item.get(field) is not None
+        and (
+            not isinstance(item.get(field), str)
+            or item[field].strip().lower() not in _ATTEMPT_STATUS
+        )
+        for item in group
+        for field in ("completion", "status")
+    ):
+        _flag(base, "unreconciled_attempt")
+    valid_counts: set[str] = set()
+    for item in group:
+        for field in ("counts_sha256", "run_counts", "counts"):
+            raw = item.get(field)
+            if raw is None:
+                continue
+            digest = _digest(raw)
+            if digest is None:
+                _flag(base, "contradictory_attempt")
+            else:
+                valid_counts.add(digest)
+    if len(valid_counts) > 1:
         _flag(base, "contradictory_attempt")
     for key in _IDENTITY_FIELDS:
+        present = [item[key] for item in group if item.get(key) is not None]
+        if not present:
+            continue
         if key in _DIGEST_IDENTITY_FIELDS:
-            values = {
-                _digest(item[key]) or _canonical(item[key])
-                for item in group
-                if item.get(key) is not None
-            }
+            if any(_digest(v) is None for v in present):
+                _flag(base, "contradictory_attempt")
+            values = {_digest(v) or _canonical(v) for v in present}
         elif key == "profile_fingerprint":
-            values = {
-                _fingerprint_digest(item[key]) or _canonical(item[key])
-                for item in group
-                if item.get(key) is not None
-            }
+            if any(_fingerprint_digest(v) is None for v in present):
+                _flag(base, "contradictory_attempt")
+            values = {_fingerprint_digest(v) or _canonical(v) for v in present}
         else:
-            values = {_canonical(item[key]) for item in group if item.get(key) is not None}
+            values = {_canonical(v) for v in present}
         if len(values) > 1:
             _flag(base, "contradictory_attempt")
+        if base.get(key) is None:
+            base[key] = present[0]
+    captures = {
+        _digest(item[k])
+        for item in group
+        for k in ("raw_device_sha256", "pre_capture_sha256")
+        if item.get(k) is not None
+    }
+    if None in captures or len(captures) > 1:
+        _flag(base, "contradictory_attempt")
+    shot_claims = {
+        _canonical(item["requested_shots"])
+        if item.get("requested_shots") is not None
+        else _canonical(item["shots"])
+        for item in group
+        if item.get("requested_shots") is not None or item.get("shots") is not None
+    }
+    if len(shot_claims) > 1:
+        _flag(base, "contradictory_attempt")
     for key in _FLAG_FIELDS:
         if len({item.get(key) is True for item in group}) > 1:
             _flag(base, "contradictory_attempt")
@@ -1157,8 +1196,10 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
         base["scheduled_role"] = role
     bindings = [
         item["calibration_binding"]
+        if item["calibration_binding"] in _BINDING_ORDER
+        else "inconclusive"
         for item in group
-        if item.get("calibration_binding") in _BINDING_ORDER
+        if item.get("calibration_binding") is not None
     ]
     if bindings:
         base["calibration_binding"] = max(bindings, key=_BINDING_ORDER.index)
@@ -1253,29 +1294,31 @@ def _flag(attempt: dict[str, Any], reason: str) -> None:
 
 def _link_attempts(
     attempts: Sequence[dict[str, Any]],
-    loaded: Mapping[str, MeasuredCounts],
+    originals: Mapping[str, MeasuredCounts],
     roots: Mapping[str, str],
 ) -> tuple[dict[str, list[dict[str, Any]]], set[str], list[dict[str, Any]], set[str]]:
-    """Link each attempt to the root counts that it produced, without consuming either side.
+    """Link each attempt to the original counts that it produced, without consuming either side.
 
-    An attempt links by its counts SHA-256, by the attempt id that the counts record, or by a
-    manifest hash that exactly one attempt and one root share. A manifest hash names a design,
-    and several submissions can share one design, so a link by the manifest alone proves no
-    physical submission. Links that disagree mark the attempt and the counts contradictory.
-    Returns the attempts of each root, the contradictory roots, the attempts that link to no
-    counts, and the roots that only a manifest hash links.
+    Only original (non-subset) counts establish acquisition identity, so a subset with a damaged
+    or missing root never creates a second submission for an existing attempt ID. An attempt
+    links by its counts SHA-256 (resolved through intact subset roots), by the attempt id that
+    the original counts record, or by a manifest hash that exactly one attempt and one original
+    share. A manifest hash names a design, and several submissions can share one design, so a
+    link by the manifest alone proves no physical submission. Links that disagree mark the
+    attempt and the counts contradictory. Returns the attempts of each original, the
+    contradictory originals, the attempts that link to no original, and the originals that only
+    a manifest hash links.
     """
     recorded: dict[str, str] = {}
     manifests: dict[str, set[str]] = {}
-    for sha, counts in loaded.items():
+    for sha, counts in originals.items():
         options = counts.execution.options
-        root = roots[sha]
         if isinstance(options.get("attempt_id"), str):
-            recorded.setdefault(root, options["attempt_id"])
+            recorded.setdefault(sha, options["attempt_id"])
         manifest = _digest(options.get("manifest_sha256"))
         if manifest is not None:
-            manifests.setdefault(manifest, set()).add(root)
-    known = set(roots.values())
+            manifests.setdefault(manifest, set()).add(sha)
+    known = set(originals)
 
     linked: dict[str, list[dict[str, Any]]] = {}
     contradictory: set[str] = set()

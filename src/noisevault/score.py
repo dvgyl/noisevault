@@ -496,12 +496,34 @@ def training_overlap(
         or (fit.split_id is not None and raw_split_id == fit.split_id)
     )
     same_counts = fit.counts == counts.sha256
+    has_partial_lineage = any(
+        v is not None
+        for v in (
+            fit.split_id,
+            fit.split_partition,
+            fit.split_counts,
+            fit.split_other_counts,
+            fit.fit_circuits,
+            fit.fit_programs,
+            fit.fit_shots,
+            fit.fit_counts_hashes,
+        )
+    )
     if not same_counts and fit.root_counts is None:
-        if root == fit.counts or fit.counts in counts_digests:
+        if root == fit.counts or linked_to_fit:
             contradicts = _fit_contradicts(fit, counts, lineage)
             return "reused" if shares_program or reuses_name or contradicts else None
+        if (shares_program or reuses_name) and any(
+            _matches_fitted_histogram(fit, c) for c in chosen
+        ):
+            return "reused"
         same_run = fit.calibration == counts.profile.fingerprint
-        if damaged_lineage and (same_run or profile.device.name == counts.backend):
+        same_exact_run = (
+            fit.run_at == counts.run_at and same_run and profile.device.name == counts.backend
+        )
+        if (damaged_lineage and (same_run or profile.device.name == counts.backend)) or (
+            has_lineage and has_partial_lineage and same_exact_run
+        ):
             return "reused" if shares_program or reuses_name else None
         return "unknown" if same_run or profile.device.name == counts.backend else None
     if not same_counts and fit.root_counts != root:
@@ -512,7 +534,7 @@ def training_overlap(
         )
         if (has_lineage or counts.sha256 in fit_digests) and (shares_program or reuses_name):
             matches_histogram = any(_matches_fitted_histogram(fit, c) for c in chosen)
-            if linked_to_fit or matches_histogram or (damaged_lineage and same_run):
+            if same_run or linked_to_fit or matches_histogram:
                 return "reused"
         return (
             "unknown"

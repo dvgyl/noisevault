@@ -1962,3 +1962,93 @@ def test_a_mutated_or_null_root_lineage_still_withholds_tests_on_training_shots(
     held = score(fit, second)
     assert held.training_overlap is None and held.p_value is not None
     assert score(fit, second.select(["readout"])).training_overlap is None
+
+
+def test_a_partial_fit_missing_root_counts_still_withholds_narrow_paired_wide_and_cli_tests(
+    tmp_path: Path,
+) -> None:
+    from typer.testing import CliRunner
+
+    from noisevault.cli import app
+    from noisevault.events import score_wide
+
+    kingston = nv.load(KINGSTON)
+    first, second, fit_sub, _ = _split_fits()
+    data = fit_sub.to_dict()
+    del data["unmodeled_error"]["fit"]["root_counts"]
+    partial = Profile.from_dict(data)
+
+    for target in (
+        first,
+        first.select(["readout"]),
+        first.select(TRAIN[:2]).select(["readout"]),
+    ):
+        found = score(partial, target)
+        pair = paired(found, score(kingston, target))
+        assert found.training_overlap == "reused"
+        assert found.p_value is None and found.excess_noise_95 is None
+        assert pair.log.p_value is None and pair.log.reason == "training_reuse"
+
+    # Wide scorer shares the same reuse gate.
+    wide = score_wide(
+        {"fit": partial, "base": kingston},
+        first,
+        circuits=["readout"],
+        samples=2000,
+        seed=0,
+    )
+    fit_model = next(m for m in wide.models if m.name == "fit")
+    assert fit_model.training_overlap == "reused"
+    assert fit_model.rate_p == () and fit_model.events_margin is None
+    assert len(wide.tests) == 1
+    assert wide.tests[0].bit.reason == "training_reuse" and wide.tests[0].bit.p_value is None
+
+    # CLI JSON output (paired against base calibration) also withholds the test on the partial fit.
+    prof_path = tmp_path / "partial.profile.json"
+    base_path = tmp_path / "base.profile.json"
+    counts_path = tmp_path / "first.counts.json"
+    prof_path.write_text(partial.to_json(), encoding="utf-8")
+    base_path.write_text(kingston.to_json(), encoding="utf-8")
+    first.save(counts_path)
+    res = CliRunner().invoke(
+        app, ["score", str(prof_path), str(base_path), str(counts_path), "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    (cli_pair,) = payload["paired"]
+    assert cli_pair["reason"] == "training_reuse" and cli_pair["log"]["p_value"] is None
+    cli_fit = next(m for m in payload["models"] if m["ref"] == str(prof_path))
+    assert cli_fit["training_overlap"] == "reused" and cli_fit["p_value"] is None
+
+    # Disjoint held-out circuits still keep their test; opposite half cannot verify without root.
+    assert score(partial, first.select(HELD_FAR)).training_overlap is None
+    assert score(partial, second).training_overlap == "reused"
+
+
+@pytest.mark.parametrize("fit_on", ["sub", "full"])
+def test_a_nested_split_of_a_training_selection_with_mutated_root_withholds_tests(
+    fit_on: str,
+) -> None:
+    kingston = nv.load(KINGSTON)
+    first, second, fit_sub, fit_full = _split_fits()
+    fit = fit_sub if fit_on == "sub" else fit_full
+
+    child = first.select(["readout"]).split(0.5, seed=8)[0]
+    deep_child = child.split(0.5, seed=9)[0]
+    for target in (child, deep_child):
+        data = target.to_dict()
+        line = data["execution"]["options"]["lineage"]
+        h = line["root_counts_sha256"]
+        line["root_counts_sha256"] = h[:-1] + ("0" if h[-1] != "0" else "1")
+        edited = MeasuredCounts.model_validate(data)
+        found = score(fit, edited)
+        pair = paired(found, score(kingston, edited))
+        assert found.training_overlap == "reused"
+        assert found.p_value is None and found.excess_noise_95 is None
+        assert pair.log.p_value is None
+
+    # Disjoint nested split and genuine opposite half keep their tests.
+    held_child = first.select(HELD_FAR).split(0.5, seed=8)[0]
+    assert score(fit, held_child).training_overlap is None
+    assert score(fit, second).training_overlap is None
+    assert score(fit, second.select(["readout"])).training_overlap is None

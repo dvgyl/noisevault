@@ -1550,12 +1550,12 @@ def test_null_lineage_stays_a_subset_and_unreconciled_damaged_restriction_refuse
     public_chain = table_script.build(chain, early_rows=[saved])
     assert _summary(public_chain) == (0, 0) and "early_rows" not in public_chain
 
-    # Without sub1 (so sub2's damaged restriction cannot link to saved), build() refuses to publish.
+    # Without sub1 (so sub2's restriction cannot link to saved), build() refuses to publish.
     broken = tmp_path / "broken"
     broken.mkdir()
     sub2.save(broken / "sub2.counts.json")
     (broken / "sub2.profile.json").write_bytes(positive.run.profile_path.read_bytes())
-    with pytest.raises(NoiseVaultError, match="damaged lineage"):
+    with pytest.raises(NoiseVaultError, match="could not be reconciled"):
         table_script.build(broken, early_rows=[saved])
 
     # A restricted damaged file with zero valid links (lineage: null) also refuses to publish.
@@ -1566,3 +1566,194 @@ def test_null_lineage_stays_a_subset_and_unreconciled_damaged_restriction_refuse
     (broken_null / "null.profile.json").write_bytes(positive.run.profile_path.read_bytes())
     with pytest.raises(NoiseVaultError, match="damaged lineage"):
         table_script.build(broken_null, early_rows=[saved])
+
+
+@pytest.mark.parametrize("kind", ["sel_sel", "mid_split", "half_split"])
+@pytest.mark.parametrize("edit", ["flip_digit", "all_zeros"])
+def test_deeper_restricted_subset_with_valid_but_wrong_root_refuses_without_middle(
+    positive: Positive, tmp_path: Path, kind: str, edit: str
+) -> None:
+    from noisevault.errors import NoiseVaultError
+
+    root, _ = _early_garnet(positive, tmp_path / "root")
+    (saved,) = table_script.build(tmp_path / "root")["rows"]
+    saved = dict(saved, attempt_id=None)
+
+    def make_chain(source: MeasuredCounts) -> tuple[MeasuredCounts, MeasuredCounts]:
+        if kind == "sel_sel":
+            mid = source.select([c.name for c in source.circuits[:3]])
+            return mid, mid.select(["readout"])
+        if kind == "mid_split":
+            mid = source.select([c.name for c in source.circuits[:3]])
+            return mid, mid.split(0.5, seed=1)[0]
+        mid = source.split(0.5, seed=3)[0]
+        return mid, mid.split(0.5, seed=1)[0]
+
+    def mutate_root(child: MeasuredCounts) -> MeasuredCounts:
+        data = child.to_dict()
+        line = data["execution"]["options"]["lineage"]
+        h = line["root_counts_sha256"]
+        line["root_counts_sha256"] = (
+            h[:-1] + ("0" if h[-1] != "0" else "1")
+            if edit == "flip_digit"
+            else "sha256:" + "0" * 64
+        )
+        return MeasuredCounts.model_validate(data)
+
+    mid, raw_child = make_chain(root)
+    child = mutate_root(_changed(raw_child, publication_permitted=False, attempt_id=None))
+
+    # Absent intermediate subset: refuses to publish against anonymous saved row.
+    missing_mid = tmp_path / "missing_mid"
+    missing_mid.mkdir()
+    child.save(missing_mid / "child.counts.json")
+    (missing_mid / "child.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    with pytest.raises(NoiseVaultError, match="could not be reconciled"):
+        table_script.build(missing_mid, early_rows=[saved])
+
+    # Present intermediate subset: transitively hides the saved row.
+    mid.save(missing_mid / "mid.counts.json")
+    public = table_script.build(missing_mid, early_rows=[saved])
+    assert _summary(public) == (0, 0) and "early_rows" not in public and not _shown(public)
+
+    # Absent intermediate subset beside un-ID'd root: refuses to publish.
+    root_no_id = _changed(root, attempt_id=None)
+    _, raw_child2 = make_chain(root_no_id)
+    child2 = mutate_root(_changed(raw_child2, publication_permitted=False, attempt_id=None))
+    beside = tmp_path / "beside"
+    beside.mkdir()
+    root_no_id.save(beside / "root.counts.json")
+    (beside / "root.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    child2.save(beside / "child.counts.json")
+    with pytest.raises(NoiseVaultError, match="could not be reconciled"):
+        table_script.build(beside)
+
+
+def test_merged_attempt_copies_preserve_every_identity_capture_and_binding_conflict(
+    positive: Positive, tmp_path: Path
+) -> None:
+    folder = tmp_path / "merge_id"
+    folder.mkdir()
+    positive.run.counts.save(folder / "run.counts.json")
+    (folder / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    a = deepcopy(positive.run.attempt)
+
+    # Missing field on one copy must not hide a conflicting value on another copy.
+    for key, bad_val in (
+        (
+            "manifest_sha256",
+            a["manifest_sha256"][:-1] + ("0" if a["manifest_sha256"][-1] != "0" else "1"),
+        ),
+        (
+            "profile_fingerprint",
+            a["profile_fingerprint"][:-1] + ("0" if a["profile_fingerprint"][-1] != "0" else "1"),
+        ),
+        (
+            "raw_device_sha256",
+            a["raw_device_sha256"][:-1] + ("0" if a["raw_device_sha256"][-1] != "0" else "1"),
+        ),
+        ("slot_id", "wrong-slot"),
+        ("device", "wrong-device"),
+        ("device_arn", "arn:aws:braket:::device/qpu/wrong/wrong"),
+        ("route", "braket_single_task"),
+        ("requested_shots", 10),
+    ):
+        x = {k: v for k, v in a.items() if k != key}
+        y = dict(a)
+        y[key] = bad_val
+        y.pop("calibration_binding", None)
+        for pair in ([x, y], [y, x]):
+            built = table_script.build(folder, attempts=pair)
+            (row,) = built["rows"]
+            assert _summary(built) == (1, 0), (key, pair)
+            assert row["interval_eligible"] is False
+
+    # Conflicting pre_capture_sha256, shots, truncated counts_sha256, and bad calibration_binding.
+    for bad in (
+        dict(a, pre_capture_sha256="f" * 64),
+        {k: v for k, v in a.items() if k != "requested_shots"} | {"shots": 10},
+        {
+            k: v
+            for k, v in dict(a, counts_sha256=a["counts_sha256"][:-1]).items()
+            if k != "calibration_binding"
+        },
+        dict(a, calibration_binding="unrecognized"),
+    ):
+        for pair in ([a, bad], [bad, a]):
+            built = table_script.build(folder, attempts=pair)
+            (row,) = built["rows"]
+            assert _summary(built) == (1, 0)
+            assert row["interval_eligible"] is False
+
+    # Bare uppercase, nv:, and NV: profile_fingerprint keep credit alone and merged with a.
+    fp = a["profile_fingerprint"]
+    assert len(fp) == 64
+    for variant in (fp.upper(), f"nv:{fp}", f"NV:{fp.upper()}"):
+        u = dict(a, profile_fingerprint=variant)
+        for items in ([u], [a, u], [u, a]):
+            built_ok = table_script.build(folder, attempts=items)
+            (row_ok,) = built_ok["rows"]
+            assert _summary(built_ok) == (1, 1), variant
+            assert row_ok["interval_eligible"] is True and row_ok["ineligible_reasons"] == []
+
+
+@pytest.mark.parametrize("damage", ["delete", "truncate", "flip", "upper", "null"])
+def test_a_subset_with_damaged_root_never_duplicates_the_attempts_count(
+    positive: Positive, tmp_path: Path, damage: str
+) -> None:
+    folder = tmp_path / "single_attempt"
+    folder.mkdir()
+    positive.run.counts.save(folder / "run.counts.json")
+    (folder / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    a = deepcopy(positive.run.attempt)
+
+    part = positive.run.counts.select(["readout"])
+    data = part.to_dict()
+    if damage == "null":
+        data["execution"]["options"]["lineage"] = None
+    else:
+        line = data["execution"]["options"]["lineage"]
+        h = line["root_counts_sha256"]
+        if damage == "delete":
+            del line["root_counts_sha256"]
+        elif damage == "truncate":
+            line["root_counts_sha256"] = h[:-1]
+        elif damage == "flip":
+            line["root_counts_sha256"] = h[:-1] + ("0" if h[-1] != "0" else "1")
+        else:
+            line["root_counts_sha256"] = h.upper()
+    MeasuredCounts.model_validate(data).save(folder / "part.counts.json")
+
+    built = table_script.build(folder, attempts=[a])
+    assert len(built["rows"]) == 1
+    assert built["summary"]["per_device"]["iqm_garnet"]["attempted"] == 1
+    assert built["summary"]["per_device"]["iqm_garnet"]["acquired"] == 1
+
+    # Denying publication on the damaged subset keeps the run private with still 1 attempt.
+    data["execution"]["options"]["publication_permitted"] = False
+    MeasuredCounts.model_validate(data).save(folder / "part.counts.json")
+    public = table_script.build(folder, attempts=[a])
+    assert _summary(public) == (0, 0) and public["rows"] == []
+    private = table_script.build(folder, attempts=[a], include_unpermitted=True)
+    assert len(private["rows"]) == 1
+    assert private["summary"]["per_device"]["iqm_garnet"]["attempted"] == 1
+    assert private["summary"]["per_device"]["iqm_garnet"]["acquired"] == 1
+
+
+def test_uppercase_historical_early_row_keeps_direct_permission_and_site_credit() -> None:
+    from noisevault.qualification import publication_permitted
+
+    table_data = json.loads(
+        (Path(__file__).resolve().parents[1] / "docs" / "realism" / "table.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    row = dict(table_data["early_rows"][0])
+    row["counts"] = row["counts"].upper()
+    row["run_counts"] = row["run_counts"].upper()
+    assert publication_permitted(row) is True
+    summary = table_script.summary_counts([], [row])
+    assert summary["count_1_vendors"] == 1
+    site = _load_script("build_site")
+    status = site.hardware_status({"rows": [], "early_rows": [row], "summary": summary})
+    assert status["early"] == 1 and status["count1"] == ["ibm"]
