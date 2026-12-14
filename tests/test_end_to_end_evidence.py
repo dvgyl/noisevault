@@ -2841,3 +2841,90 @@ def test_anonymous_and_named_live_originals_keep_claim_identities_order_independ
             assert site.hardware_status(z_check)["count2Devices"] == 0
             per = z_check["summary"]["per_device"][live_row["device"]]
             assert (per["attempted"], per["acquired"]) == (2, 1)
+
+    # R21-20: live named counts and a different saved acquisition sharing one physical attempt_id
+    # flag contradictory_attempt and propagate worst completion across 3 builds, while a foreign
+    # acquisition that only lists the ID in linked_attempt_ids does not block Count 2.
+    other_d = "sha256:" + "5" * 64
+    for mode, comp, want_acq in (("failed", "failed", 0), ("collected", "complete", 2)):
+        saved_same_id = dict(
+            base_live,
+            counts=other_d,
+            run_counts=other_d,
+            attempt_id=own_id2,
+            completion=comp,
+            publication_permitted=True,
+        )
+        cur_early = [saved_same_id]
+        for step in range(3):
+            z20 = table_script.build(
+                f_named, early_rows=cur_early, attempts=[own_claim], include_unpermitted=True
+            )
+            z20_pub = table_script.build(f_named, early_rows=cur_early, attempts=[own_claim])
+            for zc in (z20, z20_pub):
+                per = zc["summary"]["per_device"]["iqm_garnet"]
+                assert (per["attempted"], per["acquired"]) == (2, want_acq)
+                assert zc["summary"]["count_2_devices"] == 0
+                assert site.hardware_status(zc)["count2Devices"] == 0
+                live_r = next(r for r in zc["rows"] if r.get("run_counts") == c_named.sha256)
+                assert "contradictory_attempt" in live_r["ineligible_reasons"]
+                if comp == "failed":
+                    assert live_r["completion"] == "failed"
+            p20 = tmp_path / f"r21_20_{mode}_{step}.json"
+            p20.write_bytes(table_script.write(z20, p20, "T")[p20])
+            cur_early = table_script.load_early_rows(p20)
+
+    saved_foreign_link = dict(
+        base_live,
+        counts=other_d,
+        run_counts=other_d,
+        attempt_id=foreign_id2,
+        linked_attempt_ids=[own_id2],
+        completion="complete",
+        publication_permitted=True,
+    )
+    z20_ctrl = table_script.build(f_named, early_rows=[saved_foreign_link], attempts=[own_claim])
+    live_ctrl = next(r for r in z20_ctrl["rows"] if r.get("run_counts") == c_named.sha256)
+    assert "contradictory_attempt" not in live_ctrl["ineligible_reasons"]
+    assert z20_ctrl["summary"]["count_2_devices"] == 1
+
+    # Opus F-3: live anonymous permitted counts with saved/raw ok(A, D) and raw/saved ID-only
+    # fail(A) propagate failed completion across all 4 storage forms and 3 builds.
+    f_anon_id = "att_" + "9" * 16
+    ok_anon = dict(
+        live.attempt,
+        attempt_id=f_anon_id,
+        counts_sha256=un_perm.sha256,
+        status="collected",
+        publication_permitted=True,
+    )
+    fail_id_only = {
+        k: v
+        for k, v in dict(ok_anon, status="failed").items()
+        if k not in ("counts_sha256", "counts")
+    }
+    for mask in ("RR", "RS", "SR", "SS"):
+        sav_f3 = [
+            table_script.attempt_row(r)
+            for r, m in zip((ok_anon, fail_id_only), mask, strict=True)
+            if m == "S"
+        ]
+        raw_f3 = [r for r, m in zip((ok_anon, fail_id_only), mask, strict=True) if m == "R"]
+        cur_f3 = sav_f3
+        for step in range(3):
+            z_f3 = table_script.build(
+                f_sg, early_rows=cur_f3, attempts=raw_f3, include_unpermitted=True
+            )
+            z_f3_pub = table_script.build(f_sg, early_rows=cur_f3, attempts=raw_f3)
+            for zc in (z_f3, z_f3_pub):
+                assert zc["summary"]["count_2_devices"] == 0
+                assert site.hardware_status(zc)["count2Devices"] == 0
+                acqs = [
+                    r
+                    for r in zc["rows"] + zc.get("early_rows", [])
+                    if r.get("run_counts") == un_perm.sha256
+                ]
+                assert len(acqs) == 1 and acqs[0]["completion"] == "failed"
+            p_f3 = tmp_path / f"opus_f3_{mask}_{step}.json"
+            p_f3.write_bytes(table_script.write(z_f3, p_f3, "T")[p_f3])
+            cur_f3 = table_script.load_early_rows(p_f3)

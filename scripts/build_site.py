@@ -18,7 +18,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import UTC, date, datetime
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -332,6 +332,24 @@ def _explicit_site_reasons(row: Mapping[str, Any]) -> set[str]:
     return found
 
 
+def _site_device_norm(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _site_parse_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
 def _is_site_no_counts(row: Mapping[str, Any]) -> bool:
     return "no_counts" in _explicit_site_reasons(row)
 
@@ -414,7 +432,14 @@ def _merge_site_copies(
     ]
     if perms:
         non_true = [p for p in perms if p is not True]
-        chosen["publication_permitted"] = non_true[0] if non_true else True
+        chosen["publication_permitted"] = (
+            min(
+                non_true,
+                key=lambda v: (v is not False, json.dumps(v, sort_keys=True, default=str)),
+            )
+            if non_true
+            else True
+        )
     else:
         chosen.pop("publication_permitted", None)
     reasons: set[str] = set()
@@ -425,6 +450,21 @@ def _merge_site_copies(
         for c in copies
     ):
         reasons.add("contradictory_attempt")
+    merged_devices = {
+        norm
+        for c in copies
+        if isinstance(c.get("device"), str)
+        and c["device"].strip()
+        and c["device"].strip().lower() != "unknown"
+        and (norm := _site_device_norm(c["device"])) is not None
+    }
+    if len(merged_devices) > 1:
+        reasons.add("contradictory_attempt")
+    run_at_raws = [c.get("run_at") for c in copies if c.get("run_at") is not None]
+    if len(run_at_raws) > 1:
+        parsed_times = [_site_parse_utc(v) for v in run_at_raws]
+        if any(ts is None for ts in parsed_times) or len(set(parsed_times)) > 1:
+            reasons.add("contradictory_attempt")
     intra_bad = [c for c in copies if _has_contradictory_source_type(c)]
     has_hw = external_hw or any(_has_site_explicit_hardware(c) for c in copies)
     has_sim = any(
@@ -604,9 +644,35 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     rec_early = joined[len(given) :]
 
     explicit_hw_keys: set[str] = set()
-    for r in (*rec_rows, *rec_early):
+    hw_stub_uids: set[str] = set()
+    all_joined = [*rec_rows, *rec_early]
+    for r in all_joined:
         if _has_site_explicit_hardware(r):
             explicit_hw_keys.update(_site_direct_digest_keys(r))
+            if _is_site_no_counts(r):
+                raw_aid = r.get("attempt_id")
+                if isinstance(raw_aid, str) and raw_aid.startswith("att_") and len(raw_aid) == 20:
+                    hw_stub_uids.add(raw_aid)
+    if hw_stub_uids:
+        for r in all_joined:
+            if _is_site_no_counts(r) and r.get("attempt_id") in hw_stub_uids:
+                explicit_hw_keys.update(_site_direct_digest_keys(r))
+    # Fixed-point hardware evidence expansion: if a simulated acquisition is upgraded to hardware,
+    # any secondary direct counts digest it carries also becomes explicit hardware evidence.
+    hw_changed = True
+    while hw_changed:
+        hw_changed = False
+        for r in all_joined:
+            if _is_site_no_counts(r):
+                continue
+            digest = r["run_counts"] if r.get("run_counts") is not None else r.get("counts")
+            if isinstance(digest, str) and digest.strip():
+                key = digest.strip().lower().removeprefix("sha256:")
+                if key in explicit_hw_keys:
+                    before = len(explicit_hw_keys)
+                    explicit_hw_keys.update(_site_direct_digest_keys(r))
+                    if len(explicit_hw_keys) != before:
+                        hw_changed = True
 
     grouped: dict[str, list[Mapping[str, Any]]] = {}
     in_early: set[str] = set()

@@ -765,3 +765,97 @@ def test_site_rejects_duplicate_json_keys_and_matches_table_on_secondary_digests
         loaded_part = SITE._read_table_json(part_p)
         assert SITE.hardware_status(loaded_part)["count2Devices"] == 1
         assert "TVD unavailable (not recorded)" in TABLES.markdown(loaded_part, "R")
+
+    # R21-7: conflicting device names on duplicate copies withhold Count 2 in both orders,
+    # including in the generated site HTML.
+    hw_other = dict(hw, device="other")
+    hw_alias = dict(hw, device="IQM-Garnet")
+    for idx, pair in enumerate(([hw_other, hw_alias], [hw_alias, hw_other])):
+        payload = {"rows": pair, "early_rows": []}
+        assert SITE.hardware_status(payload)["count2Devices"] == 0
+        assert SITE.hardware_status(payload)["qualified"] == 0
+        p_tbl = tmp_path / f"r21_7_{idx}.json"
+        p_out = tmp_path / f"r21_7_out_{idx}"
+        p_tbl.write_text(json.dumps(payload), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "build_site.py"),
+                "--table",
+                str(p_tbl),
+                "--out",
+                str(p_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        html = (p_out / "index.html").read_text(encoding="utf-8")
+        assert "and 0 of them qualify for an interval." in html
+        assert "Count 2, the vendors with an interval-qualified weekly row, is 0." in html
+
+    # R21-2 & R21-9 in site: uppercase substitute ID denial hides the target, and conflicting
+    # UTC run_at values withhold Count 2 while equivalent UTC formats stay qualified.
+    sub_id = "sha256:" + "8" * 64
+    deny_up = {
+        "attempt_id": "  SHA256:" + "8" * 64 + " ",
+        "device": "aux",
+        "completion": "complete",
+        "ineligible_reasons": ["no_counts"],
+        "publication_permitted": False,
+    }
+    link_low = {
+        "attempt_id": sub_id,
+        "device": "aux",
+        "completion": "failed",
+        "ineligible_reasons": ["no_counts"],
+        "linked_counts_sha256": [hw["run_counts"]],
+    }
+    assert SITE.hardware_status({"rows": [hw, deny_up, link_low]})["count1"] == []
+
+    hw_t1 = dict(hw, run_at="2026-12-14T10:00:00Z")
+    hw_t1_eq = dict(hw, run_at="2026-12-14T10:00:00+00:00")
+    hw_t2 = dict(hw, run_at="2026-12-14T11:00:00Z")
+    assert SITE.hardware_status({"rows": [hw_t1, hw_t1_eq]})["count2Devices"] == 1
+    assert SITE.hardware_status({"rows": [hw_t1, hw_t2]})["count2Devices"] == 0
+    assert SITE.hardware_status({"rows": [hw_t2, hw_t1]})["count2Devices"] == 0
+
+    # R2 amendment fixed-point hardware closure in build_site.hardware_status:
+    # hardware stub on att_... upgrades a simulated acquisition sharing att_..., whose
+    # secondary direct digest upgrades a second unpermitted simulated acquisition.
+    d2_site = "sha256:" + "d" * 64
+    d3_site = "sha256:" + "e" * 64
+    aid_fp = "att_" + "f" * 16
+    hw_stub_fp = {
+        "attempt_id": aid_fp,
+        "device": hw["device"],
+        "source": "hardware",
+        "device_type": "qpu",
+        "counts": None,
+        "run_counts": None,
+        "counts_sha256": d2_site,
+        "ineligible_reasons": ["no_counts"],
+        "publication_permitted": False,
+    }
+    sim_a_fp = dict(
+        hw,
+        attempt_id=aid_fp,
+        counts=d2_site,
+        run_counts=d2_site,
+        extra_counts_sha256=[d3_site],
+        source="simulated",
+        device_type="simulator",
+        publication_permitted=True,
+    )
+    sim_b_fp = dict(
+        hw,
+        attempt_id=None,
+        counts=d3_site,
+        run_counts=d3_site,
+        source="simulated",
+        device_type="simulator",
+        publication_permitted=None,
+    )
+    st_fp = SITE.hardware_status({"rows": [sim_a_fp, sim_b_fp], "early_rows": [hw_stub_fp]})
+    assert st_fp["count1"] == [] and st_fp["weekly"] == 0

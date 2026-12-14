@@ -1024,7 +1024,10 @@ def _execution_conflicts(
 ) -> bool:
     options = counts.execution.options
     raw_device = attempt.get("device")
-    if raw_device is not None:
+    if raw_device is not None and not (
+        isinstance(raw_device, str)
+        and (not raw_device.strip() or raw_device.strip().lower() == "unknown")
+    ):
         device = _device_key(raw_device)
         if device is None or device not in {
             _device_key(counts.profile.id),
@@ -1280,15 +1283,19 @@ def reconcile_publication(
         value = record.get("publication_permitted")
         if value is not None and value is not True:
             restrictions.setdefault(group, []).append(value)
+
+    def _perm_rank(val: Any) -> tuple[int, str]:
+        return (0 if val is False else 1, json.dumps(val, sort_keys=True, default=str))
+
     reconciled: list[dict[str, Any]] = []
     for group, record in zip(groups[: len(records)], records, strict=True):
         copy = dict(record)
         own = copy.get("publication_permitted")
         found = restrictions.get(group)
-        if found and (own is None or own is True):
-            copy["publication_permitted"] = min(
-                found, key=lambda v: (v is not False, json.dumps(v, sort_keys=True, default=str))
-            )
+        if found:
+            best = min(found, key=_perm_rank)
+            if own is None or own is True or _perm_rank(best) < _perm_rank(own):
+                copy["publication_permitted"] = best
         reconciled.append(copy)
     return reconciled
 
@@ -1332,16 +1339,25 @@ def _canonical_digest(value: Any) -> str | None:
     return f"sha256:{hex_digest}"
 
 
-def _unnamed_substitute_id(record: Mapping[str, Any]) -> str:
-    """Canonical substitute ID for an unnamed non-acquisition record across raw and saved copies."""
-    if "no_counts" in _explicit_attempt_reasons(record):
+def _unnamed_substitute_id(record: Mapping[str, Any], *, is_raw: bool = False) -> str:
+    """Canonical substitute ID for an unnamed non-acquisition record across raw and saved copies.
+
+    When ``is_raw`` is True, always hashes the raw slot payload even if the record carries an
+    explicit ``no_counts`` reason or a legacy digest ``attempt_id``, matching ``attempt_row()``.
+    On saved stubs, normalizes valid 64-hex SHA-256 ``attempt_id`` spellings via
+    ``_canonical_digest()`` before comparing.
+    """
+    if not is_raw and "no_counts" in _explicit_attempt_reasons(record):
         raw_aid = record.get("attempt_id")
-        if isinstance(raw_aid, str) and raw_aid.startswith("sha256:"):
-            return raw_aid
         if raw_aid:
             if (canon := _canonical_digest(raw_aid)) is not None:
                 return canon
-            if isinstance(raw_aid, str | int | float | bool):
+            if isinstance(raw_aid, str):
+                stripped = raw_aid.strip()
+                if stripped.lower().startswith("sha256:"):
+                    return "sha256:" + stripped[7:].lower()
+                return stripped
+            if isinstance(raw_aid, int | float | bool):
                 return str(raw_aid)
             return json.dumps(raw_aid, sort_keys=True, separators=(",", ":"), default=str)
         return "meta:" + json.dumps(
@@ -1365,7 +1381,9 @@ def _unnamed_substitute_id(record: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _row_restriction_keys(record: Mapping[str, Any]) -> set[tuple[str, str]]:
+def _row_restriction_keys(
+    record: Mapping[str, Any], *, is_raw: bool = False
+) -> set[tuple[str, str]]:
     """Keys that link table rows and restriction sources into one transitive closure.
 
     Combines ``_run_keys`` (64-hex counts digests and unique ``att_...`` IDs) with row-identity
@@ -1378,7 +1396,7 @@ def _row_restriction_keys(record: Mapping[str, Any]) -> set[tuple[str, str]]:
     is_no_counts = "no_counts" in explicit_reasons
     run_c = record.get("run_counts")
     cnt_c = record.get("counts")
-    is_acq = (not is_no_counts) and (run_c is not None or cnt_c is not None)
+    is_acq = (not is_raw) and (not is_no_counts) and (run_c is not None or cnt_c is not None)
     if is_acq:
         primary = run_c if run_c is not None else cnt_c
         if isinstance(primary, str) and primary.strip():
@@ -1410,11 +1428,15 @@ def _row_restriction_keys(record: Mapping[str, Any]) -> set[tuple[str, str]]:
             if _is_list(raw_extra):
                 has_direct_digest = any(_canonical_digest(item) is not None for item in raw_extra)
         if not has_direct_digest:
-            keys.add(("unnamed_stub_empty", _unnamed_substitute_id(record)))
+            keys.add(("unnamed_stub_empty", _unnamed_substitute_id(record, is_raw=is_raw)))
     return keys
 
 
-def row_restriction_groups(records: Sequence[Mapping[str, Any]]) -> list[int]:
+def row_restriction_groups(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    raw_indices: set[int] | frozenset[int] = frozenset(),
+) -> list[int]:
     """Transitive restriction group index for each table row or restriction source."""
     parent = list(range(len(records)))
 
@@ -1426,38 +1448,49 @@ def row_restriction_groups(records: Sequence[Mapping[str, Any]]) -> list[int]:
 
     owner: dict[tuple[str, str], int] = {}
     for index, record in enumerate(records):
-        for key in _row_restriction_keys(record):
+        for key in _row_restriction_keys(record, is_raw=(index in raw_indices)):
             other = owner.setdefault(key, index)
             parent[find(index)] = find(other)
     return [find(i) for i in range(len(records))]
 
 
 def reconcile_publication_rows(
-    records: Sequence[Mapping[str, Any]], sources: Sequence[Mapping[str, Any]] = ()
+    records: Sequence[Mapping[str, Any]],
+    sources: Sequence[Mapping[str, Any]] = (),
+    *,
+    raw_sources: bool = False,
 ) -> list[dict[str, Any]]:
     """Copies of ``records`` with complete transitive publication-restriction closure.
 
     Applies one union-find over ``_row_restriction_keys`` across ``records`` and ``sources`` so
     restrictions propagate through counts digests, linked digests, unique attempt IDs, linked
     attempt IDs, acquisition row keys, and empty-direct-digest unnamed submission copies in one
-    complete closure without ever transferring positive permission.
+    complete closure without ever transferring positive permission. Pass ``raw_sources=True`` when
+    ``sources`` contains raw attempt records so their substitute IDs hash from raw slot fields.
     """
     everything = [*records, *sources]
-    groups = row_restriction_groups(everything)
+    raw_indices = (
+        frozenset(range(len(records), len(everything))) if raw_sources and sources else frozenset()
+    )
+    groups = row_restriction_groups(everything, raw_indices=raw_indices)
     restrictions: dict[int, list[Any]] = {}
     for group, record in zip(groups, everything, strict=True):
         value = record.get("publication_permitted")
         if value is not None and value is not True:
             restrictions.setdefault(group, []).append(value)
+
+    def _perm_rank(val: Any) -> tuple[int, str]:
+        return (0 if val is False else 1, json.dumps(val, sort_keys=True, default=str))
+
     reconciled: list[dict[str, Any]] = []
     for group, record in zip(groups[: len(records)], records, strict=True):
         copy = dict(record)
         own = copy.get("publication_permitted")
         found = restrictions.get(group)
-        if found and (own is None or own is True):
-            copy["publication_permitted"] = min(
-                found, key=lambda v: (v is not False, json.dumps(v, sort_keys=True, default=str))
-            )
+        if found:
+            best = min(found, key=_perm_rank)
+            if own is None or own is True or _perm_rank(best) < _perm_rank(own):
+                copy["publication_permitted"] = best
         reconciled.append(copy)
     return reconciled
 
@@ -2095,12 +2128,23 @@ def validate_saved_row_fields(
         "scheduled_role",
         "date",
         "run_at",
+        "planned_at",
         "source",
         "device_type",
     ):
         val = row.get(key)
         if val is not None and not isinstance(val, str):
             return f"saved row field {key!r} must be a string, not {type(val).__name__}"
+    planned_val = row.get("planned_at")
+    if planned_val is not None:
+        if not planned_val.strip():
+            return "saved row field 'planned_at' must be a valid ISO-8601 timestamp"
+        try:
+            parsed_planned = datetime.fromisoformat(planned_val.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return f"saved row field 'planned_at' is not a valid timestamp: {planned_val!r}"
+        if parsed_planned.tzinfo is None:
+            return f"saved row field 'planned_at' must include a timezone: {planned_val!r}"
     if reject_contradictory_source and _contradictory_source_type(row):
         return (
             f"saved row has conflicting source {row.get('source')!r}"

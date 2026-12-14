@@ -2128,3 +2128,63 @@ def test_historical_ibm_exception_excludes_no_counts_stubs_and_honors_singular_r
             assert len(set(row_restriction_groups([acq, *pair]))) == 1
             rec = reconcile_publication_rows([acq, *pair])
             assert rec[0]["publication_permitted"] is False
+
+    # R21-1, R21-2, R21-6, Opus N-2, R5-A: raw substitute hashing, canonical digest IDs,
+    # numeric permissions, deterministic ordering, planned_at validation, and blank devices.
+    from noisevault.qualification import attempt_contradicts
+
+    sub_upper = "  SHA256:" + "7" * 64 + "  "
+    deny_upper = dict(deny_stub, attempt_id=sub_upper)
+    link_lower = dict(link_stub, attempt_id=sub_id, linked_counts_sha256=[d_main])
+    for pair in ([deny_upper, link_lower], [link_lower, deny_upper]):
+        assert len(set(row_restriction_groups([acq, *pair]))) == 1
+        rec = reconcile_publication_rows([acq, *pair])
+        assert rec[0]["publication_permitted"] is False
+
+    raw_legacy = {
+        "attempt_id": sub_id,
+        "device": "aux",
+        "counts_sha256": d_main,
+        "publication_permitted": False,
+    }
+    raw_link = {"attempt_id": sub_id, "device": "aux", "linked_counts_sha256": [d_main]}
+    saved_same_id = dict(deny_stub, attempt_id=sub_id, publication_permitted=True)
+    assert row_restriction_groups([raw_legacy, saved_same_id], raw_indices={0}) == [0, 1]
+    assert row_restriction_groups([raw_legacy, raw_link], raw_indices={0, 1}) == [0, 0]
+    rec_raw = reconcile_publication_rows([acq], [raw_legacy], raw_sources=True)
+    assert rec_raw[0]["publication_permitted"] is False
+
+    # Numeric permission values (1, 1.0, 0) stay non-True and order-independent (Opus N-2 / R21-6).
+    for non_true in (1, 1.0, 0, "1", "pending"):
+        r_true = {"run_counts": d_main, "publication_permitted": True}
+        r_num = {"run_counts": d_main, "publication_permitted": non_true}
+        r_false = {"run_counts": d_main, "publication_permitted": False}
+        assert reconcile_publication_rows([r_true, r_num])[0]["publication_permitted"] == non_true
+        assert reconcile_publication_rows([r_num, r_true])[0]["publication_permitted"] == non_true
+        assert reconcile_publication_rows([r_false, r_num])[0]["publication_permitted"] is False
+        assert reconcile_publication_rows([r_num, r_false])[0]["publication_permitted"] is False
+    r_str_a = {"run_counts": d_main, "publication_permitted": "alpha"}
+    r_str_b = {"run_counts": d_main, "publication_permitted": "beta"}
+    assert (
+        reconcile_publication_rows([r_str_a, r_str_b])[0]["publication_permitted"]
+        == reconcile_publication_rows([r_str_b, r_str_a])[0]["publication_permitted"]
+    )
+
+    # R5-A: planned_at accepts ISO-8601 UTC timestamps and rejects malformed or naive values.
+    assert (
+        validate_saved_row_fields(
+            valid_row | {"planned_at": "2026-12-14T10:00:00Z"}, strict_primary=True
+        )
+        is None
+    )
+    for bad_planned in (123, True, "", "   ", "not-a-time", "2026-12-14T10:00:00"):
+        assert (
+            validate_saved_row_fields(valid_row | {"planned_at": bad_planned}, strict_primary=True)
+            is not None
+        )
+
+    # R5 / Opus F-2: missing, blank, or unknown device strings do not contradict counts device.
+    counts_garnet = _garnet_program_set({"shots": 200})
+    for blank_dev in (None, "", "   ", "unknown", "UNKNOWN"):
+        assert attempt_contradicts(counts_garnet, {"device": blank_dev}) is False
+    assert attempt_contradicts(counts_garnet, {"device": "other_qpu"}) is True
