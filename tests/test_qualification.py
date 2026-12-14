@@ -2055,3 +2055,40 @@ def test_historical_ibm_exception_excludes_no_counts_stubs_and_honors_singular_r
     assert run_groups([target_row, stub_multi]) == [0, 0]
     (reconciled_target,) = reconcile_publication([target_row], [stub_multi])
     assert reconciled_target["publication_permitted"] is False
+
+    # P5 & P3-A: shared saved-row validator checks numerics, reason types, secondary counts,
+    # and reconciled_attempt_ids invariants consistently across builders and site CLI.
+    from noisevault.qualification import parse_attempt_status, validate_saved_row_fields
+
+    assert parse_attempt_status({"status": "error"}) == (None, True)
+    assert parse_attempt_status({"status": True}) == (None, True)
+    assert parse_attempt_status({"status": "FAILED"}) == ("failed", False)
+
+    d_main = "sha256:" + "a" * 64
+    aid_a = "att_" + "a" * 16
+    aid_b = "att_" + "b" * 16
+    valid_row = {
+        "counts": d_main,
+        "run_counts": d_main,
+        "p_value": 0.25,
+        "shots": 1000,
+        "gates": {"factor": 1.2, "low": 1.0, "high": 1.4, "bound": None},
+        "ineligible_reasons": [],
+        "linked_attempt_ids": [aid_a],
+        "reconciled_attempt_ids": [aid_a],
+    }
+    assert validate_saved_row_fields(valid_row, strict_primary=True) is None
+    for bad_fields in (
+        {"p_value": True},
+        {"shots": False},
+        {"gates": []},
+        {"tvd_profile": float("nan")},
+        {"simulated_with": {"gates": True, "readout": 1.0}},
+        {"ineligible_reasons": "no_counts"},
+        {"ineligible_reason": ["no_counts"]},
+        {"counts": "sha256:" + "z" * 64},
+        {"reconciled_attempt_ids": ["not_unique"]},
+        {"reconciled_attempt_ids": [aid_b]},
+    ):
+        assert validate_saved_row_fields(valid_row | bad_fields, strict_primary=False) is not None
+        assert validate_saved_row_fields(valid_row | bad_fields, strict_primary=True) is not None

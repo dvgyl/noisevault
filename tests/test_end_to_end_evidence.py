@@ -2796,3 +2796,19 @@ def test_anonymous_and_named_live_originals_keep_claim_identities_order_independ
         assert "contradictory_attempt" in z_op["rows"][0]["ineligible_reasons"]
         assert z_op["summary"]["count_2_devices"] == 0
         assert site.hardware_status(z_op)["count2Devices"] == 0
+
+    # R19-5 & N3-A parity on Braket fixture: named live run + own claim + unnamed claim give the
+    # same contradictory (2, 1) and Count 2 = 0 across raw, saved, and mixed forms and reloads.
+    unnamed_claim = {k: v for k, v in own_claim.items() if k != "attempt_id"}
+    for saved_in, raw_in in (
+        ([], [own_claim, unnamed_claim]),
+        ([table_script.attempt_row(unnamed_claim)], [own_claim]),
+        ([table_script.attempt_row(own_claim)], [unnamed_claim]),
+    ):
+        z_mix = table_script.build(f_named, early_rows=saved_in, attempts=raw_in)
+        live_row = next(r for r in z_mix["rows"] if r.get("counts"))
+        assert "contradictory_attempt" in live_row["ineligible_reasons"]
+        assert z_mix["summary"]["count_2_devices"] == 0
+        assert site.hardware_status(z_mix)["count2Devices"] == 0
+        per = z_mix["summary"]["per_device"][live_row["device"]]
+        assert (per["attempted"], per["acquired"]) == (2, 1)

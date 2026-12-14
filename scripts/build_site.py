@@ -31,6 +31,7 @@ from noisevault.profile import gate_stats, qubit_medians  # noqa: E402
 from noisevault.qualification import (  # noqa: E402
     publication_permitted,
     reconcile_publication,
+    validate_saved_row_fields,
 )
 
 INDEX = json.loads((Path(nv.__file__).parent / "data" / "profiles" / "index.json").read_text())
@@ -336,64 +337,32 @@ def _is_site_no_counts(row: Mapping[str, Any]) -> bool:
 
 
 def _site_row_validation_error(row: Mapping[str, Any]) -> str | None:
-    """Return an error description when ``row`` carries malformed digests or invalid markers."""
-    if not isinstance(row, Mapping):
-        return "table row must be a JSON object"
-    for key in ("counts", "run_counts"):
-        val = row.get(key)
-        if val is not None and (
-            not isinstance(val, str)
-            or not val.strip().lower().startswith("sha256:")
-            or len(val.strip()) <= 7
-        ):
-            return f"saved row field {key!r} is not a valid SHA-256 digest: {val!r}"
-    cs = row.get("counts_sha256")
-    if cs is not None and _site_digest(cs) is None:
-        return f"saved row field 'counts_sha256' is not a valid SHA-256 digest: {cs!r}"
-    for list_field in ("extra_counts_sha256", "linked_counts_sha256"):
-        raw_list = row.get(list_field)
-        if raw_list is not None:
-            if not isinstance(raw_list, list):
-                return f"saved row field {list_field!r} must be a list of SHA-256 digests"
-            for item in raw_list:
-                if not isinstance(item, str) or _site_digest(item) is None:
-                    return (
-                        f"saved row field {list_field!r} holds an invalid SHA-256 digest: {item!r}"
-                    )
-    linked_ids = row.get("linked_attempt_ids")
-    if linked_ids is not None and (
-        not isinstance(linked_ids, list) or not all(isinstance(x, str) for x in linked_ids)
-    ):
-        return "saved row field 'linked_attempt_ids' must be a list of strings"
-    for marker in (
-        "status_unspecified",
-        "scheduled_role_unspecified",
-        "source_unspecified",
-        "has_invalid_counts_claim",
-    ):
-        val = row.get(marker)
-        if val is not None and not isinstance(val, bool):
-            return f"saved row field {marker!r} must be a boolean, not {type(val).__name__}"
-    is_acq = (not _is_site_no_counts(row)) and (
-        row.get("run_counts") is not None or row.get("counts") is not None
-    )
-    if row.get("status_unspecified") is True and (is_acq or row.get("completion") != "failed"):
-        return "saved row field 'status_unspecified' may be true only on a failed no_counts stub"
-    if row.get("scheduled_role_unspecified") is True and (
-        is_acq or row.get("scheduled_role") != "unknown"
-    ):
-        return (
-            "saved row field 'scheduled_role_unspecified' may be true only on an unknown-role"
-            " no_counts stub"
-        )
-    if row.get("source_unspecified") is True and (
-        is_acq or row.get("source") != "hardware" or row.get("device_type") != "qpu"
-    ):
-        return (
-            "saved row field 'source_unspecified' may be true only on an unspecified-source"
-            " hardware no_counts stub"
-        )
-    return None
+    """Return an error description when ``row`` carries malformed digests, numerics, or markers."""
+    return validate_saved_row_fields(row, strict_primary=False, reject_contradictory_source=False)
+
+
+def _site_direct_digest_keys(row: Mapping[str, Any]) -> set[str]:
+    """Direct counts digest keys (without ``sha256:``) claimed by ``row`` (excluding
+    restriction-only ``linked_counts_sha256``)."""
+    found: set[str] = set()
+    for field in ("run_counts", "counts", "counts_sha256"):
+        val = row.get(field)
+        if isinstance(val, str) and val.strip():
+            found.add(val.strip().lower().removeprefix("sha256:"))
+    raw_extra = row.get("extra_counts_sha256")
+    if isinstance(raw_extra, list | tuple):
+        for item in raw_extra:
+            if (d := _site_digest(item)) is not None:
+                found.add(d.removeprefix("sha256:"))
+    return found
+
+
+def _has_site_explicit_hardware(row: Mapping[str, Any]) -> bool:
+    """True when ``row`` carries explicit hardware evidence (ignoring ``source_unspecified`` only
+    on a valid ``no_counts`` stub, never on an acquisition)."""
+    if row.get("source_unspecified") is True and _is_site_no_counts(row):
+        return False
+    return row.get("source") == "hardware" or row.get("device_type") == "qpu"
 
 
 def _has_conflicting_secondary_digest(copies: Sequence[Mapping[str, Any]]) -> bool:
@@ -428,7 +397,9 @@ def _has_conflicting_secondary_digest(copies: Sequence[Mapping[str, Any]]) -> bo
     return False
 
 
-def _merge_site_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _merge_site_copies(
+    copies: Sequence[Mapping[str, Any]], *, external_hw: bool = False
+) -> dict[str, Any]:
     """Merge duplicate copies of one hardware acquisition conservatively before site rendering."""
     chosen = dict(
         min(copies, key=lambda c: json.dumps(c, sort_keys=True, separators=(",", ":"), default=str))
@@ -450,7 +421,7 @@ def _merge_site_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     ):
         reasons.add("contradictory_attempt")
     intra_bad = [c for c in copies if _has_contradictory_source_type(c)]
-    has_hw = any(c.get("source") == "hardware" or c.get("device_type") == "qpu" for c in copies)
+    has_hw = external_hw or any(_has_site_explicit_hardware(c) for c in copies)
     has_sim = any(
         c.get("source") == "simulated" or c.get("device_type") == "simulator" for c in copies
     )
@@ -627,6 +598,11 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     rec_rows = joined[: len(given)]
     rec_early = joined[len(given) :]
 
+    explicit_hw_keys: set[str] = set()
+    for r in (*rec_rows, *rec_early):
+        if _has_site_explicit_hardware(r):
+            explicit_hw_keys.update(_site_direct_digest_keys(r))
+
     grouped: dict[str, list[Mapping[str, Any]]] = {}
     in_early: set[str] = set()
     for is_early, bucket in ((False, rec_rows), (True, rec_early)):
@@ -643,9 +619,10 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     rows: list[Mapping[str, Any]] = []
     early: list[Mapping[str, Any]] = []
     for key, copies in grouped.items():
-        if not any(_is_hardware_row(c) for c in copies):
+        ext_hw = key in explicit_hw_keys
+        if not ext_hw and not any(_is_hardware_row(c) for c in copies):
             continue
-        merged = _merge_site_copies(copies)
+        merged = _merge_site_copies(copies, external_hw=ext_hw)
         if not (
             _is_hardware_row(merged)
             and not _has_contradictory_source_type(merged)
@@ -663,7 +640,7 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     qualified_rows = [r for r in rows if _is_site_qualified(r)]
     count1 = sorted(
         {
-            str(r["vendor"])
+            r["vendor"].strip()
             for r in all_hw
             if _is_site_hardware_scored(r)
             and publication_permitted(r)
@@ -673,7 +650,7 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     )
     count2 = sorted(
         {
-            str(r["vendor"])
+            r["vendor"].strip()
             for r in qualified_rows
             if isinstance(r.get("vendor"), str) and r["vendor"].strip()
         }

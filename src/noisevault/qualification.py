@@ -865,6 +865,11 @@ def _parse_attempt_status(attempt: Mapping[str, Any]) -> tuple[CompletionStatus 
     return (_worst(_COMPLETION_ORDER, *found) if found else None), invalid
 
 
+def parse_attempt_status(attempt: Mapping[str, Any]) -> tuple[CompletionStatus | None, bool]:
+    """The most restrictive completion that an attempt records, and whether a status is invalid."""
+    return _parse_attempt_status(attempt)
+
+
 def _attempt_status(attempt: Mapping[str, Any]) -> CompletionStatus | None:
     """The most restrictive completion that an attempt records, or None when it records none."""
     return _parse_attempt_status(attempt)[0]
@@ -1905,3 +1910,253 @@ def _split_status(
     if len(held_out) < min_held_out:
         return False, "held_out_below_min"
     return True, None
+
+
+def _is_valid_sha256_digest(value: Any) -> bool:
+    hex_part = _hex_digest(value)
+    return hex_part is not None and _HEX64.fullmatch(hex_part) is not None
+
+
+def _check_saved_finite_number(val: Any, label: str, *, allow_none: bool = True) -> str | None:
+    if val is None:
+        return None if allow_none else f"saved row field {label!r} must be a finite number"
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        return f"saved row field {label!r} must be a finite number, not {type(val).__name__}"
+    try:
+        finite = math.isfinite(val)
+    except OverflowError:
+        finite = False
+    if not finite:
+        return f"saved row field {label!r} must be a finite number"
+    return None
+
+
+def validate_saved_row_fields(
+    row: Mapping[str, Any],
+    *,
+    strict_primary: bool = False,
+    reject_contradictory_source: bool = False,
+) -> str | None:
+    """Validate every digest, list, marker, reason, and numeric field of a saved realism-table row.
+
+    Returns an error description string on the first invalid field, or ``None`` when valid.
+    Shared by ``scripts/build_realism_table.py`` and ``scripts/build_site.py`` so strict builders,
+    direct summary/Markdown renderers, and the website CLI enforce the same field rules.
+    """
+    if not isinstance(row, Mapping):
+        return f"saved row must be a JSON object, not {type(row).__name__}"
+    for key in (
+        "counts",
+        "run_counts",
+        "counts_sha256",
+        "attempt_id",
+        "device",
+        "vendor",
+        "technology",
+        "route",
+        "scheduled_role",
+        "date",
+        "run_at",
+        "source",
+        "device_type",
+    ):
+        val = row.get(key)
+        if val is not None and not isinstance(val, str):
+            return f"saved row field {key!r} must be a string, not {type(val).__name__}"
+    if reject_contradictory_source and _contradictory_source_type(row):
+        return (
+            f"saved row has conflicting source {row.get('source')!r}"
+            f" and device_type {row.get('device_type')!r}"
+        )
+
+    raw_reasons = row.get("ineligible_reasons")
+    if raw_reasons is not None:
+        valid_seq = (
+            isinstance(raw_reasons, list)
+            if strict_primary
+            else isinstance(raw_reasons, list | tuple)
+        )
+        if not valid_seq or not all(isinstance(x, str) for x in raw_reasons):
+            return "saved row field 'ineligible_reasons' must be a list of strings"
+    single_reason = row.get("ineligible_reason")
+    if single_reason is not None and not isinstance(single_reason, str):
+        return (
+            "saved row field 'ineligible_reason' must be a string,"
+            f" not {type(single_reason).__name__}"
+        )
+
+    linked_raw = row.get("linked_attempt_ids")
+    if linked_raw is not None and (
+        not isinstance(linked_raw, list) or not all(isinstance(x, str) for x in linked_raw)
+    ):
+        return "saved row field 'linked_attempt_ids' must be a list of strings"
+
+    reconciled_raw = row.get("reconciled_attempt_ids")
+    if reconciled_raw is not None:
+        if not isinstance(reconciled_raw, list) or not all(
+            isinstance(x, str) and _UNIQUE_ATTEMPT_ID.fullmatch(x) for x in reconciled_raw
+        ):
+            return "saved row field 'reconciled_attempt_ids' must be a list of unique attempt IDs"
+        linked_set = set(linked_raw) if isinstance(linked_raw, list) else set()
+        if any(uid not in linked_set for uid in reconciled_raw):
+            return (
+                "saved row field 'reconciled_attempt_ids' entries must also appear in"
+                " 'linked_attempt_ids'"
+            )
+
+    for list_field in ("extra_counts_sha256", "linked_counts_sha256"):
+        raw_list = row.get(list_field)
+        if raw_list is not None:
+            if not isinstance(raw_list, list):
+                return f"saved row field {list_field!r} must be a list of SHA-256 digests"
+            for item in raw_list:
+                if not _is_valid_sha256_digest(item):
+                    return (
+                        f"saved row field {list_field!r} holds an invalid SHA-256 digest: {item!r}"
+                    )
+
+    cs = row.get("counts_sha256")
+    if cs is not None and not _is_valid_sha256_digest(cs):
+        return f"saved row field 'counts_sha256' is not a valid SHA-256 digest: {cs!r}"
+
+    run_c = row.get("run_counts")
+    cnt_c = row.get("counts")
+    if strict_primary:
+        for key, val in (("counts", cnt_c), ("run_counts", run_c)):
+            if val is not None and not _is_valid_sha256_digest(val):
+                return f"saved row field {key!r} is not a valid SHA-256 digest: {val!r}"
+    else:
+        for key, val in (("counts", cnt_c), ("run_counts", run_c)):
+            if val is not None and (
+                not val.strip().lower().startswith("sha256:") or len(val.strip()) <= 7
+            ):
+                return f"saved row field {key!r} is not a valid SHA-256 digest: {val!r}"
+        if (
+            run_c is not None
+            and cnt_c is not None
+            and cnt_c.strip().lower() != run_c.strip().lower()
+            and not _is_valid_sha256_digest(cnt_c)
+        ):
+            return f"saved row field 'counts' is not a valid SHA-256 digest: {cnt_c!r}"
+
+    for marker in (
+        "status_unspecified",
+        "scheduled_role_unspecified",
+        "source_unspecified",
+        "has_invalid_counts_claim",
+    ):
+        val = row.get(marker)
+        if val is not None and not isinstance(val, bool):
+            return f"saved row field {marker!r} must be a boolean, not {type(val).__name__}"
+
+    explicit_reasons: set[str] = set()
+    if isinstance(raw_reasons, list | tuple):
+        explicit_reasons.update(x for x in raw_reasons if x)
+    if isinstance(single_reason, str) and single_reason:
+        explicit_reasons.add(single_reason)
+    is_acq = ("no_counts" not in explicit_reasons) and (run_c is not None or cnt_c is not None)
+    if row.get("status_unspecified") is True and (is_acq or row.get("completion") != "failed"):
+        return "saved row field 'status_unspecified' may be true only on a failed no_counts stub"
+    if row.get("scheduled_role_unspecified") is True and (
+        is_acq or row.get("scheduled_role") != "unknown"
+    ):
+        return (
+            "saved row field 'scheduled_role_unspecified' may be true only on an unknown-role"
+            " no_counts stub"
+        )
+    if row.get("source_unspecified") is True and (
+        is_acq or row.get("source") != "hardware" or row.get("device_type") != "qpu"
+    ):
+        return (
+            "saved row field 'source_unspecified' may be true only on a default hardware"
+            " no_counts stub"
+        )
+
+    for key in (
+        "p_value",
+        "dispersion",
+        "tvd_profile",
+        "tvd_fitted",
+        "deviance",
+        "dof",
+        "shots",
+        "impossible_shots",
+        "unresolved_shots",
+    ):
+        if key in row:
+            if (err := _check_saved_finite_number(row.get(key), key, allow_none=True)) is not None:
+                return err
+
+    from pydantic import ValidationError
+
+    from .profile import ErrorFactor
+
+    for axis in ("gates", "readout"):
+        factor = row.get(axis)
+        if factor is None:
+            continue
+        if not isinstance(factor, Mapping):
+            return f"saved row field {axis!r} must be a JSON object, not {type(factor).__name__}"
+        if "not_identified" in factor:
+            continue
+        if "factor" in factor:
+            if (
+                err := _check_saved_finite_number(
+                    factor.get("factor"), f"{axis}.factor", allow_none=False
+                )
+            ) is not None:
+                return err
+        for bound_key in ("low", "high"):
+            if bound_key in factor:
+                if (
+                    err := _check_saved_finite_number(
+                        factor.get(bound_key), f"{axis}.{bound_key}", allow_none=True
+                    )
+                ) is not None:
+                    return err
+        try:
+            ErrorFactor.model_validate(factor)
+        except (ValidationError, OverflowError):
+            return f"saved row field {axis!r} is not a valid error factor"
+
+    held = row.get("held_out")
+    if held is not None:
+        if not isinstance(held, Mapping):
+            return f"saved row field 'held_out' must be a JSON object, not {type(held).__name__}"
+        for key in (
+            "circuits",
+            "circuits_scored",
+            "mean_tvd_profile",
+            "mean_tvd_fitted",
+            "mean_brier_profile",
+            "mean_brier_fitted",
+            "mean_log_loss_profile",
+            "mean_log_loss_fitted",
+            "log_gain",
+            "quadratic_gain",
+            "worst_ideal_error",
+        ):
+            if key in held:
+                if (
+                    err := _check_saved_finite_number(
+                        held.get(key), f"held_out.{key}", allow_none=True
+                    )
+                ) is not None:
+                    return err
+
+    sim_with = row.get("simulated_with")
+    if sim_with is not None:
+        if not isinstance(sim_with, Mapping):
+            return (
+                "saved row field 'simulated_with' must be a JSON object,"
+                f" not {type(sim_with).__name__}"
+            )
+        for axis in ("gates", "readout"):
+            if (
+                err := _check_saved_finite_number(
+                    sim_with.get(axis), f"simulated_with.{axis}", allow_none=False
+                )
+            ) is not None:
+                return err
+
+    return None

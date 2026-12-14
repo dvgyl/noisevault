@@ -612,3 +612,60 @@ def test_site_rejects_duplicate_json_keys_and_matches_table_on_secondary_digests
         )
         assert proc_bad.returncode == 1, bad_extra
         assert not (bad_out / "index.html").exists(), bad_extra
+
+    # R19-15 & Opus N-1: site CLI and direct reports reject invalid numerics, secondary non-hex
+    # counts, wrong-typed reasons, and invalid reconciled_attempt_ids even beside a valid copy.
+    for idx, bad_extra in enumerate(
+        (
+            {"p_value": True},
+            {"gates": []},
+            {"shots": False},
+            {"counts": "sha256:" + "z" * 64},
+            {"ineligible_reasons": "no_counts"},
+            {"ineligible_reason": ["no_counts"]},
+            {"reconciled_attempt_ids": ["att_" + "f" * 16]},
+        )
+    ):
+        bad_row = dict(hw, **bad_extra)
+        pair = [hw, bad_row]
+        assert TABLES.summary_counts(pair)["count_2_devices"] == 0, bad_extra
+        assert SITE.hardware_status({"rows": pair, "early_rows": []})["count2Devices"] == 0
+        bad_path = tmp_path / f"bad_r19_{idx}.json"
+        bad_out = tmp_path / f"bad_r19_out_{idx}"
+        bad_path.write_text(json.dumps({"rows": pair}), encoding="utf-8")
+        proc_bad = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "build_site.py"),
+                "--table",
+                str(bad_path),
+                "--out",
+                str(bad_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_bad.returncode == 1, bad_extra
+        assert not (bad_out / "index.html").exists(), bad_extra
+
+    # R19-4 & R19-16: direct hardware stub upgrades simulated row before site filtering,
+    # nonblank names match between table and site, and early rows never render qualified.
+    sim_unperm = dict(hw, source="simulated", device_type="simulator", publication_permitted=None)
+    hw_stub = TABLES.attempt_row(
+        {
+            "attempt_id": "att_" + "9" * 16,
+            "counts_sha256": hw["run_counts"],
+            "source": "hardware",
+            "status": "collected",
+            "device": hw["device"],
+        }
+    )
+    assert SITE.hardware_status({"rows": [sim_unperm], "early_rows": [hw_stub]})["count1"] == []
+    for blank_field in ("device", "vendor"):
+        blank_row = dict(hw, **{blank_field: "   "})
+        s_sum = TABLES.summary_counts([blank_row])
+        s_site = SITE.hardware_status({"rows": [blank_row], "early_rows": []})
+        assert s_sum["count_2_devices"] == s_site["count2Devices"]
+        assert s_sum["count_1_vendor_names"] == s_site["count1"]
+    assert "| qualified |" not in TABLES.markdown({"rows": [hw], "early_rows": [hw]}, "R")
