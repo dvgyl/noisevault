@@ -13,6 +13,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal, cast, get_args
 
 from .counts import (
@@ -479,13 +480,40 @@ def _qualification(
     )
 
 
+def _parse_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except (ValueError, OverflowError):
+        return None
+    if parsed.tzinfo is None:
+        return None
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError:
+        return None
+
+
+def _contradictory_source_type(record: Mapping[str, Any]) -> bool:
+    source = record.get("source")
+    device_type = record.get("device_type")
+    return (source == "hardware" and device_type == "simulator") or (
+        source == "simulated" and device_type == "qpu"
+    )
+
+
 def qualify_attempt(attempt: Mapping[str, Any]) -> Qualification:
     """Build a descriptive Qualification for an attempt record without a counts file."""
-    device_type: DeviceType = (
-        "simulator"
-        if attempt.get("device_type") == "simulator" or attempt.get("source") == "simulated"
-        else "qpu"
-    )
+    contradictory_type = _contradictory_source_type(attempt)
+    if contradictory_type:
+        device_type: DeviceType = "qpu"
+    elif attempt.get("source") == "simulated":
+        device_type = "simulator"
+    elif attempt.get("source") is None and attempt.get("device_type") == "simulator":
+        device_type = "simulator"
+    else:
+        device_type = "qpu"
     route_raw = attempt.get("route")
     route = route_raw.strip() if isinstance(route_raw, str) and route_raw.strip() else "unknown"
 
@@ -505,6 +533,8 @@ def qualify_attempt(attempt: Mapping[str, Any]) -> Qualification:
         completion = "partial" if status_raw == "partial" else "failed"
 
     reasons: list[IneligibleReason] = []
+    if contradictory_type:
+        _add(reasons, "contradictory_attempt")
     if invalid_status:
         _add(reasons, "unreconciled_attempt")
     raw_reasons = attempt.get("ineligible_reasons")
@@ -1026,6 +1056,19 @@ def _execution_conflicts(
         not isinstance(claimed_route, str) or claimed_route.strip() != route
     ):
         return True
+    expected_source = counts.source
+    expected_device_type = "simulator" if counts.source == "simulated" else "qpu"
+    raw_source = attempt.get("source")
+    if raw_source is not None and raw_source != expected_source:
+        return True
+    raw_device_type = attempt.get("device_type")
+    if raw_device_type is not None and raw_device_type != expected_device_type:
+        return True
+    raw_run_at = attempt.get("run_at")
+    if raw_run_at is not None:
+        parsed_run_at = _parse_utc(raw_run_at)
+        if parsed_run_at is None or parsed_run_at != counts.run_at.astimezone(UTC):
+            return True
     mine, theirs = options.get("series"), attempt.get("series")
     if theirs is not None:
         if not isinstance(theirs, Mapping):

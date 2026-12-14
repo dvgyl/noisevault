@@ -264,6 +264,27 @@ def _site_completion(raw: Any) -> tuple[str | None, bool]:
     return str(raw), True
 
 
+_HELD_OUT_SCORE_KEYS = (
+    "mean_tvd_profile",
+    "mean_tvd_fitted",
+    "log_gain",
+    "quadratic_gain",
+    "mean_brier_profile",
+    "mean_brier_fitted",
+    "mean_log_loss_profile",
+    "mean_log_loss_fitted",
+    "worst_ideal_error",
+)
+
+
+def _has_contradictory_source_type(r: Mapping[str, Any]) -> bool:
+    source = r.get("source")
+    device_type = r.get("device_type")
+    return (source == "hardware" and device_type == "simulator") or (
+        source == "simulated" and device_type == "qpu"
+    )
+
+
 def _is_hardware_row(r: Mapping[str, Any]) -> bool:
     source = r.get("source")
     if source == "hardware":
@@ -358,11 +379,19 @@ def _merge_site_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return chosen
 
 
+def _has_valid_held_out_score(held: Any) -> bool:
+    if not isinstance(held, Mapping):
+        return False
+    return any(_is_finite_number(held.get(k)) for k in _HELD_OUT_SCORE_KEYS)
+
+
 def _is_site_hardware_scored(r: Mapping[str, Any]) -> bool:
+    if _has_contradictory_source_type(r):
+        return False
     scored = (
-        r.get("tvd_profile") is not None
-        or r.get("held_out") is not None
-        or (r.get("deviance") is not None and r.get("dof") is not None)
+        _is_finite_number(r.get("tvd_profile"))
+        or _has_valid_held_out_score(r.get("held_out"))
+        or (_is_finite_number(r.get("deviance")) and _is_finite_number(r.get("dof")))
     )
     return (
         _is_hardware_row(r)
@@ -401,6 +430,8 @@ def _hardware(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
         merged = _merge_site_copies(copies)
         if (
             _is_hardware_row(merged)
+            and not _has_contradictory_source_type(merged)
+            and not any(_has_contradictory_source_type(c) for c in copies)
             and publication_permitted(merged)
             and _site_completion(merged.get("completion"))[0] != "failed"
         ):
@@ -474,6 +505,8 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
         merged = _merge_site_copies(copies)
         if not (
             _is_hardware_row(merged)
+            and not _has_contradictory_source_type(merged)
+            and not any(_has_contradictory_source_type(c) for c in copies)
             and publication_permitted(merged)
             and _site_completion(merged.get("completion"))[0] != "failed"
         ):

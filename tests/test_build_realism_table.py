@@ -1961,9 +1961,28 @@ def test_an_anonymous_saved_row_holds_one_attempt_of_shared_counts(
     ]
     for private in tables:
         assert _stats(private, "line") == (2, 1)
-        (other,) = private["rows"]
-        assert other["run_counts"] is None and other["attempt_id"] == OTHER_AID
-        assert len(private["early_rows"]) == 1
+        if saved_id is not None:
+            (other,) = private["rows"]
+            assert other["run_counts"] is None and other["attempt_id"] == OTHER_AID
+            assert len(private["early_rows"]) == 1
+        else:
+            # J5-A: an ambiguous anonymous saved row persists both conflicting named submissions
+            # as digest-bearing no_counts stubs in early_rows so reloads remain stable at (2, 1).
+            assert private["rows"] == []
+            stub_ids = {
+                r["attempt_id"]
+                for r in private["early_rows"]
+                if "no_counts" in (r.get("ineligible_reasons") or ())
+            }
+            assert stub_ids == {AID, OTHER_AID}
+            acq = next(
+                r
+                for r in private["early_rows"]
+                if "no_counts" not in (r.get("ineligible_reasons") or ())
+            )
+            assert acq["attempt_id"] is None and acq["linked_attempt_ids"] == sorted(
+                [AID, OTHER_AID]
+            )
     assert tables[0] == tables[1]
     public = script.build(tmp_path, attempts=claims, early_rows=[saved])
     assert public["rows"] == [] and "early_rows" not in public
@@ -1986,12 +2005,21 @@ def test_an_anonymous_saved_row_without_counts_files_keeps_each_other_known_atte
     ]
     for public in tables:
         assert _stats(public, "iqm_garnet") == (2, 1)
-        (kept,) = public["early_rows"]
-        assert kept["run_counts"] == old["run_counts"]
-        (other,) = public["rows"]
-        assert other["run_counts"] is None
-        assert other["attempt_id"] == OTHER_AID
         assert public["summary"]["distinct_runs"] == 1
+        if saved_id is not None:
+            (kept,) = public["early_rows"]
+            assert kept["run_counts"] == old["run_counts"]
+            (other,) = public["rows"]
+            assert other["run_counts"] is None
+            assert other["attempt_id"] == OTHER_AID
+        else:
+            assert public["rows"] == []
+            stub_ids = {
+                r["attempt_id"]
+                for r in public["early_rows"]
+                if "no_counts" in (r.get("ineligible_reasons") or ())
+            }
+            assert stub_ids == {AID, OTHER_AID}
     assert tables[0] == tables[1]
     # A single attempt of the run stays the one attempt of the anonymous saved row.
     alone = script.build(None, attempts=claims[:1], early_rows=[old])
@@ -2659,3 +2687,137 @@ def test_r14_stub_links_raw_parity_copy_merging_legacy_ids_and_numerics(
     )
     assert z_diff_ts["rows"][0]["interval_eligible"] is False
     assert "contradictory_attempt" in z_diff_ts["rows"][0]["ineligible_reasons"]
+
+
+def test_r15_group_links_pending_stubs_anonymous_ambiguity_ibm_perm_and_direct_checks(
+    tmp_path: Path,
+) -> None:
+    def _reload(z: dict[str, Any], name: str) -> list[dict[str, Any]]:
+        p = tmp_path / f"{name}.json"
+        p.write_text(json.dumps(z), encoding="utf-8")
+        return script.load_early_rows(p)
+
+    saved = _saved_early(interval_eligible=False)
+    digest = saved["run_counts"]
+    claim_a = _claim(saved, attempt_id=AID, publication_permitted=True)
+    stub_a = script.attempt_row(claim_a)
+    deny_b = {"attempt_id": OTHER_AID, "status": "submitted", "publication_permitted": False}
+
+    # R15-1 (A1): dropping a stub with linked_attempt_ids=[A, B] preserves B on the saved
+    # acquisition so a reload + denial of B hides the run.
+    pair_a1 = [saved, dict(stub_a, linked_attempt_ids=[AID, OTHER_AID])]
+    first_a1 = script.build(None, early_rows=pair_a1)
+    assert OTHER_AID in (first_a1["early_rows"][0].get("linked_attempt_ids") or ())
+    later_a1 = script.build(None, early_rows=_reload(first_a1, "a1"), attempts=[deny_b])
+    assert later_a1["summary"]["count_1_vendors"] == 0 and digest not in json.dumps(later_a1)
+
+    # R15-5 (A2): contradictory source/device_type on raw attempts without permission stay private,
+    # and conflicting copies keep hardware classification + contradictory_attempt.
+    for src, kind in (("hardware", "qpu"), ("hardware", "simulator"), ("simulated", "qpu")):
+        raw_bad = dict(
+            claim_a, source=src, device_type=kind, status="submitted", publication_permitted=None
+        )
+        z_a2 = script.build(None, attempts=[raw_bad])
+        assert z_a2["rows"] == []
+    z_a2_priv = script.build(
+        None,
+        attempts=[
+            dict(claim_a, source="hardware", device_type="qpu", status="submitted"),
+            dict(claim_a, source="simulated", device_type="simulator", status="submitted"),
+        ],
+        include_unpermitted=True,
+    )
+    assert z_a2_priv["rows"][0]["source"] == "hardware"
+    assert z_a2_priv["rows"][0]["device_type"] == "qpu"
+    assert "contradictory_attempt" in z_a2_priv["rows"][0]["ineligible_reasons"]
+
+    # R15-8 (A3) & Opus R15-2: two conflicting named submissions on an anonymous saved acquisition
+    # stay (2, 1) with measured completion preserved in both ID orders and across repeated reloads.
+    stub_one = dict(stub_a, run_counts=digest)
+    stub_two = dict(
+        script.attempt_row(dict(claim_a, attempt_id=OTHER_AID, status="failed")),
+        run_counts=digest,
+    )
+    for uid in (None, AID):
+        for idx, order in enumerate(([stub_one, stub_two], [stub_two, stub_one])):
+            z1 = script.build(None, early_rows=[dict(saved, attempt_id=uid), *order])
+            z2 = script.build(None, early_rows=_reload(z1, f"a3_{uid}_{idx}_1"))
+            z3 = script.build(None, early_rows=_reload(z2, f"a3_{uid}_{idx}_2"))
+            for z in (z1, z2, z3):
+                assert _stats(z, "iqm_garnet") == (2, 1)
+                assert z["summary"]["count_1_vendors"] == 1
+    for fail_id, ok_id in ((AID, OTHER_AID), (OTHER_AID, AID)):
+        raw_f = dict(claim_a, attempt_id=fail_id, counts_sha256=digest, status="failed")
+        raw_ok = dict(claim_a, attempt_id=ok_id, counts_sha256=digest, status="collected")
+        z_r1 = script.build(
+            None, early_rows=[dict(saved, attempt_id=None)], attempts=[raw_f, raw_ok]
+        )
+        z_r2 = script.build(None, early_rows=_reload(z_r1, f"r15_2_{fail_id}"))
+        assert _stats(z_r1, "iqm_garnet") == (2, 1) and _stats(z_r2, "iqm_garnet") == (2, 1)
+
+    # R15-9 (A4): a saved pending stub merges an incoming raw failure before counts arrive.
+    raw_fail = dict(claim_a, status="failed")
+    mixed_a4 = script.build(None, attempts=[raw_fail], early_rows=[stub_a])
+    assert mixed_a4["early_rows"][0]["completion"] == "failed"
+    later_a4 = script.build(None, early_rows=[saved, *_reload(mixed_a4, "a4")])
+    assert later_a4["early_rows"][0]["completion"] == "failed"
+    assert later_a4["summary"]["count_1_vendors"] == 0
+
+    # R15-10 (C & A5): permission-only record with no status keeps historical IBM runs complete,
+    # and sparse saved/raw stubs without a role preserve an acquisition's known cohort.
+    ibm_rows = script.load_early_rows(ROOT / "docs" / "realism" / "table.json")
+    d0 = ibm_rows[0]["run_counts"]
+    for atts in (
+        [],
+        [{"counts_sha256": d0, "publication_permitted": True}],
+        [{"counts_sha256": d0, "status": "collected", "publication_permitted": True}],
+    ):
+        z_ibm = script.build(None, early_rows=ibm_rows, attempts=atts)
+        r0 = next(r for r in z_ibm["early_rows"] if r.get("run_counts") == d0)
+        assert z_ibm["summary"]["distinct_runs"] == 8 and r0["completion"] == "complete"
+    sparse = {"attempt_id": AID, "status": "submitted", "publication_permitted": True}
+    z_sp_raw = script.build(None, early_rows=[saved], attempts=[sparse])
+    z_sp_sav = script.build(None, early_rows=[saved, script.attempt_row(sparse)])
+    assert z_sp_raw["early_rows"][0]["scheduled_role"] == "early"
+    assert z_sp_sav["early_rows"][0]["scheduled_role"] == "early"
+    assert (
+        z_sp_raw["summary"]["count_1_vendors"] == 1 and z_sp_sav["summary"]["count_1_vendors"] == 1
+    )
+    z_perm_only = script.build(
+        None, early_rows=[saved], attempts=[{"attempt_id": AID, "publication_permitted": True}]
+    )
+    assert z_perm_only["early_rows"][0]["completion"] == "complete"
+
+    # A6 & A7: single Class C copy suppresses p_value/bounds; overflowing simulated_with raises.
+    desc_one = dict(saved, evidence_class="C", ineligible_reasons=["class_c_origin"])
+    z_a6 = script.build(None, early_rows=[desc_one])
+    assert (
+        z_a6["early_rows"][0]["p_value"] is None and z_a6["early_rows"][0]["gates"]["low"] is None
+    )
+    for bad_sim in (
+        {"gates": 10**400, "readout": 1.1},
+        {"gates": "bad", "readout": 1.1},
+        {"gates": True, "readout": 1.1},
+    ):
+        sim_row = dict(saved, source="simulated", device_type="simulator", simulated_with=bad_sim)
+        with pytest.raises(NoiseVaultError):
+            script.build(None, early_rows=[sim_row])
+
+    # D: direct row() reconciles attempt scheduled_role and rejects simulator-labeled ID-only perms.
+    hw_opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    hw = _hardware(hw_opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    res = _line_profile().compare(hw)
+    id_only_hw = {k: v for k, v in _collected(hw).items() if k != "counts_sha256"}
+    r_trial = script.row(
+        hw, res, scheduled_role="scheduled", attempt=id_only_hw | {"scheduled_role": "trial"}
+    )
+    assert (
+        r_trial["scheduled_role"] == "trial"
+        and "contradictory_attempt" in r_trial["ineligible_reasons"]
+    )
+    for bad_kind in (
+        {"source": "hardware", "device_type": "simulator"},
+        {"source": "simulated", "device_type": "simulator"},
+    ):
+        r_kind = script.row(hw, res, scheduled_role="scheduled", attempt=id_only_hw | bad_kind)
+        assert r_kind.get("publication_permitted") is not True

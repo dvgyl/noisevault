@@ -1650,6 +1650,24 @@ def test_only_the_eight_historical_early_ibm_rows_need_no_recorded_permission() 
     assert not publication_permitted({"source": "simulated", "device_type": "qpu"})
     assert publication_permitted({"source": "simulated", "device_type": "simulator"})
     assert publication_permitted({"device_type": "simulator"})
+    # Contradictory raw attempts stay hardware ("qpu") with contradictory_attempt, and direct
+    # qualify_run catches conflicting source, device_type, and UTC run_at.
+    for bad_att in (
+        {"source": "hardware", "device_type": "simulator", "status": "submitted"},
+        {"source": "simulated", "device_type": "qpu", "status": "submitted"},
+    ):
+        q_att = qualify_attempt(bad_att)
+        assert q_att.device_type == "qpu"
+        assert "contradictory_attempt" in q_att.ineligible_reasons
+    hw_counts = _eligible_ibm()
+    for bad_run_att in (
+        {"source": "simulated"},
+        {"device_type": "simulator"},
+        {"run_at": "2020-01-01T00:00:00Z"},
+    ):
+        q_bad = qualify_run(hw_counts, factors_identified=True, attempt=bad_run_att)
+        assert q_bad.interval_eligible is False
+        assert "contradictory_attempt" in q_bad.ineligible_reasons
 
 
 def test_a_new_ibm_sampler_v2_early_row_without_permission_stays_private() -> None:

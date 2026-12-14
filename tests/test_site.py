@@ -462,3 +462,33 @@ def test_site_normalizes_dates_ignores_blank_devices_and_suppresses_class_c_mism
     st_cross = SITE.hardware_status(cross)
     assert (st_cross["weekly"], st_cross["early"]) == (0, 1)
     assert st_cross["count1"] == ["iqm"] and st_cross["count2"] == []
+
+    # R15-5 & E: contradictory source/device_type stays excluded even with explicit permission,
+    # and boolean or empty score fields never earn hardware credit on direct site input.
+    sched = dict(s, scheduled_role="scheduled", interval_eligible=True)
+    for bad_direct in (
+        dict(sched, device_type="simulator", publication_permitted=True),
+        dict(sched, source="simulated", device_type="qpu", publication_permitted=True),
+    ):
+        st_bad = SITE.hardware_status({"rows": [bad_direct], "early_rows": []})
+        assert (st_bad["weekly"], st_bad["count1"], st_bad["count2"], st_bad["count2Devices"]) == (
+            0,
+            [],
+            [],
+            0,
+        )
+    bool_score = dict(
+        sched, tvd_profile=False, tvd_fitted=None, held_out=None, deviance=None, dof=None
+    )
+    st_bool = SITE.hardware_status({"rows": [bool_score], "early_rows": []})
+    assert (st_bool["count1"], st_bool["count2"], st_bool["count2Devices"]) == ([], [], 0)
+    empty_held = dict(
+        sched,
+        tvd_profile=None,
+        tvd_fitted=None,
+        held_out={"baseline": "unchanged_calibration"},
+        deviance=None,
+        dof=None,
+    )
+    st_eh = SITE.hardware_status({"rows": [empty_held], "early_rows": []})
+    assert (st_eh["count1"], st_eh["count2"], st_eh["count2Devices"]) == ([], [], 0)

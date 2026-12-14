@@ -2532,3 +2532,113 @@ def test_source_level_permission_collisions_saved_id_retention_and_site_renderin
     left_h.save(d_split_bad_other / "left.counts.json")
     MeasuredCounts.model_validate(bad_child_d).save(d_split_bad_other / "child.counts.json")
     assert _summary(table_script.build(d_split_bad_other, attempts=[id_only])) == (0, 0)
+
+    # R15-2 (B1): a saved no_counts stub claiming another digest blocks ID-only permission while
+    # preserving an exact-digest permission.
+    c_no_id = _changed(c, attempt_id=_DROP)
+    other_r15 = c_no_id.model_copy(update={"run_at": c.run_at + timedelta(hours=2)})
+    stub_other = dict(
+        table_script.attempt_row(
+            dict(a, counts_sha256=other_r15.sha256, publication_permitted=None)
+        ),
+        run_counts=other_r15.sha256,
+    )
+    assert _summary(table_script.build(folder, attempts=[id_only], early_rows=[stub_other])) == (
+        0,
+        0,
+    )
+    assert _summary(table_script.build(folder, attempts=[a], early_rows=[stub_other])) == (1, 1)
+
+    # R15-3 (B2): a nested selection walks all loaded ancestors so an intermediate selection whose
+    # parent names another run blocks ID-only permission for both raw claims and direct IDs.
+    mid_d = c_no_id.select(["readout", c.circuits[-1].name]).to_dict()
+    mid_d["execution"]["options"]["lineage"]["root_counts_sha256"] = c.sha256
+    mid_obj = MeasuredCounts.model_validate(mid_d)
+    child_obj = mid_obj.select(["readout"])
+    d_b2 = tmp_path / "r15_b2_chain"
+    save_run(d_b2, c, "a")
+    mid_obj.save(d_b2 / "mid.counts.json")
+    child_obj.save(d_b2 / "child.counts.json")
+    for obj in (mid_obj, child_obj):
+        raw_sub = {
+            "attempt_id": a["attempt_id"],
+            "counts_sha256": obj.sha256,
+            "status": "collected",
+        }
+        assert _summary(table_script.build(d_b2, attempts=[id_only, raw_sub])) == (0, 0)
+    d_b2_id = tmp_path / "r15_b2_child_id"
+    save_run(d_b2_id, c, "a")
+    mid_obj.save(d_b2_id / "mid.counts.json")
+    _changed(child_obj, attempt_id=a["attempt_id"]).save(d_b2_id / "child.counts.json")
+    assert _summary(table_script.build(d_b2_id, attempts=[id_only])) == (0, 0)
+
+    # R15-4 (B3): a selection whose circuit counts come from the opposite split half is refused.
+    bad_half_d = child_h.to_dict()
+    bad_half_d["circuits"][0] = right_h.select(["readout"]).to_dict()["circuits"][0]
+    d_b3 = tmp_path / "r15_b3_other_half"
+    save_run(d_b3, c, "a")
+    left_h.save(d_b3 / "left.counts.json")
+    right_h.save(d_b3 / "right.counts.json")
+    MeasuredCounts.model_validate(bad_half_d).save(d_b3 / "bad_child.counts.json")
+    assert _summary(table_script.build(d_b3, attempts=[id_only])) == (0, 0)
+
+    # R15-1 (B4): a raw attempt naming a loaded selection preserves its restriction link onto an
+    # anonymous saved acquisition across reload even when the raw attempt is absent on reload.
+    d_b4_orig = tmp_path / "r15_b4_orig"
+    save_run(d_b4_orig, c_no_id, "u")
+    s_b4 = dict(
+        table_script.build(d_b4_orig, attempts=[dict(a, counts_sha256=c_no_id.sha256)])["rows"][0],
+        attempt_id=None,
+        scheduled_role="early",
+        interval_eligible=False,
+    )
+    sub_b4 = c_no_id.select(["readout"])
+    d_b4_sel = tmp_path / "r15_b4_sel"
+    d_b4_sel.mkdir()
+    sub_b4.save(d_b4_sel / "sub.counts.json")
+    raw_b4 = {"attempt_id": a["attempt_id"], "counts_sha256": sub_b4.sha256, "status": "collected"}
+    deny_b4 = {"attempt_id": a["attempt_id"], "status": "submitted", "publication_permitted": False}
+    z_b4 = table_script.build(d_b4_sel, attempts=[raw_b4], early_rows=[s_b4])
+    b4_path = tmp_path / "b4_reload.json"
+    b4_path.write_text(json.dumps(z_b4), encoding="utf-8")
+    z_b4_later = table_script.build(
+        d_b4_sel, attempts=[deny_b4], early_rows=table_script.load_early_rows(b4_path)
+    )
+    assert _summary(z_b4_later) == (0, 0) and c_no_id.sha256 not in json.dumps(z_b4_later)
+
+    # R15-6 (B5): loading the original counts beside a saved acquisition preserves raw failure,
+    # partial, and trial restrictions identically to having only the saved acquisition.
+    d_b5 = tmp_path / "r15_b5_same"
+    save_run(d_b5, root_r12, "e")
+    for ch, want_sum in (
+        ({"status": "failed", "completion": "failed"}, (0, 0)),
+        ({"status": "partial", "completion": "partial"}, (1, 0)),
+        ({"scheduled_role": "trial"}, (0, 0)),
+    ):
+        raw_b5 = dict(att_r12, **ch)
+        for src_dir in (None, d_b5):
+            z_b5 = table_script.build(src_dir, attempts=[raw_b5], early_rows=[row_r12])
+            assert _summary(z_b5) == want_sum, (ch, src_dir)
+
+    # R15-7 (B6): a foreign failed submission claiming A's digest stays a separate failed attempt
+    # regardless of whether its ID sorts before or after A, with or without raw A.
+    a8 = "att_" + "8" * 16
+    c_a8 = _changed(c, attempt_id=a8)
+    att_a8 = dict(a, attempt_id=a8, counts_sha256=c_a8.sha256)
+    d_b6 = tmp_path / "r15_b6"
+    save_run(d_b6, c_a8, "a8")
+    for digit in ("1", "f"):
+        b_id = "att_" + digit * 16
+        fail_b = dict(att_a8, attempt_id=b_id, status="failed", completion="failed")
+        for recs in ([fail_b], [att_a8, fail_b]):
+            z_b6 = table_script.build(d_b6, attempts=recs, include_unpermitted=True)
+            by_id = {r["attempt_id"]: (r["completion"], r["run_counts"]) for r in z_b6["rows"]}
+            assert by_id == {a8: ("complete", c_a8.sha256), b_id: ("failed", None)}
+
+    # R15-5 (D): simulator-labeled ID-only permissions never release hardware runs.
+    for sim_label in (
+        {"source": "hardware", "device_type": "simulator"},
+        {"source": "simulated", "device_type": "simulator"},
+    ):
+        z_sim = table_script.build(folder, attempts=[dict(id_only, **sim_label)])
+        assert _summary(z_sim) == (0, 0) and c.sha256 not in json.dumps(z_sim)
