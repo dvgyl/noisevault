@@ -318,7 +318,14 @@ def qualify_run(
         _add(reasons, reason)
         completion = _worst(_COMPLETION_ORDER, completion, "partial")
     if attempt is not None:
-        completion = _reconcile_attempt(counts, attempt, completion, reasons, route=route)
+        completion = _reconcile_attempt(
+            counts,
+            attempt,
+            completion,
+            reasons,
+            route=route,
+            planned_circuits=planned_circuits,
+        )
     if completion != "complete":
         _add(reasons, "incomplete_run")
 
@@ -688,7 +695,7 @@ def _states_reconstruction(block: Any) -> bool:
     return isinstance(source, str) and "computed the counts" in source.lower()
 
 
-def _planned_items(raw: Any) -> list[tuple[str, str | None]] | None:
+def parse_planned_circuits(raw: Any) -> list[tuple[str, str | None]] | None:
     """Names and lowercase 64-hex program hashes of a planned-circuit list, or None if malformed."""
     if not _is_list(raw):
         return None
@@ -712,7 +719,7 @@ def _planned_items(raw: Any) -> list[tuple[str, str | None]] | None:
     return items
 
 
-def _legacy_circuit_items(raw: Any) -> list[tuple[str, str | None]] | None:
+def parse_legacy_circuits(raw: Any) -> list[tuple[str, str | None]] | None:
     """Names of a legacy attempt ``circuits`` list, or None when empty or malformed."""
     if not _is_list(raw) or not raw:
         return None
@@ -723,6 +730,10 @@ def _legacy_circuit_items(raw: Any) -> list[tuple[str, str | None]] | None:
         else:
             return None
     return items
+
+
+_planned_items = parse_planned_circuits
+_legacy_circuit_items = parse_legacy_circuits
 
 
 def _check_plan_items(
@@ -770,18 +781,22 @@ def _planned_issues(
     found: list[IneligibleReason] = []
     by_name = {c.name: c for c in counts.circuits}
     modern_items: list[tuple[str, str | None]] | None = None
+    modern_orders: list[list[str]] = []
     for idx, raw in enumerate(sources):
         if raw is None:
             continue
-        items = _planned_items(raw)
+        items = parse_planned_circuits(raw)
         if items is None:
             _add(found, "unreconciled_attempt")
             continue
+        modern_orders.append([name for name, _ in items])
         if idx == 2:
             modern_items = items
         _check_plan_items(items, by_name, subset=subset, found=found)
+    if len(modern_orders) > 1 and any(order != modern_orders[0] for order in modern_orders[1:]):
+        _add(found, "contradictory_attempt")
     if attempt is not None and attempt.get("circuits") is not None:
-        leg_items = _legacy_circuit_items(attempt["circuits"])
+        leg_items = parse_legacy_circuits(attempt["circuits"])
         if attempt.get("planned_circuits") is not None:
             if leg_items is None:
                 _add(found, "contradictory_attempt")
@@ -843,6 +858,7 @@ def _reconcile_attempt(
     reasons: list[IneligibleReason],
     *,
     route: str,
+    planned_circuits: Sequence[Any] | None = None,
 ) -> CompletionStatus:
     """Reconcile every field of an attempt record with the counts that it names."""
     status, invalid_status = _parse_attempt_status(attempt)
@@ -874,17 +890,15 @@ def _reconcile_attempt(
         if mine is not None and theirs is not None and mine != theirs:
             _add(reasons, "contradictory_attempt")
     mine_m, theirs_m = options.get("manifest_sha256"), attempt.get("manifest_sha256")
-    if mine_m is not None and theirs_m is not None:
-        h_mine, h_theirs = _hex_digest(mine_m), _hex_digest(theirs_m)
-        if (
-            h_mine is None
-            or h_theirs is None
-            or _HEX64.fullmatch(h_mine) is None
-            or _HEX64.fullmatch(h_theirs) is None
-            or h_mine != h_theirs
-        ):
+    if theirs_m is not None:
+        h_theirs = _hex_digest(theirs_m)
+        if h_theirs is None or _HEX64.fullmatch(h_theirs) is None:
             _add(reasons, "contradictory_attempt")
-    if _execution_conflicts(counts, attempt, route=route):
+        elif mine_m is not None:
+            h_mine = _hex_digest(mine_m)
+            if h_mine is None or _HEX64.fullmatch(h_mine) is None or h_mine != h_theirs:
+                _add(reasons, "contradictory_attempt")
+    if _execution_conflicts(counts, attempt, route=route, planned_circuits=planned_circuits):
         _add(reasons, "contradictory_attempt")
     carried = attempt.get("ineligible_reasons")
     if _is_list(carried):
@@ -894,16 +908,21 @@ def _reconcile_attempt(
     return completion
 
 
-def attempt_contradicts(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bool:
+def attempt_contradicts(
+    counts: MeasuredCounts,
+    attempt: Mapping[str, Any],
+    *,
+    planned_circuits: Sequence[Any] | None = None,
+) -> bool:
     """True when an attempt record and the counts that it names disagree on an execution field.
 
     The fields are the device and its ARN, the profile fingerprint, the device capture before
     the run, the route, the requested shots and the series design. A field that only one side
-    records is no contradiction.
+    records is no contradiction unless its supplied value is malformed.
     """
     device_type: DeviceType = "simulator" if counts.source == "simulated" else "qpu"
     route, _ = _route_and_conflict(counts, device_type)
-    return _execution_conflicts(counts, attempt, route=route)
+    return _execution_conflicts(counts, attempt, route=route, planned_circuits=planned_circuits)
 
 
 def _device_key(value: Any) -> str | None:
@@ -951,7 +970,13 @@ def _stable_digests(options: Mapping[str, Any]) -> set[str]:
     }
 
 
-def _execution_conflicts(counts: MeasuredCounts, attempt: Mapping[str, Any], *, route: str) -> bool:
+def _execution_conflicts(
+    counts: MeasuredCounts,
+    attempt: Mapping[str, Any],
+    *,
+    route: str,
+    planned_circuits: Sequence[Any] | None = None,
+) -> bool:
     options = counts.execution.options
     raw_device = attempt.get("device")
     if raw_device is not None:
@@ -1002,12 +1027,12 @@ def _execution_conflicts(counts: MeasuredCounts, attempt: Mapping[str, Any], *, 
     ):
         return True
     mine, theirs = options.get("series"), attempt.get("series")
-    if mine is not None and theirs is not None:
-        if not isinstance(mine, Mapping) or not isinstance(theirs, Mapping):
+    if theirs is not None:
+        if not isinstance(theirs, Mapping):
             return True
-        if series_conflict(mine, theirs):
+        if mine is not None and (not isinstance(mine, Mapping) or series_conflict(mine, theirs)):
             return True
-    return _requests_conflict(counts, attempt)
+    return _requests_conflict(counts, attempt, planned_circuits=planned_circuits)
 
 
 # The fields of the locked paired-test design of a paid series run.
@@ -1054,14 +1079,20 @@ def _resolve_attempt_shot_claim(
     return None
 
 
-def _requests_conflict(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bool:
+def _requests_conflict(
+    counts: MeasuredCounts,
+    attempt: Mapping[str, Any],
+    *,
+    planned_circuits: Sequence[Any] | None = None,
+) -> bool:
     """True when any shot request of the attempt differs from what the counts record."""
     options = counts.execution.options
     circuit_names = {c.name for c in counts.circuits}
     plan_lists = [
-        _planned_items(attempt.get("planned_circuits")),
-        _legacy_circuit_items(attempt.get("circuits")),
-        _planned_items(options.get("planned_circuits")),
+        parse_planned_circuits(planned_circuits),
+        parse_planned_circuits(attempt.get("planned_circuits")),
+        parse_legacy_circuits(attempt.get("circuits")),
+        parse_planned_circuits(options.get("planned_circuits")),
     ]
     known_names = set(circuit_names)
     for items in plan_lists:
@@ -1100,8 +1131,10 @@ def _requests_conflict(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bo
         recorded_list = [
             _requested_shots(options, by_name.get(c.name), c.name) for c in counts.circuits
         ]
-        if recorded_list and all(r is not None for r in recorded_list):
-            recorded_sum = sum(r for r in recorded_list if r is not None)
+        if any(r is not None and not _is_request(r) for r in recorded_list):
+            return True
+        if recorded_list and all(_is_request(r) for r in recorded_list):
+            recorded_sum = sum(recorded_list)
             complete_plan = any(
                 items is not None
                 and len(items) == len(circuit_names)

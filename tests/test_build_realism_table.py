@@ -2213,3 +2213,62 @@ def test_saved_row_validation_rejects_malformed_digests_and_non_string_vendor() 
     assert script._parse_utc("2026-12-06T13:00:00Z") == script._parse_utc(
         "2026-12-06T13:00:00+00:00"
     )
+
+
+def test_normalization_symmetry_no_counts_exclusion_and_saved_copy_id_preservation(
+    tmp_path: Path, bound_run: MeasuredCounts
+) -> None:
+    # R11-5: device and route normalize consistently across merges (matching qualification.py).
+    base = {
+        "attempt_id": AID,
+        "status": "collected",
+        "device": "iqm_garnet",
+        "route": "braket_program_set",
+    }
+    alt = {
+        "attempt_id": AID,
+        "status": "collected",
+        "device": "IQM_GARNET",
+        "route": " braket_program_set ",
+    }
+    (merged,) = script._distinct_attempts([base, alt])
+    assert "contradictory_attempt" not in (merged.get("ineligible_reasons") or ())
+
+    # R11-5: single malformed manifest_sha256 or series matches duplicate copies on IBM fixture.
+    ibm_dir = tmp_path / "ibm_single_vs_dup"
+    ibm_dir.mkdir()
+    _save(ibm_dir, bound_run, "line.counts.json")
+    collected = _collected(bound_run)
+    for key in ("manifest_sha256", "series"):
+        bad = dict(collected, **{key: "x"})
+        for copies in ([bad], [dict(bad), dict(bad)]):
+            built = script.build(ibm_dir, attempts=copies)
+            assert _counts_of(built) == (1, 0), (key, len(copies))
+            assert "contradictory_attempt" in built["rows"][0]["ineligible_reasons"]
+
+    # R11-8a: a saved row marked no_counts adds no acquisition even with a valid digest.
+    pending = script.attempt_row(
+        {
+            "attempt_id": AID,
+            "device": "iqm_garnet",
+            "vendor": "iqm",
+            "scheduled_role": "early",
+            "status": "submitted",
+            "date": "2026-12-06",
+            "run_at": "2026-12-06T13:00:00Z",
+            "publication_permitted": True,
+        }
+    )
+    for val in (None, "sha256:" + "a" * 64):
+        item = dict(pending, run_counts=val)
+        assert script._is_acquired(item) is False
+        z = script.build(None, early_rows=[item])
+        assert z["summary"]["distinct_runs"] == 0
+
+    # R11-3 (saved copy dedup): unambiguous unique ID on a saved copy survives _unique_rows().
+    d = "sha256:" + "b" * 64
+    anon_row = _saved_early(run_counts=d, counts=d, attempt_id=None, publication_permitted=True)
+    named_row = dict(anon_row, attempt_id=AID)
+    rebuilt = script.build(None, early_rows=[anon_row, named_row])
+    (kept,) = rebuilt["early_rows"]
+    assert kept["attempt_id"] == AID

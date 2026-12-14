@@ -2132,3 +2132,193 @@ def test_permission_boundaries_saved_ids_subsets_and_copy_invariance(
         "summary": table_script.summary_counts([], [dict(ibm, device=["ibm_fez"])]),
     }
     assert site.hardware_status(z_dev)["devices"] == 0
+
+
+def test_source_level_permission_collisions_saved_id_retention_and_site_rendering(
+    positive: Positive, tmp_path: Path
+) -> None:
+    from datetime import timedelta
+
+    from noisevault.errors import NoiseVaultError
+    from noisevault.qualification import qualify_run
+
+    site = _load_script("build_site")
+    c, a = positive.run.counts, deepcopy(positive.run.attempt)
+
+    def save_run(folder: Path, obj: MeasuredCounts, stem: str = "run") -> None:
+        folder.mkdir(exist_ok=True)
+        obj.save(folder / f"{stem}.counts.json")
+        (folder / f"{stem}.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+
+    def later(obj: MeasuredCounts) -> MeasuredCounts:
+        d = obj.to_dict()
+        d["run_at"] = (obj.run_at + timedelta(hours=2)).isoformat()
+        return MeasuredCounts.model_validate(d)
+
+    folder = tmp_path / "r11_run"
+    save_run(folder, c)
+
+    # R11-1: a positive permission on a wrong or malformed digest copy never releases the run
+    # after merging with a right-digest copy that has no permission (in any digest/file order).
+    private = {k: v for k, v in a.items() if k != "publication_permitted"}
+    bad_hi = dict(a, counts_sha256="sha256:" + "f" * 64)
+    bad_lo = dict(a, counts_sha256="sha256:" + "0" * 64)
+    bad_str = dict(a, counts_sha256="x")
+    for claims in (
+        [private],
+        [bad_hi],
+        [private, bad_hi],
+        [bad_hi, private],
+        [private, bad_lo],
+        [private, bad_str],
+        [private, bad_hi, dict(private, publication_permitted=False)],
+    ):
+        z = table_script.build(folder, attempts=claims)
+        assert _summary(z) == (0, 0), claims
+        assert c.sha256 not in json.dumps(z)
+        assert site.hardware_status(z)["count1"] == []
+
+    # R11-2: two distinct originals sharing one submission ID never get published by an ID-only
+    # positive permission; an exact digest publishes only that acquisition; a denial hides both.
+    two = tmp_path / "r11_two"
+    c2 = later(c)
+    save_run(two, c, "first")
+    save_run(two, c2, "second")
+    by_id = {k: v for k, v in a.items() if k != "counts_sha256"}
+    z_id = table_script.build(two, attempts=[by_id])
+    assert _summary(z_id) == (0, 0)
+    assert z_id["rows"] == []
+    z_exact = table_script.build(two, attempts=[a])
+    assert _summary(z_exact) == (1, 0)
+    assert [r["run_counts"] for r in z_exact["rows"]] == [c.sha256]
+    z_deny = table_script.build(two, attempts=[dict(by_id, publication_permitted=False)])
+    assert _summary(z_deny) == (0, 0)
+
+    # R11-3: rebuilding an anonymous saved row with a linking attempt (or a 90c7364 substitute
+    # sha256 ID with original counts) preserves the verified att_... ID for subsequent denials.
+    early = tmp_path / "r11_early"
+    orig = _changed(c, attempt_id=_DROP, scheduled_role="early", publication_permitted=True)
+    save_run(early, orig)
+    (old,) = table_script.build(early)["rows"]
+    assert old["attempt_id"] is None
+    link = dict(a, counts_sha256=orig.sha256, scheduled_role="early")
+    deny = {
+        "attempt_id": a["attempt_id"],
+        "status": "submitted",
+        "device": old["device"],
+        "publication_permitted": False,
+    }
+    first_build = table_script.build(None, early_rows=[old], attempts=[link])
+    first_json = tmp_path / "first.json"
+    first_json.write_text(json.dumps(first_build), encoding="utf-8")
+    assert first_build["early_rows"][0]["attempt_id"] == a["attempt_id"]
+    for att_list in ([deny], [link, deny]):
+        z_after = table_script.build(
+            None, early_rows=table_script.load_early_rows(first_json), attempts=att_list
+        )
+        assert _summary(z_after) == (0, 0)
+        assert orig.sha256 not in json.dumps(z_after)
+    # Old substitute sha256 ID also upgrades to the verified att_... ID when original counts exist.
+    orig_with_id = _changed(c, scheduled_role="early", publication_permitted=True)
+    early_sub = tmp_path / "r11_early_sub"
+    save_run(early_sub, orig_with_id)
+    (fresh_row,) = table_script.build(early_sub)["rows"]
+    sub_row = dict(fresh_row, attempt_id="sha256:" + "9" * 64)
+    upgraded = table_script.build(early_sub, early_rows=[sub_row])
+    assert upgraded["early_rows"][0]["attempt_id"] == orig_with_id.execution.options["attempt_id"]
+
+    # R11-4 & Opus L-1: a decoy sibling row with run_at removed (even keeping calibration) fails
+    # closed instead of absorbing a restriction meant for the true parent.
+    other = later(orig)
+    other_dir = tmp_path / "r11_other"
+    save_run(other_dir, other)
+    (second_row,) = table_script.build(other_dir)["rows"]
+    mid = orig.select([ci.name for ci in orig.circuits[:3]])
+    bad_part_data = _changed(mid.select(["readout"]), publication_permitted=False).to_dict()
+    bad_part_data["execution"]["options"]["lineage"]["root_counts_sha256"] = other.sha256
+    parts_dir = tmp_path / "r11_parts"
+    parts_dir.mkdir()
+    MeasuredCounts.model_validate(bad_part_data).save(parts_dir / "child.counts.json")
+    for decoy in (
+        second_row,
+        dict(second_row, run_at=None),
+        dict(second_row, run_at=None, calibration=None),
+    ):
+        with pytest.raises(NoiseVaultError, match="conflicts with matched run"):
+            table_script.build(parts_dir, early_rows=[old, decoy])
+
+    # R11-5: single vs duplicate malformed manifest, and normalized device/route in merges.
+    no_manifest = _changed(c, manifest_sha256=_DROP)
+    copies_dir = tmp_path / "r11_copies"
+    save_run(copies_dir, no_manifest)
+    bad_m = dict(a, counts_sha256=no_manifest.sha256, manifest_sha256="x")
+    assert _summary(table_script.build(copies_dir, attempts=[bad_m])) == (1, 0)
+    assert _summary(table_script.build(copies_dir, attempts=[bad_m, dict(bad_m)])) == (1, 0)
+    for alias in (
+        {"device": a["device"].upper()},
+        {"route": f" {a['route']} "},
+        {"profile_id": a["profile_id"].upper()},
+    ):
+        alt = dict(a, **alias)
+        assert _summary(table_script.build(folder, attempts=[alt])) == (1, 1)
+        assert _summary(table_script.build(folder, attempts=[a, alt])) == (1, 1)
+
+    # R11-7: reversed modern planned_circuits fails in direct qualify_run as well as table build.
+    rev = dict(a, planned_circuits=list(reversed(a["planned_circuits"])))
+    assert qualify_run(c, factors_identified=True, attempt=rev).interval_eligible is False
+    assert _summary(table_script.build(folder, attempts=[rev])) == (1, 0)
+
+    # R11-8a: saved no_counts attempt with a valid digest adds no early site run or acquisition.
+    pending = table_script.attempt_row(
+        {
+            "attempt_id": a["attempt_id"],
+            "device": "iqm_garnet",
+            "vendor": "iqm",
+            "scheduled_role": "early",
+            "status": "submitted",
+            "date": "2026-12-06",
+            "run_at": "2026-12-06T13:00:00Z",
+            "publication_permitted": True,
+        }
+    )
+    for val in (None, "sha256:" + "a" * 64):
+        z_pend = table_script.build(None, early_rows=[dict(pending, run_counts=val)])
+        assert z_pend["summary"]["distinct_runs"] == 0
+        assert site.hardware_status(z_pend)["early"] == 0
+
+    # R11-8c: damaged lineage with no valid link refuses even in an empty inventory for both
+    # attached denials and separate-attempt denials.
+    detached = orig.select(["readout"]).to_dict()
+    detached["execution"]["options"]["lineage"] = None
+    detached["execution"]["options"].pop("publication_permitted", None)
+    for attached in (False, True):
+        d_copy = deepcopy(detached)
+        if attached:
+            d_copy["execution"]["options"]["publication_permitted"] = False
+        obj = MeasuredCounts.model_validate(d_copy)
+        loc = tmp_path / f"r11_detached_{attached}"
+        loc.mkdir()
+        obj.save(loc / "r.counts.json")
+        denial = {
+            "counts_sha256": obj.sha256,
+            "status": "submitted",
+            "publication_permitted": False,
+        }
+        with pytest.raises(NoiseVaultError, match="damaged lineage with no valid run link"):
+            table_script.build(loc, attempts=[] if attached else [denial])
+
+    # R11-9: site.status_html renders safely when a historical mismatch row has null device or date.
+    committed = json.loads((ROOT / "docs" / "realism" / "table.json").read_text(encoding="utf-8"))
+    mismatch = site.hardware_status(committed)["mismatch"]
+    assert mismatch is not None
+    m_row = next(
+        r
+        for r in committed["early_rows"]
+        if (r["device"], r["date"]) == (mismatch["device"], mismatch["date"])
+    )
+    for null_key in ("device", "date"):
+        z_null = table_script.build(None, early_rows=[dict(m_row, **{null_key: None})])
+        status = site.hardware_status(z_null)
+        assert status["mismatch"] is None
+        html = site.status_html(status)
+        assert "Count 1" in html

@@ -1891,3 +1891,67 @@ def test_legacy_plans_shot_totals_maps_and_falsy_historical_digests() -> None:
     assert publication_permitted(base_ibm | {"run_counts": None}) is True
     for bad_primary in ([], {}, 0, False, "", " ", ["x"], {"k": 1}):
         assert publication_permitted(base_ibm | {"run_counts": bad_primary}) is False, bad_primary
+
+
+def test_single_copy_manifest_series_explicit_plan_total_and_modern_order() -> None:
+    counts = _garnet_program_set({"shots": 200})
+    all_names = [c.name for c in counts.circuits]
+    plan = [{"name": c.name, "program_hash": program_hash(c)} for c in counts.circuits]
+    expected_total = 200 * len(all_names)
+
+    # R11-5: malformed manifest_sha256 or non-mapping series fails even on a single copy when
+    # omitted from counts.
+    q_manifest = qualify_run(
+        counts, factors_identified=True, attempt={"status": "collected", "manifest_sha256": "x"}
+    )
+    assert "contradictory_attempt" in q_manifest.ineligible_reasons
+    assert not q_manifest.interval_eligible
+    q_series = qualify_run(
+        counts, factors_identified=True, attempt={"status": "collected", "series": "x"}
+    )
+    assert "contradictory_attempt" in q_series.ineligible_reasons
+    assert not q_series.interval_eligible
+
+    # R11-6: explicit planned_circuits argument enforces exact total_requested_shots, and
+    # malformed counts default_shots returns a structured reason rather than raising TypeError.
+    for total, ok in (
+        (expected_total - 1, False),
+        (expected_total, True),
+        (expected_total + 1, False),
+    ):
+        q = qualify_run(
+            counts,
+            factors_identified=True,
+            planned_circuits=plan,
+            attempt={"status": "collected", "total_requested_shots": total},
+        )
+        assert q.interval_eligible is ok, (total, q.ineligible_reasons)
+    for bad_default in ("400", []):
+        broken = _garnet_program_set({"default_shots": bad_default})
+        q_bad = qualify_run(
+            broken,
+            factors_identified=True,
+            attempt={
+                "status": "collected",
+                "planned_circuits": plan,
+                "total_requested_shots": expected_total,
+            },
+        )
+        assert not q_bad.interval_eligible
+        assert "contradictory_attempt" in q_bad.ineligible_reasons
+
+    # R11-7: reversed modern planned_circuits disagrees with counts' modern plan order.
+    counts_planned = _garnet_program_set({"shots": 200, "planned_circuits": plan})
+    q_same = qualify_run(
+        counts_planned,
+        factors_identified=True,
+        attempt={"status": "collected", "planned_circuits": plan},
+    )
+    assert q_same.interval_eligible, q_same.ineligible_reasons
+    q_rev = qualify_run(
+        counts_planned,
+        factors_identified=True,
+        attempt={"status": "collected", "planned_circuits": list(reversed(plan))},
+    )
+    assert not q_rev.interval_eligible
+    assert "contradictory_attempt" in q_rev.ineligible_reasons

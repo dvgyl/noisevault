@@ -221,7 +221,8 @@ A saved file leaves out each one that has no value.
 A fit records the four split fields only when the split parameters in the lineage of the fitted counts give their `split_id`, and both split digests are valid and different.
 Otherwise the fit records no split, and `nv score` withholds the test on every fitted program.
 This version still reads a fit record without the newest optional fields (`split_other_counts`, `input_circuits`, `fit_shots`, and `fit_counts_hashes`).
-When the scorer can link the input to the fit, `nv score` then withholds the test on every fitted program, while circuits of other programs keep their test.
+If `input_circuits` is absent, the scorer can still verify the other half of a split; to reconstruct a selection, it can try `fit_circuits`.
+If required split evidence is missing, the scorer withholds tests on linked fitted programs, while circuits of other programs keep their test.
 
 `nv score` uses these fields to detect a score on shots that the fit saw ([Counts format](counts-format.md#lineage-of-a-split-or-a-selection)).
 
@@ -481,7 +482,7 @@ Each reader rejects unknown keys, so an additive field can still break forward r
 So NoiseVault 0.5.0 cannot load a profile that this version fits.
 To share a fitted profile with an older reader, delete every lineage field from `unmodeled_error.fit`.
 The fingerprint then changes.
-`nv score` then detects reuse only on the exact training file, and it warns that the overlap is unknown on other counts of the same calibration.
+`nv score` then detects reuse on the exact training file and on derived selections or splits whose lineage names that fit digest (without fitted names and programs, it can also suppress a disjoint selection of that file), and it warns that the overlap is unknown on other counts of the same device or calibration.
 
 ## Files in format 0.1
 

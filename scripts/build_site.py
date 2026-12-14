@@ -206,6 +206,15 @@ def readme_results() -> dict:
     }
 
 
+def _iso_date(value: Any) -> date | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return date.fromisoformat(value.strip())
+    except ValueError:
+        return None
+
+
 def _day(iso: str) -> str:
     day = date.fromisoformat(iso)
     return f"{day.day} {day:%B %Y}"
@@ -229,6 +238,9 @@ def _hardware(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     """
     found: dict[str, Mapping[str, Any]] = {}
     for r in rows:
+        reasons = r.get("ineligible_reasons")
+        if isinstance(reasons, list | tuple) and "no_counts" in reasons:
+            continue
         digest = r["run_counts"] if r.get("run_counts") is not None else r.get("counts")
         if (
             r.get("source") != "simulated"
@@ -245,13 +257,16 @@ def _hardware(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
 def _mismatch(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
     """The row with the gate factor nearest 1 among rows with a resampled fit p-value below
     POOR_FIT. A resampled p-value is never 0, so a row with a p-value of exactly 0 is not
-    chosen."""
+    chosen. Rows without a valid string device or ISO date are excluded."""
     poor = [
         r
         for r in rows
         if r.get("p_value") is not None
         and 0 < r["p_value"] < POOR_FIT
         and (r.get("gates") or {}).get("factor") is not None
+        and isinstance(r.get("device"), str)
+        and r["device"].strip()
+        and _iso_date(r.get("date")) is not None
     ]
     return min(poor, key=lambda r: (abs(r["gates"]["factor"] - 1), r["date"]), default=None)
 
@@ -268,7 +283,7 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     summary = table["summary"]
     cohorts = Counter(str(r.get("scheduled_role") or "unknown") for r in rows)
     dates = sorted(
-        r["date"] for r in [*rows, *early] if isinstance(r.get("date"), str) and r["date"]
+        r["date"].strip() for r in [*rows, *early] if _iso_date(r.get("date")) is not None
     )
     mismatch = _mismatch([*rows, *early])
     return {
