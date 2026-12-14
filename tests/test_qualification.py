@@ -1642,6 +1642,14 @@ def test_only_the_eight_historical_early_ibm_rows_need_no_recorded_permission() 
     # A historical digest in ``counts`` alone never stands for the run of another digest.
     assert not publication_permitted(new | {"counts": sorted(HISTORICAL_EARLY_IBM_COUNTS)[0]})
     assert publication_permitted(new | {"publication_permitted": True})
+    # Contradictory source and device_type fields never receive default simulated permission.
+    assert not publication_permitted(new | {"device_type": "simulator"})
+    assert not publication_permitted(
+        committed[0] | {"source": "hardware", "device_type": "simulator"}
+    )
+    assert not publication_permitted({"source": "simulated", "device_type": "qpu"})
+    assert publication_permitted({"source": "simulated", "device_type": "simulator"})
+    assert publication_permitted({"device_type": "simulator"})
 
 
 def test_a_new_ibm_sampler_v2_early_row_without_permission_stays_private() -> None:

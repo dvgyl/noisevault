@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sys
@@ -747,12 +748,31 @@ def test_original_halves_gz_copy_and_renamed_copy_give_one_qualified_run(
         (scheduled_run, first, second, scheduled_run, scheduled_run), names, strict=True
     ):
         _save(tmp_path, counts, name)
+    _save(tmp_path, first.select([scheduled_run.circuits[0].name]), "half-select.counts.json")
     table = script.build(tmp_path, attempts=[_collected(scheduled_run)])
     (row,) = table["rows"]
     assert row["run_counts"] == scheduled_run.sha256
     assert row["interval_eligible"] is True, row["ineligible_reasons"]
     assert _device(table) == ONE
     assert table["summary"]["count_2_devices"] == 1
+    # Also verify ID-only positive permission when the original carries a unique attempt_id.
+    id_dir = tmp_path / "with_id"
+    id_dir.mkdir()
+    with_id = _with_options(scheduled_run, attempt_id=AID)
+    h1, h2 = with_id.split(0.5, seed=3)
+    for obj, fname in (
+        (with_id, "orig.counts.json"),
+        (h1, "h1.counts.json"),
+        (h2, "h2.counts.json"),
+        (h1.select([with_id.circuits[0].name]), "h1-sel.counts.json"),
+    ):
+        _save(id_dir, obj, fname)
+    id_only = {k: v for k, v in _collected(with_id, attempt_id=AID).items() if k != "counts_sha256"}
+    id_table = script.build(id_dir, attempts=[id_only])
+    (id_row,) = id_table["rows"]
+    assert id_row["run_counts"] == with_id.sha256
+    assert id_row["interval_eligible"] is True, id_row["ineligible_reasons"]
+    assert id_table["summary"]["count_2_devices"] == 1
 
 
 def test_any_attempt_order_gives_the_same_table(
@@ -2461,3 +2481,181 @@ def test_stub_dedup_named_holders_legacy_slots_histogram_ids_and_utc_overflow(
         )
         z_utc = script.build(None, early_rows=[dict(saved, attempt_id=None)], attempts=[bad_ts_att])
         assert z_utc["early_rows"][0]["attempt_id"] is None
+
+
+def test_r14_stub_links_raw_parity_copy_merging_legacy_ids_and_numerics(
+    tmp_path: Path,
+) -> None:
+    # R14-1: reconciling a digest-bearing stub preserves its restriction link in linked_attempt_ids
+    # (never promoting into attempt_id) so a reload + ID-only denial hides the saved acquisition,
+    # even when the stub itself lacks publication permission.
+    saved = _saved_early(interval_eligible=False)
+    digest = saved["run_counts"]
+    for stub_perm in (True, None):
+        pending = script.attempt_row(
+            _claim(saved, attempt_id=AID, status="submitted", publication_permitted=stub_perm)
+        )
+        stub = dict(pending, run_counts=digest)
+        deny = {"attempt_id": AID, "status": "submitted", "publication_permitted": False}
+        for uid in (None, "sha256:" + "a" * 64, OTHER_AID, AID):
+            pair = [dict(saved, attempt_id=uid), stub]
+            first = script.build(None, early_rows=pair)
+            acq_row = next(
+                r
+                for r in first["early_rows"]
+                if r.get("run_counts") == digest
+                and "no_counts" not in (r.get("ineligible_reasons") or ())
+            )
+            assert acq_row["attempt_id"] == uid
+            reload_path = tmp_path / f"r14_1_{stub_perm}_{str(uid)[:6]}.json"
+            reload_path.write_text(json.dumps(first), encoding="utf-8")
+            later = script.build(
+                None, early_rows=script.load_early_rows(reload_path), attempts=[deny]
+            )
+            assert later["summary"]["count_1_vendors"] == 0
+            assert digest not in json.dumps(later)
+            together = script.build(None, early_rows=pair, attempts=[deny])
+            assert together["summary"]["count_1_vendors"] == 0
+
+    # R14-4: contradictory source/device_type in saved rows raises NoiseVaultError.
+    with pytest.raises(NoiseVaultError, match="conflicting source"):
+        script.build(
+            None, early_rows=[dict(saved, device_type="simulator", publication_permitted=None)]
+        )
+    with pytest.raises(NoiseVaultError, match="conflicting source"):
+        script.build(None, early_rows=[dict(saved, source="simulated", device_type="qpu")])
+
+    # R14-5: raw attempts and saved attempt_row stubs produce identical results, and a different
+    # named submission (OTHER_AID) never contaminates saved AID even when duplicated as a stub.
+    base_claim = _claim(saved, attempt_id=AID, counts_sha256=digest, publication_permitted=True)
+    for status in ("failed", "submitted", "collected"):
+        raw = dict(base_claim, status=status)
+        z_raw = script.build(None, early_rows=[saved], attempts=[raw])
+        z_sav = script.build(None, early_rows=[saved, script.attempt_row(raw)])
+        assert z_raw["summary"] == z_sav["summary"], status
+        assert z_raw.get("early_rows") == z_sav.get("early_rows"), status
+    other_fail = dict(base_claim, attempt_id=OTHER_AID, status="failed")
+    for extra in ([], [script.attempt_row(other_fail)]):
+        z_diff = script.build(
+            None, early_rows=[saved, *extra], attempts=[other_fail], include_unpermitted=True
+        )
+        assert _stats(z_diff, "iqm_garnet") == (2, 1)
+        acq = next(r for r in z_diff["early_rows"] if r.get("run_counts") == digest)
+        assert acq["completion"] == "complete"
+
+    # R14-6 & Opus R14-3 & Consistency Checks 1/2: merging duplicate saved acquisitions preserves
+    # neutral null permission, worst role, worst hardware Class C (suppressing stats), stripped
+    # padded/invalid completion, and deterministic reason ordering.
+    trial = dict(saved, scheduled_role="trial")
+    class_c = dict(
+        saved,
+        evidence_class="C",
+        ineligible_reasons=["class_c_origin"],
+        p_value=None,
+        gates=dict(saved["gates"], low=None, high=None),
+        readout=dict(saved["readout"], low=None, high=None),
+    )
+    for pair in ([saved, trial], [trial, saved]):
+        z_tr = script.build(None, early_rows=pair)
+        assert z_tr["summary"]["count_1_vendors"] == 0
+        assert z_tr["early_rows"][0]["scheduled_role"] == "trial"
+        assert "contradictory_attempt" in z_tr["early_rows"][0]["ineligible_reasons"]
+    for pair in ([saved, class_c], [class_c, saved]):
+        z_cc = script.build(None, early_rows=pair)
+        kept = z_cc["early_rows"][0]
+        assert kept["evidence_class"] == "C" and kept["p_value"] is None
+        assert kept["gates"]["low"] is None and kept["readout"]["high"] is None
+    z_null = script.build(None, early_rows=[saved, dict(saved, publication_permitted=None)])
+    assert z_null["summary"]["count_1_vendors"] == 1
+    z_pad = script.build(None, early_rows=[saved, dict(saved, completion=" failed ")])
+    assert z_pad["early_rows"][0]["completion"] == "failed"
+    assert z_pad["summary"]["count_1_vendors"] == 0
+    z_bogus = script.build(
+        None,
+        early_rows=[dict(saved, completion="bogus"), dict(saved, completion="complete")],
+        include_unpermitted=True,
+    )
+    assert z_bogus["early_rows"][0]["completion"] == "bogus"
+    assert "unreconciled_attempt" in z_bogus["early_rows"][0]["ineligible_reasons"]
+    r_copies = [
+        dict(saved, ineligible_reasons=[r])
+        for r in ("unreconciled_attempt", "contradictory_attempt")
+    ]
+    assert (
+        script.build(None, early_rows=r_copies)["early_rows"][0]["ineligible_reasons"]
+        == script.build(None, early_rows=r_copies[::-1])["early_rows"][0]["ineligible_reasons"]
+    )
+
+    # R14-8: slotless legacy attempt keeps the historical substitute ID (omitting null/blank slot).
+    legacy = _claim(saved, status="failed", manifest_sha256="a" * 64, publication_permitted=True)
+    old_payload = {
+        "device": legacy["device"],
+        "date": legacy["date"],
+        "planned_at": None,
+        "route": legacy["route"],
+        "manifest": "sha256:" + "a" * 64,
+        "attempt": None,
+    }
+    old_id = (
+        "sha256:" + hashlib.sha256(json.dumps(old_payload, sort_keys=True).encode()).hexdigest()
+    )
+    assert script.attempt_row(legacy)["attempt_id"] == old_id
+    assert script.attempt_row(dict(legacy, slot_id=None))["attempt_id"] == old_id
+    assert script.attempt_row(dict(legacy, slot_id="   "))["attempt_id"] == old_id
+    z_leg = script.build(
+        None,
+        early_rows=[dict(script.attempt_row(legacy), attempt_id=old_id)],
+        attempts=[legacy],
+        include_unpermitted=True,
+    )
+    assert _stats(z_leg, "iqm_garnet") == (1, 0)
+
+    # H5: invalid/overflowing numeric fields (including dispersion) raise NoiseVaultError cleanly.
+    for bad_fields in (
+        {"p_value": 10**400},
+        {"dispersion": 10**400},
+        {"gates": {"factor": 10**400}},
+        {"p_value": True},
+        {"tvd_profile": float("nan")},
+    ):
+        with pytest.raises(NoiseVaultError):
+            script.build(None, early_rows=[dict(saved, **bad_fields)])
+
+    # H2 direct row() & _merge_evidence normalized UTC run_at checks.
+    hw_opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    hw = _hardware(hw_opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    res = _line_profile().compare(hw)
+    id_only_foreign = {k: v for k, v in _collected(hw).items() if k != "counts_sha256"} | {
+        "device": "ibm_fez",
+        "publication_permitted": True,
+    }
+    direct_foreign = script.row(hw, res, scheduled_role="scheduled", attempt=id_only_foreign)
+    assert direct_foreign.get("publication_permitted") is not True
+    id_only_bad_ts = {k: v for k, v in _collected(hw).items() if k != "counts_sha256"} | {
+        "run_at": "2020-01-01T00:00:00Z",
+        "publication_permitted": True,
+    }
+    direct_ts = script.row(hw, res, scheduled_role="scheduled", attempt=id_only_bad_ts)
+    assert direct_ts.get("publication_permitted") is not True
+    assert "contradictory_attempt" in direct_ts["ineligible_reasons"]
+    ts_dir = tmp_path / "h2_merge_ts"
+    ts_dir.mkdir()
+    _save(ts_dir, hw, "hw.counts.json")
+    same_ts_base = _collected(hw, attempt_id=AID, publication_permitted=True)
+    z_same_ts = script.build(
+        ts_dir,
+        attempts=[
+            dict(same_ts_base, run_at="2025-05-01T12:00:00Z"),
+            dict(same_ts_base, run_at="2025-05-01T14:00:00+02:00"),
+        ],
+    )
+    assert z_same_ts["rows"][0]["interval_eligible"] is True
+    z_diff_ts = script.build(
+        ts_dir,
+        attempts=[
+            dict(same_ts_base, run_at="2025-05-01T12:00:00Z"),
+            dict(same_ts_base, run_at="2025-05-01T13:00:00Z"),
+        ],
+    )
+    assert z_diff_ts["rows"][0]["interval_eligible"] is False
+    assert "contradictory_attempt" in z_diff_ts["rows"][0]["ineligible_reasons"]

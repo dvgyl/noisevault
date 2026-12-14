@@ -2434,5 +2434,101 @@ def test_source_level_permission_collisions_saved_id_retention_and_site_renderin
         z_st = table_script.build(folder, attempts=[a], early_rows=stubs)
         assert _summary(z_st) == expect_sum, (expect_comp, expect_sum)
         assert z_st["rows"][0]["completion"] == expect_comp
+        assert z_st["summary"]["per_device"]["iqm_garnet"]["attempted"] == 1
+        assert "## Early runs" not in table_script.markdown(z_st, "Table")
         if expect_comp == "complete" and expect_sum == (1, 0):
             assert "unreconciled_attempt" in z_st["rows"][0]["ineligible_reasons"]
+
+    # Opus R14-1 (H3-B): a live-matching failed or partial stub stays in early_rows (excluded from
+    # totals and Markdown) so a documented --early-rows reload cannot restore qualification.
+    for st_row, expect_sum, expect_comp in (
+        (failed_stub, (0, 0), "failed"),
+        (partial_stub, (1, 0), "partial"),
+    ):
+        z1 = table_script.build(folder, attempts=[a], early_rows=[st_row])
+        p1 = tmp_path / f"h3b_{expect_comp}.json"
+        p1.write_text(json.dumps(z1), encoding="utf-8")
+        z2 = table_script.build(folder, attempts=[a], early_rows=table_script.load_early_rows(p1))
+        assert _summary(z2) == expect_sum
+        assert z2["rows"][0]["completion"] == expect_comp
+        assert z2["summary"]["per_device"]["iqm_garnet"]["attempted"] == 1
+        assert "## Early runs" not in table_script.markdown(z2, "Table")
+
+    # R14-2: a raw attempt claiming a colliding, substituted, relabelled, or invalid-op selection
+    # blocks ID-only positive permission on the original.
+    c_other_no_id = _changed(c, attempt_id=_DROP).model_copy(
+        update={"run_at": c.run_at + timedelta(hours=2)}
+    )
+    for mode in ("intact", "substituted", "relabelled", "invalid_op"):
+        d_raw = tmp_path / f"r14_2_{mode}"
+        save_run(d_raw, c, "a")
+        part_data = c_other_no_id.select(["readout"]).to_dict()
+        lin = part_data["execution"]["options"]["lineage"]
+        if mode != "intact":
+            lin["root_counts_sha256"] = c.sha256
+        if mode == "relabelled":
+            lin["parent_counts_sha256"] = c.sha256
+        if mode == "invalid_op":
+            lin["op"] = "bad"
+        part = MeasuredCounts.model_validate(part_data)
+        part.save(d_raw / "part.counts.json")
+        raw_claim = {
+            "attempt_id": a["attempt_id"],
+            "counts_sha256": part.sha256,
+            "status": "collected",
+        }
+        z_r14_2 = table_script.build(d_raw, attempts=[id_only, raw_claim])
+        assert _summary(z_r14_2) == (0, 0), mode
+        assert c.sha256 not in json.dumps(z_r14_2), mode
+
+    # R14-3: an ID-only permission with a conflicting device, profile_id, or run_at never releases
+    # the original, and a conflicting run_at on an exact-digest attempt flags contradiction.
+    for foreign in (
+        dict(id_only, device="ibm_fez"),
+        dict(id_only, profile_id="ibm_fez"),
+        dict(id_only, run_at="2020-01-01T00:00:00Z"),
+    ):
+        z_for = table_script.build(folder, attempts=[foreign])
+        assert _summary(z_for) == (0, 0) and c.sha256 not in json.dumps(z_for)
+    z_ts_exact = table_script.build(folder, attempts=[dict(a, run_at="2020-01-01T00:00:00Z")])
+    assert _summary(z_ts_exact) == (1, 0)
+    assert "contradictory_attempt" in z_ts_exact["rows"][0]["ineligible_reasons"]
+
+    # R14-6: a saved trial stub reconciles onto a live scheduled run identically to a raw trial
+    # attempt, removing both Count 1 and Count 2 credit.
+    trial_att = dict(a, scheduled_role="trial")
+    z_trial_raw = table_script.build(folder, attempts=[a, trial_att])
+    z_trial_saved = table_script.build(
+        folder, attempts=[a], early_rows=[table_script.attempt_row(trial_att)]
+    )
+    assert _summary(z_trial_raw) == (0, 0) and _summary(z_trial_saved) == (0, 0)
+    assert z_trial_saved["rows"][0]["scheduled_role"] == "trial"
+    assert "contradictory_attempt" in z_trial_saved["rows"][0]["ineligible_reasons"]
+
+    # R14-7 & H1-A: an ordinary selection of a split half beside its loaded split halves preserves
+    # ID-only positive permission (split_other_partition_sha256 is verified against the loaded half,
+    # never counted as a second root), while an unloaded intermediate parent stays fail-closed on
+    # ID-only permission and still passes with exact-digest permission.
+    left_h, right_h = c.split(0.5, seed=1)
+    child_h = left_h.select(["readout"])
+    d_split_all = tmp_path / "r14_7_all"
+    save_run(d_split_all, c, "a")
+    left_h.save(d_split_all / "left.counts.json")
+    right_h.save(d_split_all / "right.counts.json")
+    child_h.save(d_split_all / "child.counts.json")
+    assert _summary(table_script.build(d_split_all, attempts=[id_only])) == (1, 1)
+    d_split_no_half = tmp_path / "r14_7_no_half"
+    save_run(d_split_no_half, c, "a")
+    child_h.save(d_split_no_half / "child.counts.json")
+    assert _summary(table_script.build(d_split_no_half, attempts=[id_only])) == (0, 0)
+    assert _summary(table_script.build(d_split_no_half, attempts=[a])) == (1, 1)
+    # Tampered split_other_partition_sha256 on child fails the loaded split-half check cleanly.
+    bad_child_d = child_h.to_dict()
+    bad_child_d["execution"]["options"]["lineage"]["split_other_partition_sha256"] = (
+        "sha256:" + "f" * 64
+    )
+    d_split_bad_other = tmp_path / "r14_7_bad_other"
+    save_run(d_split_bad_other, c, "a")
+    left_h.save(d_split_bad_other / "left.counts.json")
+    MeasuredCounts.model_validate(bad_child_d).save(d_split_bad_other / "child.counts.json")
+    assert _summary(table_script.build(d_split_bad_other, attempts=[id_only])) == (0, 0)

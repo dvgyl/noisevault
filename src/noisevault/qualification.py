@@ -1160,7 +1160,11 @@ def publication_permitted(row: Mapping[str, Any]) -> bool:
     value = row.get("publication_permitted")
     if value is not None:
         return value is True
-    if row.get("source") == "simulated" or row.get("device_type") == "simulator":
+    source = row.get("source")
+    device_type = row.get("device_type")
+    if source == "simulated":
+        return device_type in (None, "simulator")
+    if source is None and device_type == "simulator":
         return True
     raw_counts = row["run_counts"] if row.get("run_counts") is not None else row.get("counts")
     hex_counts = _hex_digest(raw_counts)
@@ -1168,7 +1172,8 @@ def publication_permitted(row: Mapping[str, Any]) -> bool:
         return False
     canonical_counts = f"sha256:{hex_counts}"
     return (
-        row.get("scheduled_role") == "early"
+        device_type in (None, "qpu")
+        and row.get("scheduled_role") == "early"
         and row.get("route") == "ibm_open"
         and canonical_counts in HISTORICAL_EARLY_IBM_COUNTS
     )

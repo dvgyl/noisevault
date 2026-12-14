@@ -239,29 +239,173 @@ def _vendors(names: Sequence[str]) -> str:
     return f" ({', '.join(shown)})" if shown else ""
 
 
+_ROLE_ORDER = ("scheduled", "spare", "early", "trial", "unknown")
+_CREDIT_ROLES = ("scheduled", "spare")
+_COMPLETION_ORDER = ("complete", "partial", "failed")
+_EVIDENCE_ORDER = ("A", "B", "C")
+
+
+def _site_role(raw: Any) -> str:
+    return (
+        raw
+        if isinstance(raw, str) and raw in ("scheduled", "spare", "early", "trial")
+        else "unknown"
+    )
+
+
+def _site_completion(raw: Any) -> tuple[str | None, bool]:
+    if raw is None:
+        return None, False
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if cleaned in _COMPLETION_ORDER:
+            return cleaned, False
+        return cleaned or raw, True
+    return str(raw), True
+
+
+def _is_hardware_row(r: Mapping[str, Any]) -> bool:
+    source = r.get("source")
+    if source == "hardware":
+        return True
+    if source == "simulated":
+        return False
+    return r.get("device_type") != "simulator"
+
+
+def _merge_site_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Merge duplicate copies of one hardware acquisition conservatively before site rendering."""
+    chosen = dict(
+        min(copies, key=lambda c: json.dumps(c, sort_keys=True, separators=(",", ":"), default=str))
+    )
+    perms = [
+        c.get("publication_permitted") for c in copies if c.get("publication_permitted") is not None
+    ]
+    if perms:
+        non_true = [p for p in perms if p is not True]
+        chosen["publication_permitted"] = non_true[0] if non_true else True
+    else:
+        chosen.pop("publication_permitted", None)
+    if any(c.get("source") == "hardware" for c in copies):
+        chosen["source"] = "hardware"
+        if any(c.get("device_type") == "simulator" for c in copies):
+            chosen["device_type"] = "simulator"
+        else:
+            chosen["device_type"] = "qpu"
+    valid_comps: list[str] = []
+    invalid_comps: list[str] = []
+    for c in copies:
+        comp, invalid = _site_completion(c.get("completion"))
+        if comp is None:
+            continue
+        if invalid:
+            invalid_comps.append(comp)
+        else:
+            valid_comps.append(comp)
+    reasons: set[str] = set()
+    for c in copies:
+        raw_reasons = c.get("ineligible_reasons")
+        if isinstance(raw_reasons, list | tuple):
+            for reason in raw_reasons:
+                if isinstance(reason, str):
+                    reasons.add(reason)
+    if "failed" in valid_comps:
+        chosen["completion"] = "failed"
+    elif invalid_comps:
+        chosen["completion"] = min(invalid_comps)
+    elif valid_comps:
+        chosen["completion"] = max(valid_comps, key=_COMPLETION_ORDER.index)
+    if invalid_comps:
+        reasons.update({"unreconciled_attempt", "incomplete_run"})
+    roles_raw = [c.get("scheduled_role") for c in copies if c.get("scheduled_role") is not None]
+    if roles_raw:
+        worst_role = max((_site_role(v) for v in roles_raw), key=_ROLE_ORDER.index)
+        chosen["scheduled_role"] = worst_role
+        if len({json.dumps(v, sort_keys=True, default=str) for v in roles_raw}) > 1:
+            reasons.add("contradictory_attempt")
+    ev_valid: list[str] = []
+    ev_invalid = False
+    for c in copies:
+        ev = c.get("evidence_class")
+        if ev is None:
+            continue
+        if isinstance(ev, str) and ev in _EVIDENCE_ORDER:
+            ev_valid.append(ev)
+        else:
+            ev_invalid = True
+    if ev_invalid:
+        chosen["evidence_class"] = "C"
+        reasons.add("unreconciled_attempt")
+    elif ev_valid:
+        chosen["evidence_class"] = max(ev_valid, key=_EVIDENCE_ORDER.index)
+    if _is_hardware_row(chosen) and chosen.get("evidence_class") == "C":
+        chosen["p_value"] = None
+        chosen["interval_eligible"] = False
+        for axis in ("gates", "readout"):
+            factor = chosen.get(axis)
+            if isinstance(factor, Mapping) and "not_identified" not in factor:
+                chosen[axis] = {**factor, "low": None, "high": None, "bound": None}
+    if chosen.get("completion") not in (None, "complete"):
+        reasons.add("incomplete_run")
+    chosen["ineligible_reasons"] = sorted(reasons)
+    if (
+        any(c.get("interval_eligible") is not True for c in copies)
+        or chosen.get("completion") != "complete"
+        or bool(reasons)
+        or _site_role(chosen.get("scheduled_role")) not in _CREDIT_ROLES
+    ):
+        chosen["interval_eligible"] = False
+    return chosen
+
+
+def _is_site_hardware_scored(r: Mapping[str, Any]) -> bool:
+    scored = (
+        r.get("tvd_profile") is not None
+        or r.get("held_out") is not None
+        or (r.get("deviance") is not None and r.get("dof") is not None)
+    )
+    return (
+        _is_hardware_row(r)
+        and scored
+        and _site_role(r.get("scheduled_role")) not in ("trial", "unknown")
+    )
+
+
+def _is_site_qualified(r: Mapping[str, Any]) -> bool:
+    return (
+        _is_site_hardware_scored(r)
+        and publication_permitted(r)
+        and r.get("interval_eligible") is True
+        and _site_role(r.get("scheduled_role")) in _CREDIT_ROLES
+    )
+
+
 def _hardware(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     """The permitted hardware acquisitions: rows with counts that did not fail, one per run.
 
     A failed attempt without counts adds no hardware run and no run date. A row without
     publication permission adds nothing, so the page never shows its device, date or values.
-    Copies of one row with the same counts digest count once, as in the table summary.
+    Copies of one row with the same counts digest merge conservatively and count once.
     """
-    found: dict[str, Mapping[str, Any]] = {}
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
     for r in rows:
         reasons = r.get("ineligible_reasons")
         if isinstance(reasons, list | tuple) and "no_counts" in reasons:
             continue
         digest = r["run_counts"] if r.get("run_counts") is not None else r.get("counts")
-        if (
-            r.get("source") != "simulated"
-            and publication_permitted(r)
-            and isinstance(digest, str)
-            and digest.strip()
-            and r.get("completion") != "failed"
-        ):
+        if _is_hardware_row(r) and isinstance(digest, str) and digest.strip():
             key = digest.strip().lower().removeprefix("sha256:")
-            found.setdefault(key, r)
-    return list(found.values())
+            grouped.setdefault(key, []).append(r)
+    kept: list[Mapping[str, Any]] = []
+    for copies in grouped.values():
+        merged = _merge_site_copies(copies)
+        if (
+            _is_hardware_row(merged)
+            and publication_permitted(merged)
+            and _site_completion(merged.get("completion"))[0] != "failed"
+        ):
+            kept.append(merged)
+    return kept
 
 
 def _mismatch(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
@@ -271,7 +415,7 @@ def _mismatch(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
     fit fields are excluded."""
     candidates: list[tuple[tuple[float, date], Mapping[str, Any]]] = []
     for r in rows:
-        if r.get("evidence_class") == "C" and r.get("source") != "simulated":
+        if r.get("evidence_class") == "C" and _is_hardware_row(r):
             continue
         device = r.get("device")
         parsed_date = _iso_date(r.get("date"))
@@ -296,32 +440,90 @@ def _mismatch(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
 
 
 def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
-    """The numbers of the hardware status block, all from the realism table.
+    """The numbers of the hardware status block, all derived from reconciled table rows.
 
     A restriction of one copy of a run blocks every copy, in the main and the early rows.
+    Duplicate copies of a digest across both lists merge conservatively, with ``early_rows``
+    taking precedence over ``rows`` as in the realism table builder.
     """
     given = list(table.get("rows", ()))
-    joined = reconcile_publication([*given, *table.get("early_rows", ())])
-    rows = _hardware(joined[: len(given)])
-    early = _hardware(joined[len(given) :])
-    summary = table["summary"]
-    cohorts = Counter(str(r.get("scheduled_role") or "unknown") for r in rows)
-    named_runs = [
-        r for r in [*rows, *early] if isinstance(r.get("device"), str) and r["device"].strip()
-    ]
+    given_early = list(table.get("early_rows", ()))
+    joined = reconcile_publication([*given, *given_early])
+    rec_rows = joined[: len(given)]
+    rec_early = joined[len(given) :]
+
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    in_early: set[str] = set()
+    for is_early, bucket in ((False, rec_rows), (True, rec_early)):
+        for r in bucket:
+            reasons = r.get("ineligible_reasons")
+            if isinstance(reasons, list | tuple) and "no_counts" in reasons:
+                continue
+            digest = r["run_counts"] if r.get("run_counts") is not None else r.get("counts")
+            if isinstance(digest, str) and digest.strip():
+                key = digest.strip().lower().removeprefix("sha256:")
+                grouped.setdefault(key, []).append(r)
+                if is_early:
+                    in_early.add(key)
+
+    rows: list[Mapping[str, Any]] = []
+    early: list[Mapping[str, Any]] = []
+    for key, copies in grouped.items():
+        if not any(_is_hardware_row(c) for c in copies):
+            continue
+        merged = _merge_site_copies(copies)
+        if not (
+            _is_hardware_row(merged)
+            and publication_permitted(merged)
+            and _site_completion(merged.get("completion"))[0] != "failed"
+        ):
+            continue
+        if key in in_early:
+            early.append(merged)
+        else:
+            rows.append(merged)
+
+    all_hw = [*rows, *early]
+    qualified_rows = [r for r in rows if _is_site_qualified(r)]
+    count1 = sorted(
+        {
+            str(r["vendor"])
+            for r in all_hw
+            if _is_site_hardware_scored(r)
+            and publication_permitted(r)
+            and isinstance(r.get("vendor"), str)
+            and r["vendor"].strip()
+        }
+    )
+    count2 = sorted(
+        {
+            str(r["vendor"])
+            for r in qualified_rows
+            if isinstance(r.get("vendor"), str) and r["vendor"].strip()
+        }
+    )
+    count2_devices = len(
+        {
+            str(r["device"]).strip()
+            for r in qualified_rows
+            if isinstance(r.get("device"), str) and r["device"].strip()
+        }
+    )
+    cohorts = Counter(_site_role(r.get("scheduled_role")) for r in rows)
+    named_runs = [r for r in all_hw if isinstance(r.get("device"), str) and r["device"].strip()]
     parsed_dates = sorted(d for r in named_runs if (d := _iso_date(r.get("date"))) is not None)
-    mismatch = _mismatch([*rows, *early])
+    mismatch = _mismatch(all_hw)
     mismatch_date = None if mismatch is None else _iso_date(mismatch.get("date"))
     return {
         "weekly": len(rows),
-        "qualified": sum(1 for r in rows if r.get("interval_eligible") is True),
+        "qualified": len(qualified_rows),
         "cohorts": {c: cohorts[c] for c in sorted(cohorts, key=_cohort_order)},
         "early": len(early),
         "devices": len({r["device"].strip() for r in named_runs}),
         "latest": parsed_dates[-1].isoformat() if parsed_dates else None,
-        "count1": list(summary["count_1_vendor_names"]),
-        "count2": list(summary["count_2_vendor_names"]),
-        "count2Devices": summary["count_2_devices"],
+        "count1": count1,
+        "count2": count2,
+        "count2Devices": count2_devices,
         "mismatch": None
         if mismatch is None or mismatch_date is None
         else {

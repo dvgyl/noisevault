@@ -432,3 +432,33 @@ def test_site_normalizes_dates_ignores_blank_devices_and_suppresses_class_c_mism
         bad_status = SITE.hardware_status(bad_table)
         assert bad_status["mismatch"] is None, bad_row
         assert "Count 1" in SITE.status_html(bad_status)
+
+    # R14-4 / R14-6 / H5: contradictory source/device_type stays private, duplicate copies merge
+    # conservatively (Class C + Class A suppresses mismatch), stale summary never leaks Count 1,
+    # and cross-list duplicate digests give early_rows precedence.
+    s = _saved_early_garnet()
+    contradictory = dict(s, device_type="simulator", publication_permitted=None)
+    assert SITE.hardware_status(table([], [contradictory]))["early"] == 0
+    assert SITE.hardware_status(table([], [contradictory]))["count1"] == []
+
+    class_c_copy = dict(
+        s,
+        evidence_class="C",
+        ineligible_reasons=["class_c_origin"],
+        p_value=None,
+        gates=dict(s["gates"], low=None, high=None),
+        readout=dict(s["readout"], low=None, high=None),
+    )
+    for pair in ([s, class_c_copy], [class_c_copy, s]):
+        st_c = SITE.hardware_status(table([], pair))
+        assert st_c["early"] == 1 and st_c["mismatch"] is None
+
+    stale = TABLES.build(None, early_rows=[s])
+    stale["early_rows"][0]["publication_permitted"] = False
+    st_stale = SITE.hardware_status(stale)
+    assert st_stale["early"] == 0 and st_stale["count1"] == [] and st_stale["count2"] == []
+
+    cross = {"rows": [s], "early_rows": [s], "summary": TABLES.summary_counts([s], [s])}
+    st_cross = SITE.hardware_status(cross)
+    assert (st_cross["weekly"], st_cross["early"]) == (0, 1)
+    assert st_cross["count1"] == ["iqm"] and st_cross["count2"] == []
