@@ -564,6 +564,8 @@ class CountsFit(_Model):
         for name in ("split_counts", "split_other_counts"):
             if getattr(self, name) is not None and self.split_id is None:
                 raise ValueError(f"{name} requires split_id and split_partition")
+        if self.split_counts is not None and self.split_other_counts == self.split_counts:
+            raise ValueError("split_counts and split_other_counts must differ")
         if self.fit_circuits is not None:
             for name, what in (
                 ("fit_programs", "program hash"),

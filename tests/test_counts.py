@@ -1204,3 +1204,29 @@ def test_circuit_roles_refuses_a_recorded_role_that_is_not_the_role_of_its_name(
         circuit_roles(load_counts(EXAMPLES / "kingston-simulated.counts.json").select(["mirror"]))
         is None
     )
+
+
+def test_a_damaged_lineage_record_is_an_analytical_subset_and_cannot_derive_or_crash() -> None:
+    from noisevault.errors import CountsError
+
+    whole = load_counts(EXAMPLES / "kingston-suite-simulated.counts.json")
+    first, _ = whole.split(0.5, seed=3)
+
+    # Unhashable op and huge fraction never raise TypeError or OverflowError.
+    dict_op = _edited_lineage(first, op={})
+    assert counts_lineage(dict_op) is None and is_analytical_subset(dict_op)
+    huge_half = _edited_lineage(first, fraction=10**309)
+    assert split_params(counts_lineage(huge_half)) is None
+    huge_sel = _edited_lineage(first.select(["readout"]), split_fraction=10**309)
+    assert split_params(counts_lineage(huge_sel)) is None
+
+    # Deleting parent_counts_sha256 or op keeps subset status and stops further selection or split.
+    for key in ("parent_counts_sha256", "op"):
+        data = first.to_dict()
+        del data["execution"]["options"]["lineage"][key]
+        damaged = MeasuredCounts.model_validate(data)
+        assert counts_lineage(damaged) is None and is_analytical_subset(damaged)
+        with pytest.raises(CountsError, match="damaged lineage"):
+            damaged.select(["readout"])
+        with pytest.raises(CountsError, match="damaged lineage"):
+            damaged.split(0.5, seed=1)

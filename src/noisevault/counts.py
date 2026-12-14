@@ -560,6 +560,11 @@ class MeasuredCounts(_Model):
         ``"circuit_roles"``. Names of every circuit give these counts unchanged.
         """
         names = [names] if isinstance(names, str) else list(names)
+        if has_lineage_record(self) and counts_lineage(self) is None:
+            raise CountsError(
+                "the counts hold a damaged lineage record",
+                hint="derive selections and splits from the original counts file",
+            )
         wanted = set(names)
         known = [c.name for c in self.circuits]
         unknown = next((name for name in names if name not in known), None)
@@ -613,6 +618,11 @@ class MeasuredCounts(_Model):
         Each part records its lineage in ``execution.options["lineage"]``: the root and parent
         ``sha256``, the ``split_id`` that both parts share, and which part it is.
         """
+        if has_lineage_record(self) and counts_lineage(self) is None:
+            raise CountsError(
+                "the counts hold a damaged lineage record",
+                hint="derive selections and splits from the original counts file",
+            )
         seed = operator.index(seed)
         if not 0 < fraction < 1:
             raise CountsError(f"fraction {fraction!r} is not between 0 and 1")
@@ -742,7 +752,7 @@ def split_params(lineage: Mapping[str, Any]) -> SplitParams | None:
         is_sha256(parent)
         and isinstance(fraction, int | float)
         and not isinstance(fraction, bool)
-        and 0 < float(fraction) < 1
+        and 0 < fraction < 1
         and type(seed) is int
         and isinstance(algorithm, str)
         and algorithm
@@ -778,11 +788,28 @@ def _flipped_partition_sha256(counts: MeasuredCounts) -> str:
     return counts.model_copy(update={"execution": execution}).sha256
 
 
+def has_lineage_record(counts: MeasuredCounts) -> bool:
+    """True when ``counts`` carry a lineage field, intact or damaged."""
+    return counts.execution.options.get("lineage") is not None
+
+
+def lineage_root(counts: MeasuredCounts) -> str | None:
+    """The ``root_counts_sha256`` recorded in a lineage field (even when damaged), or None."""
+    raw = counts.execution.options.get("lineage")
+    if not isinstance(raw, Mapping):
+        return None
+    root = raw.get("root_counts_sha256")
+    return root if is_sha256(root) else None
+
+
 def counts_lineage(counts: MeasuredCounts) -> dict[str, Any] | None:
     """The lineage that :meth:`MeasuredCounts.select` or :meth:`MeasuredCounts.split` recorded,
     or None for counts that a device or a simulation gave directly."""
     lineage = counts.execution.options.get("lineage")
-    if not isinstance(lineage, Mapping) or lineage.get("op") not in _LINEAGE_OPS:
+    if not isinstance(lineage, Mapping):
+        return None
+    op = lineage.get("op")
+    if not isinstance(op, str) or op not in _LINEAGE_OPS:
         return None
     root, parent = lineage.get("root_counts_sha256"), lineage.get("parent_counts_sha256")
     if not (isinstance(root, str) and isinstance(parent, str)):
@@ -796,8 +823,8 @@ def is_sha256(value: Any) -> bool:
 
 
 def is_analytical_subset(counts: MeasuredCounts) -> bool:
-    """True for counts that select or split made from another counts file."""
-    return counts_lineage(counts) is not None
+    """True for counts that carry a lineage record, intact or damaged."""
+    return has_lineage_record(counts)
 
 
 _PLAIN_ERRORS = {

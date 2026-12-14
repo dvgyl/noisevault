@@ -17,6 +17,7 @@ import importlib.util
 import json
 import sys
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1334,3 +1335,68 @@ def test_a_denial_in_selected_counts_restricts_the_saved_row_and_the_root_run(
     # A saved row of the run beside them stays restricted too.
     public = table_script.build(tmp_path / "root", early_rows=[saved])
     assert public["rows"] == [] and "early_rows" not in public and not _shown(public)
+
+
+@pytest.mark.parametrize("deleted", ["parent_counts_sha256", "op"])
+def test_a_damaged_lineage_subset_still_restricts_the_saved_row_and_never_counts_as_original(
+    positive: Positive, tmp_path: Path, deleted: str
+) -> None:
+    root, _ = _early_garnet(positive, tmp_path / "root")
+    (saved,) = table_script.build(tmp_path / "root")["rows"]
+    saved = dict(saved, attempt_id=None)
+    part = _changed(root.select(["readout"]), publication_permitted=False)
+    data = part.to_dict()
+    del data["execution"]["options"]["lineage"][deleted]
+    damaged = MeasuredCounts.model_validate(data)
+
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    damaged.save(alone / "part.counts.json")
+    (alone / "part.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    public = table_script.build(alone, early_rows=[saved])
+    assert _summary(public) == (0, 0)
+    assert public["rows"] == [] and "early_rows" not in public and not _shown(public)
+
+    # Beside an un-ID'd root run, the damaged subset restricts it too.
+    unlinked_root = tmp_path / "unlinked_root"
+    unlinked_root.mkdir()
+    root_no_id = _changed(root, attempt_id=None)
+    root_no_id.save(unlinked_root / "root.counts.json")
+    (unlinked_root / "root.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    damaged_no_id = _changed(damaged, attempt_id=None)
+    data2 = damaged_no_id.to_dict()
+    data2["execution"]["options"]["lineage"]["root_counts_sha256"] = root_no_id.sha256
+    MeasuredCounts.model_validate(data2).save(unlinked_root / "part.counts.json")
+    public2 = table_script.build(unlinked_root)
+    assert _summary(public2) == (0, 0) and public2["rows"] == [] and not _shown(public2)
+
+
+def test_merged_copies_with_conflicting_program_hashes_or_missing_plan_lose_count_2(
+    positive: Positive, tmp_path: Path
+) -> None:
+    folder = tmp_path / "merge"
+    folder.mkdir()
+    positive.run.counts.save(folder / "run.counts.json")
+    (folder / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    a = deepcopy(positive.run.attempt)
+    b = deepcopy(a)
+    b["planned_circuits"][0]["program_hash"], b["planned_circuits"][1]["program_hash"] = (
+        b["planned_circuits"][1]["program_hash"],
+        b["planned_circuits"][0]["program_hash"],
+    )
+    old = {k: v for k, v in a.items() if k != "planned_circuits"}
+    rev = dict(a, planned_circuits=list(reversed(a["planned_circuits"])))
+    del rev["calibration_binding"]
+
+    for pair in ([a, b], [b, a], [old, rev], [rev, old]):
+        built = table_script.build(folder, attempts=pair)
+        (row,) = built["rows"]
+        assert _summary(built) == (1, 0)
+        assert row["interval_eligible"] is False
+
+    # Uppercase bare-hex counts_sha256 keeps valid interval credit.
+    upper = dict(a, counts_sha256=a["counts_sha256"][7:].upper())
+    built_upper = table_script.build(folder, attempts=[upper])
+    (row_upper,) = built_upper["rows"]
+    assert _summary(built_upper) == (1, 1)
+    assert row_upper["interval_eligible"] is True and row_upper["ineligible_reasons"] == []

@@ -20,6 +20,7 @@ from .counts import (
     MeasuredCounts,
     counts_lineage,
     is_analytical_subset,
+    lineage_root,
     program_hash,
 )
 from .suite import circuit_roles
@@ -789,8 +790,10 @@ def _reconcile_attempt(
     linked = attempt.get("counts_sha256")
     if isinstance(linked, str) and linked:
         lineage = counts_lineage(counts)
-        known = {counts.sha256} | ({lineage["root_counts_sha256"]} if lineage else set())
-        if linked not in known:
+        root = lineage["root_counts_sha256"] if lineage else lineage_root(counts)
+        known = {_hex_digest(counts.sha256)} | ({_hex_digest(root)} if root else set())
+        found = _hex_digest(linked)
+        if found is None or _HEX64.fullmatch(found) is None or found not in known:
             _add(reasons, "contradictory_attempt")
     mismatches = attempt.get("mapping_mismatches")
     if (
@@ -830,6 +833,9 @@ def _device_key(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
     return value.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def _hex_digest(value: Any) -> str | None:

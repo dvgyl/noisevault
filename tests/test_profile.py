@@ -1630,6 +1630,15 @@ def test_a_fit_with_lineage_saves_and_reads_each_optional_field() -> None:
             "split_other_counts requires split_id and split_partition",
         ),
         (
+            {
+                "split_id": LINEAGE["split_id"],
+                "split_partition": "first",
+                "split_counts": LINEAGE["split_counts"],
+                "split_other_counts": LINEAGE["split_counts"],
+            },
+            "split_counts and split_other_counts must differ",
+        ),
+        (
             {"fit_circuits": ["readout"], "fit_shots": LINEAGE["fit_shots"]},
             "fit_shots needs one shot count for each of fit_circuits",
         ),

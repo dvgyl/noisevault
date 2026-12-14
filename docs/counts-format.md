@@ -242,9 +242,9 @@ The original acquisition fields stay unchanged.
 - **`split_parent_sha256`, `split_fraction`, `split_seed`, and `split_algorithm`.** A selection of a split half only. They copy `parent_counts_sha256`, `fraction`, `seed`, and `algorithm` from that split, so a score can recompute the `split_id` at every selection depth. A selection records the split keys only when these parameters give the `split_id` of its parent, the `partition` is `first` or `second`, and both split digests are valid and different. Otherwise it records none of the split keys.
 - **`suite` and `circuit_roles`.** A part of a suite run only. `suite` is `true`, and `circuit_roles` gives the role of each kept circuit, such as `{"mirror": "test_far"}`. A part of a part keeps the roles of its parent. So `nv compare` refuses a selection of test circuits from a suite run, because a fit never uses a test circuit. A part of a `plan()` run has neither key.
 
-`is_analytical_subset(counts)` is true for a file with a lineage record.
-The realism table never counts such a file as a new acquisition, and a hardware subset gets the reason `analytical_subset`.
-A fitted profile keeps the root, the split, and the two digests of the fitted split half in `split_counts` and `split_other_counts`.
+`is_analytical_subset(counts)` is true for a file with a lineage record, intact or damaged.
+The realism table never counts such a file as a new acquisition, a damaged lineage record is refused before further selection or fitting while keeping its root link for restrictions, and a hardware subset gets the reason `analytical_subset`.
+A fitted profile keeps the root, the split, and the two digests of the fitted split half in `split_counts` and `split_other_counts` (which must differ).
 It also keeps the name, program hash, shots, and histogram hash of each fitted circuit ([Profile format](profile-format.md#unmodeled-error)).
 `nv score` uses that record to detect a score on the training shots.
 When the complete circuit map of the run is present (on the fitted counts, the unsplit root, a first-level split, or via `root_programs`), every fitted name and program must appear in that map and agree.
@@ -254,18 +254,17 @@ The other half of the fitted split keeps its test only when every check below pa
 2. The scored counts have the other `partition`, and their split parent is neither the fitted counts nor the fitted split half.
 3. The scored half differs from both digests of the fitted split half, also with the other `partition` label. A scored selection carries two different split digests, and neither of them is a digest of the fitted split half.
 4. No scored circuit with a fitted name or program has the same histogram as that fitted circuit.
-5. Each such circuit has the shots that `split` gives the other half. For example, a split at 0.5 of 4,000 shots gives 2,000 shots to each half, so a scored circuit with 1,000 shots fails this check.
+5. Each such circuit has a shot count consistent with a possible total that `split` could divide into the fitted shots and the scored shots. For example, a split at 0.5 of 4,000 shots gives 2,000 shots to each half, so a scored circuit with 1,000 shots fails this check, whereas an odd total such as 3,999 can divide into 2,000 and 1,999 shots.
 
-A missing or invalid record, on the fit or on the scored counts, gives `"reused"` on every fitted program.
+A missing, damaged, or invalid record, on the fit or on the scored counts, gives `"reused"` on every fitted program.
 Genuine disjoint selections of held-out circuits keep their test.
 
 The histogram check can withhold a genuine test.
 Two genuine split halves can give the same histogram on one circuit by chance, most often on a circuit with few outcomes, such as a circuit whose shots all give one outcome.
 The score then gives `"reused"` and no test.
 
-These checks catch accidental reuse, a changed `partition` label, a nested split half that claims the outer split, corrupted split parameters, shot totals that no split of the fitted circuit gives, and a copied training histogram.
-They cannot show where an arbitrary replacement histogram came from.
-That needs the original split parent and a deterministic replay of the split.
+These checks catch accidental reuse, a changed `partition` label, a changed `split_id` alone, a damaged lineage record, corrupted split parameters, shot totals incompatible with any split of the fitted circuit, and a copied training histogram.
+Coordinated multi-field edits that leave shot counts consistent with a possible total, or arbitrary replacement histograms, cannot be separated without the original split parent and a deterministic replay of the split.
 
 ## Errors
 

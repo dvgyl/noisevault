@@ -48,6 +48,7 @@ from noisevault.counts import (  # noqa: E402
     MeasuredCounts,
     counts_lineage,
     is_analytical_subset,
+    lineage_root,
     load_counts,
     plan,
     simulate,
@@ -522,6 +523,8 @@ def build(
         lineage = counts_lineage(counts)
         if lineage is not None:
             roots[sha] = lineage["root_counts_sha256"]
+        elif is_analytical_subset(counts):
+            roots[sha] = lineage_root(counts) or sha
 
     linked, contradictory, unlinked, design_only = _link_attempts(all_attempts, loaded, roots)
     rows: list[dict[str, Any]] = []
@@ -835,7 +838,8 @@ def _has_physical_link(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bo
     claimed = _digest(attempt.get("counts_sha256"))
     if claimed is not None:
         lineage = counts_lineage(counts)
-        known = {counts.sha256} | ({lineage["root_counts_sha256"]} if lineage else set())
+        root = lineage["root_counts_sha256"] if lineage else lineage_root(counts)
+        known = {counts.sha256} | ({root} if root else set())
         if claimed in {_digest(sha) for sha in known}:
             return True
     given = _unique_attempt_id(attempt)
@@ -1042,13 +1046,16 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
             _flag(base, "contradictory_attempt")
     if _series_differ(group):
         _flag(base, "contradictory_attempt")
-    plans = {
-        _canonical(_planned_names(item["planned_circuits"]))
-        for item in group
-        if item.get("planned_circuits") is not None
-    }
-    if len(plans) > 1:
-        _flag(base, "contradictory_attempt")
+    if base.get("series") is None:
+        with_series = [item["series"] for item in group if item.get("series") is not None]
+        if with_series:
+            base["series"] = with_series[0]
+    _merge_plans(base, group)
+    if base.get("counts_sha256") is None:
+        for item in group:
+            if item.get("counts_sha256") is not None:
+                base["counts_sha256"] = item["counts_sha256"]
+                break
     role, _ = _resolve_role(*(item.get("scheduled_role") for item in group))
     if any(item.get("scheduled_role") is not None for item in group):
         base["scheduled_role"] = role
@@ -1079,6 +1086,66 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
         base["publication_permitted"] = resolved_perm
         if len({_canonical(v) for v in perms if v is not None}) > 1:
             _flag(base, "contradictory_attempt")
+
+
+def _plan_entries(raw: Any) -> list[tuple[str, str | None]] | None:
+    """The ordered ``(name, program_hash)`` entries of a ``planned_circuits`` record, or None."""
+    if not isinstance(raw, list | tuple):
+        return None
+    entries: list[tuple[str, str | None]] = []
+    for item in raw:
+        if isinstance(item, Mapping):
+            name = item.get("name")
+            if not isinstance(name, str) or not name:
+                return None
+            raw_hash = item.get("program_hash")
+            if raw_hash is None:
+                prog = None
+            else:
+                prog = _digest(raw_hash) or _canonical(raw_hash)
+            entries.append((name, prog))
+        elif isinstance(item, str) and item:
+            entries.append((item, None))
+        else:
+            return None
+    return entries
+
+
+def _merge_plans(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) -> None:
+    """Check and keep ``planned_circuits`` across copies of one attempt.
+
+    Two copies whose ordered circuit names or program hashes disagree mark ``base`` contradictory.
+    A copy without a plan never removes another copy's plan, and a copy with program hashes wins
+    over a copy with names only.
+    """
+    with_plan = [
+        item["planned_circuits"] for item in group if item.get("planned_circuits") is not None
+    ]
+    if not with_plan:
+        return
+    parsed = [_plan_entries(raw) for raw in with_plan]
+    if any(entries is None for entries in parsed):
+        _flag(base, "contradictory_attempt")
+    else:
+        valid = [entries for entries in parsed if entries is not None]
+        names_set = {tuple(name for name, _ in entries) for entries in valid}
+        if len(names_set) > 1:
+            _flag(base, "contradictory_attempt")
+        elif valid:
+            for pos in range(len(valid[0])):
+                hashes = {entries[pos][1] for entries in valid if entries[pos][1] is not None}
+                if len(hashes) > 1:
+                    _flag(base, "contradictory_attempt")
+                    break
+    # Keep the copy with the most program hashes so no restriction or hash check is lost.
+    best = max(
+        zip(with_plan, parsed, strict=True),
+        key=lambda pair: (
+            pair[1] is not None,
+            sum(prog is not None for _, prog in (pair[1] or ())),
+        ),
+    )[0]
+    base["planned_circuits"] = best
 
 
 def _series_differ(group: Sequence[Mapping[str, Any]]) -> bool:

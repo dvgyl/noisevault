@@ -1999,3 +1999,28 @@ def test_copies_of_an_attempt_with_different_planned_orders_are_contradictory(
     assert "contradictory_attempt" in merged["ineligible_reasons"]
     (same,) = script._distinct_attempts([original, dict(original)])
     assert "ineligible_reasons" not in same
+
+
+@pytest.mark.parametrize("edited_first", [False, True], ids=["original_first", "edited_first"])
+def test_copies_with_different_program_hashes_or_missing_plan_keep_restrictions(
+    edited_first: bool,
+) -> None:
+    p0 = {"name": "a", "program_hash": "sha256:" + "0" * 64}
+    p1 = {"name": "b", "program_hash": "sha256:" + "1" * 64}
+    original = {"attempt_id": AID, "status": "collected", "planned_circuits": [p0, p1]}
+    swapped = original | {
+        "planned_circuits": [
+            {"name": "a", "program_hash": p1["program_hash"]},
+            {"name": "b", "program_hash": p0["program_hash"]},
+        ]
+    }
+    pair = [swapped, original] if edited_first else [original, swapped]
+    (merged,) = script._distinct_attempts(pair)
+    assert "contradictory_attempt" in merged["ineligible_reasons"]
+
+    # A copy without a plan never removes another copy's reversed plan.
+    no_plan = {"attempt_id": AID, "status": "collected"}
+    reversed_plan = {"attempt_id": AID, "status": "collected", "planned_circuits": [p1, p0]}
+    pair2 = [reversed_plan, no_plan] if edited_first else [no_plan, reversed_plan]
+    (merged2,) = script._distinct_attempts(pair2)
+    assert merged2["planned_circuits"] == [p1, p0]

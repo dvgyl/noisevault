@@ -1869,3 +1869,51 @@ def test_a_saved_fit_without_the_new_split_fields_reads_and_withholds_the_test()
             found = score(legacy, target)
             assert found.training_overlap == "reused" and found.p_value is None
         assert score(legacy, second.select(HELD_FAR)).training_overlap is None
+
+
+@pytest.mark.parametrize("fit_on", ["sub", "full"])
+@pytest.mark.parametrize("deleted", ["parent_counts_sha256", "op", "root_counts_sha256"])
+def test_a_damaged_lineage_record_withholds_tests_on_training_shots(
+    fit_on: str, deleted: str
+) -> None:
+    from noisevault.errors import CountsError
+
+    kingston = nv.load(KINGSTON)
+    first, _, fit_sub, fit_full = _split_fits()
+    fit = fit_sub if fit_on == "sub" else fit_full
+
+    for original in (first, first.select(["readout"])):
+        data = original.to_dict()
+        del data["execution"]["options"]["lineage"][deleted]
+        edited = MeasuredCounts.model_validate(data)
+        found = score(fit, edited)
+        pair = paired(found, score(kingston, edited))
+        assert found.training_overlap == "reused"
+        assert found.p_value is None and found.excess_noise_95 is None
+        assert pair.log.p_value is None
+
+    # Disjoint held-out circuits still keep their test, while compare() refuses damaged lineage.
+    held_data = first.select(HELD_FAR).to_dict()
+    del held_data["execution"]["options"]["lineage"][deleted]
+    held_edited = MeasuredCounts.model_validate(held_data)
+    assert score(fit, held_edited).training_overlap is None
+    with pytest.raises(CountsError, match="damaged lineage"):
+        kingston.compare(held_edited)
+
+
+def test_unhashable_op_and_overflow_fraction_withhold_tests_without_raising() -> None:
+    first, _, fit_sub, fit_full = _split_fits()
+    for fit in (fit_sub, fit_full):
+        for target in (
+            _edited(first, lambda lineage, _: lineage.__setitem__("op", {})),
+            _edited(
+                first,
+                lambda lineage, _: lineage.update(partition="second", fraction=10**309),
+            ),
+            _edited(
+                first.select(["readout"]),
+                lambda lineage, _: lineage.update(partition="second", split_fraction=10**309),
+            ),
+        ):
+            found = score(fit, target)
+            assert found.training_overlap == "reused" and found.p_value is None

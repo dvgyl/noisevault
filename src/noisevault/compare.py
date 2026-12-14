@@ -19,6 +19,7 @@ from .counts import (
     _flipped_partition_sha256,
     circuit_counts_hash,
     counts_lineage,
+    has_lineage_record,
     is_sha256,
     outcome_probabilities,
     program_hash,
@@ -568,6 +569,11 @@ def compare(
     probe circuits.
     """
     base = _bind(profile, counts)
+    if has_lineage_record(counts) and counts_lineage(counts) is None:
+        raise CountsError(
+            "the counts hold a damaged lineage record",
+            hint="fit on the original counts file or an intact split or selection",
+        )
     roles = circuit_roles(counts)
     held_overlap: tuple[str, ...] = ()
     too_wide: tuple[str, ...] = ()

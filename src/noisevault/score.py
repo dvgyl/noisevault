@@ -24,7 +24,9 @@ from .counts import (
     _counts_digest,
     _flipped_partition_sha256,
     counts_lineage,
+    has_lineage_record,
     is_sha256,
+    lineage_root,
     outcome_probabilities,
     program_hash,
     refuse_wide,
@@ -475,13 +477,19 @@ def training_overlap(
     fitted_names = set(fit.fit_circuits or ())
     reuses_name = any(c.name in fitted_names for c in chosen)
     lineage = counts_lineage(counts)
-    root = counts.sha256 if lineage is None else lineage["root_counts_sha256"]
+    damaged_lineage = has_lineage_record(counts) and lineage is None
+    recorded_root = lineage_root(counts) if damaged_lineage else None
+    root = (
+        lineage["root_counts_sha256"] if lineage is not None else (recorded_root or counts.sha256)
+    )
     same_counts = fit.counts == counts.sha256
     if not same_counts and fit.root_counts is None:
         if root == fit.counts:
             contradicts = _fit_contradicts(fit, counts, lineage)
             return "reused" if shares_program or reuses_name or contradicts else None
         same_run = fit.calibration == counts.profile.fingerprint
+        if damaged_lineage and (same_run or profile.device.name == counts.backend):
+            return "reused" if shares_program or reuses_name else None
         return "unknown" if same_run or profile.device.name == counts.backend else None
     if not same_counts and fit.root_counts != root:
         same_run = (
@@ -489,6 +497,9 @@ def training_overlap(
             and fit.calibration == counts.profile.fingerprint
             and profile.device.name == counts.backend
         )
+        if damaged_lineage and (shares_program or reuses_name):
+            if same_run or any(_matches_fitted_histogram(fit, c) for c in chosen):
+                return "reused"
         return (
             "unknown"
             if same_run
@@ -602,6 +613,7 @@ def _split_separation_verified(
         or {fit.split_partition, lineage["partition"]} != {"first", "second"}
         or fit.split_counts is None
         or fit.split_other_counts is None
+        or fit.split_counts == fit.split_other_counts
         or fit.fit_circuits is None
         or fit.fit_programs is None
         or fit.fit_shots is None
@@ -624,6 +636,23 @@ def _split_separation_verified(
         if _flipped_partition_sha256(counts) == fit.counts:
             return False
     return all(_complements_the_fit(fit, c, params.fraction) for c in chosen)
+
+
+def _matches_fitted_histogram(fit: CountsFit, circuit: MeasuredCircuit) -> bool:
+    """True when ``circuit`` has the exact histogram hash of a matching fitted circuit."""
+    if not (fit.fit_circuits and fit.fit_programs and fit.fit_counts_hashes):
+        return False
+    program = program_hash(circuit)
+    matches = {
+        i
+        for i, (name, prog) in enumerate(zip(fit.fit_circuits, fit.fit_programs, strict=True))
+        if name == circuit.name or prog == program
+    }
+    return any(
+        _counts_digest(fit.fit_circuits[i], fit.fit_programs[i], circuit.shots, circuit.counts)
+        == fit.fit_counts_hashes[i]
+        for i in matches
+    )
 
 
 def _complements_the_fit(fit: CountsFit, circuit: MeasuredCircuit, fraction: float) -> bool:
