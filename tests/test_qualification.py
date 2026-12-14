@@ -1811,3 +1811,83 @@ def test_attempt_reconciliation_checks_alt_counts_padded_status_stable_digest_an
         {"total_requested_shots": 10},
     ):
         assert attempt_contradicts(counts, bad), bad
+
+
+def test_legacy_plans_shot_totals_maps_and_falsy_historical_digests() -> None:
+    counts = _garnet_program_set({"shots": 200})
+    all_names = [c.name for c in counts.circuits]
+    full_legacy = [{"name": n} for n in all_names]
+    short_legacy = full_legacy[:-1]
+    malformed_legacy = [*short_legacy, {}]
+
+    # R10-6: direct qualify_run checks short, malformed, empty, and conflicting legacy plans.
+    for bad_plan in (
+        {"status": "collected", "circuits": short_legacy},
+        {"status": "collected", "circuits": malformed_legacy},
+        {"status": "collected", "circuits": []},
+        {"status": "collected", "circuits": "abc"},
+        {
+            "status": "collected",
+            "planned_circuits": all_names,
+            "circuits": short_legacy,
+        },
+        {
+            "status": "collected",
+            "planned_circuits": all_names,
+            "circuits": malformed_legacy,
+        },
+    ):
+        q = qualify_run(counts, factors_identified=True, attempt=bad_plan)
+        assert not q.interval_eligible, bad_plan
+
+    # A complete matching legacy plan qualifies.
+    q_ok = qualify_run(
+        counts, factors_identified=True, attempt={"status": "collected", "circuits": full_legacy}
+    )
+    assert q_ok.interval_eligible, q_ok.ineligible_reasons
+
+    # R10-7: excessive total_requested_shots on a complete legacy plan or counts plan conflicts,
+    # invalid/empty shot maps conflict, and equivalent scalar + per-circuit map passes.
+    expected_total = 200 * len(all_names)
+    assert not attempt_contradicts(
+        counts, {"circuits": full_legacy, "total_requested_shots": expected_total}
+    )
+    assert attempt_contradicts(
+        counts, {"circuits": full_legacy, "total_requested_shots": expected_total + 1}
+    )
+    assert attempt_contradicts(
+        counts, {"circuits": full_legacy, "total_requested_shots": expected_total - 1}
+    )
+    counts_with_plan = _garnet_program_set({"shots": 200, "planned_circuits": all_names})
+    assert attempt_contradicts(counts_with_plan, {"total_requested_shots": expected_total + 1})
+    assert not attempt_contradicts(counts_with_plan, {"total_requested_shots": expected_total})
+    for bad_map in (
+        {"requested_shots": {"non-existent": -1}},
+        {"requested_shots": {"non-existent": 200}},
+        {"requested_shots": {}},
+        {"shots": {all_names[0]: 0}},
+        {"requested_shots": 200, "shots": {all_names[0]: 199}},
+    ):
+        assert attempt_contradicts(counts, bad_map), bad_map
+
+    # Equivalent scalar and per-circuit map agree without conflict.
+    equiv = {
+        "requested_shots": 200,
+        "shots": dict.fromkeys(all_names, 200),
+        "total_requested_shots": expected_total,
+    }
+    assert not attempt_contradicts(counts, equiv)
+
+    # R10-8: falsy non-None run_counts never falls back to historical counts for permission.
+    from noisevault.qualification import HISTORICAL_EARLY_IBM_COUNTS
+
+    ibm_digest = sorted(HISTORICAL_EARLY_IBM_COUNTS)[0]
+    base_ibm = {
+        "scheduled_role": "early",
+        "route": "ibm_open",
+        "counts": ibm_digest,
+    }
+    assert publication_permitted(base_ibm) is True
+    assert publication_permitted(base_ibm | {"run_counts": None}) is True
+    for bad_primary in ([], {}, 0, False, "", " ", ["x"], {"k": 1}):
+        assert publication_permitted(base_ibm | {"run_counts": bad_primary}) is False, bad_primary

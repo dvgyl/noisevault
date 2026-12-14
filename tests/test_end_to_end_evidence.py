@@ -816,10 +816,24 @@ def test_an_attempt_that_names_only_the_design_proves_no_physical_run(
         "publication_permitted": True,
     }
     (tmp_path / "run.attempt.json").write_text(json.dumps(design), encoding="utf-8")
+    # Without a physical link, the design-only attempt transfers neither Count 1 nor Count 2.
     table = table_script.build(tmp_path)
-    (row,) = table["rows"]
+    assert table["rows"] == [] and _summary(table) == (0, 0)
+    private = table_script.build(tmp_path, include_unpermitted=True)
+    (priv_row,) = private["rows"]
+    assert "unreconciled_attempt" in priv_row["ineligible_reasons"]
+    assert priv_row["interval_eligible"] is False
+
+    # Even when the counts themselves carry permission, a design-only attempt still blocks Count 2.
+    perm_dir = tmp_path / "self_permitted"
+    perm_dir.mkdir()
+    _changed(positive.run.counts, publication_permitted=True).save(perm_dir / "run.counts.json")
+    (perm_dir / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    (perm_dir / "run.attempt.json").write_text(json.dumps(design), encoding="utf-8")
+    perm_table = table_script.build(perm_dir)
+    (row,) = perm_table["rows"]
     assert "unreconciled_attempt" in row["ineligible_reasons"]
-    assert _summary(table) == (1, 0)
+    assert _summary(perm_table) == (1, 0)
 
 
 @pytest.mark.parametrize(
@@ -1846,6 +1860,7 @@ def test_attempt_alt_counts_padded_status_stable_digest_dual_shots_and_legacy_pl
         return {k: v for k, v in rec.items() if k not in keys}
 
     # R9-3: sole conflicting run_counts/counts and malformed empty/dict counts_sha256.
+    # Without a consistent physical link, the attempt gives neither Count 1 nor Count 2.
     wrong_counts = c.sha256[:-1] + ("0" if c.sha256[-1] != "0" else "1")
     no_counts = without(a, "counts_sha256")
     for alt_key in ("run_counts", "counts"):
@@ -1854,11 +1869,17 @@ def test_attempt_alt_counts_padded_status_stable_digest_dual_shots_and_legacy_pl
         assert direct["interval_eligible"] is False
         for items in ([bad], [no_counts, bad], [bad, no_counts]):
             built = table_script.build(folder, attempts=items)
-            assert _summary(built) == (1, 0) and built["rows"][0]["interval_eligible"] is False
+            assert _summary(built) == (0, 0) and built["rows"] == []
+            priv = table_script.build(folder, attempts=items, include_unpermitted=True)
+            assert priv["rows"][0]["interval_eligible"] is False
+            assert "contradictory_attempt" in priv["rows"][0]["ineligible_reasons"]
     for bad_c in ("", {}):
         bad = dict(a, counts_sha256=bad_c)
         built = table_script.build(folder, attempts=[bad])
-        assert _summary(built) == (1, 0) and built["rows"][0]["interval_eligible"] is False
+        assert _summary(built) == (0, 0) and built["rows"] == []
+        priv = table_script.build(folder, attempts=[bad], include_unpermitted=True)
+        assert priv["rows"][0]["interval_eligible"] is False
+        assert "contradictory_attempt" in priv["rows"][0]["ineligible_reasons"]
 
     # R9-4: padded failed/partial status and unrecognized status alongside valid completion.
     for bad in (
@@ -1898,3 +1919,216 @@ def test_attempt_alt_counts_padded_status_stable_digest_dual_shots_and_legacy_pl
         for pair in ([base_copy, leg_short], [leg_short, base_copy]):
             built = table_script.build(folder, attempts=pair)
             assert _summary(built) == (1, 0) and built["rows"][0]["interval_eligible"] is False
+
+
+def test_permission_boundaries_saved_ids_subsets_and_copy_invariance(
+    positive: Positive, tmp_path: Path
+) -> None:
+    from noisevault.errors import NoiseVaultError
+    from noisevault.qualification import publication_permitted, qualify_run
+
+    site = _load_script("build_site")
+    c, a = positive.run.counts, deepcopy(positive.run.attempt)
+    folder = tmp_path / "acq"
+    folder.mkdir()
+    c.save(folder / "run.counts.json")
+    (folder / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+
+    def omit(rec: dict[str, Any], *keys: str) -> dict[str, Any]:
+        return {k: v for k, v in rec.items() if k not in keys}
+
+    def flip(h: str) -> str:
+        return h[:-1] + ("0" if h[-1] != "0" else "1")
+
+    def direct(item: dict[str, Any]) -> dict[str, Any]:
+        return table_script.row(c, positive.result, scheduled_role="scheduled", attempt=item)
+
+    # R10-1: permission from a foreign submission sharing only manifest never leaks acquisition.
+    foreign = "att_" + "f" * 16
+    assert foreign != c.execution.options["attempt_id"]
+    foreign_att = dict(omit(a, "counts_sha256", "counts_file"), attempt_id=foreign)
+    for status in ("collected", "submitted"):
+        probe = dict(foreign_att, status=status)
+        if status == "submitted":
+            probe.pop("completion", None)
+        z = table_script.build(folder, attempts=[probe])
+        assert _summary(z) == (0, 0)
+        assert all(r.get("run_counts") != c.sha256 for r in z["rows"])
+        assert site.hardware_status(z)["count1"] == []
+        priv = table_script.build(folder, attempts=[probe], include_unpermitted=True)
+        assert len(priv["rows"]) == 2
+        assert publication_permitted(direct(probe)) is False
+    # Multiple-claim branch also rejects positive permission from a conflicting-ID attempt.
+    unperm_own = omit(a, "publication_permitted")
+    foreign_same_digest = dict(a, attempt_id=foreign)
+    z_multi = table_script.build(folder, attempts=[unperm_own, foreign_same_digest])
+    assert _summary(z_multi) == (0, 0)
+    assert all(r.get("run_counts") != c.sha256 for r in z_multi["rows"])
+
+    # R10-2: digest-only attempt without attempt_id keeps the counts' att_... ID on saved row.
+    root, early = _early_garnet(positive, tmp_path / "early_r10")
+    aid = root.execution.options["attempt_id"]
+    for alt_early in (
+        omit(early, "attempt_id"),
+        {"status": "collected", "counts_sha256": root.sha256, "publication_permitted": True},
+    ):
+        (tmp_path / "early_r10" / "run.attempt.json").write_text(
+            json.dumps(alt_early), encoding="utf-8"
+        )
+        (saved,) = table_script.build(tmp_path / "early_r10")["rows"]
+        assert saved["attempt_id"] == aid
+        deny = {
+            "attempt_id": aid,
+            "status": "submitted",
+            "device": saved["device"],
+            "publication_permitted": False,
+        }
+        z_denied = table_script.build(None, early_rows=[saved], attempts=[deny])
+        assert _summary(z_denied) == (0, 0)
+        assert not z_denied.get("early_rows")
+        assert site.hardware_status(z_denied)["count1"] == []
+
+    # R10-3 (part 1): malformed non-None digest on a saved pending attempt is rejected.
+    anon = dict(saved, attempt_id=None)
+    mid = root.select([ci.name for ci in root.circuits[:3]])
+    part = _changed(mid.select(["readout"]), publication_permitted=False)
+    part_data = part.to_dict()
+    part_data["execution"]["options"]["lineage"]["root_counts_sha256"] = flip(
+        part_data["execution"]["options"]["lineage"]["root_counts_sha256"]
+    )
+    bad_child = MeasuredCounts.model_validate(part_data)
+    r_dir = tmp_path / "restricted_r10"
+    r_dir.mkdir()
+    bad_child.save(r_dir / "part.counts.json")
+    pending = table_script.attempt_row(
+        {
+            "attempt_id": aid,
+            "status": "submitted",
+            "date": saved["date"],
+            "device": saved["device"],
+            "scheduled_role": "early",
+            "vendor": "iqm",
+        }
+    )
+    for key in ("run_counts", "counts"):
+        for val in ("", "x", "sha256:0"):
+            with pytest.raises(NoiseVaultError, match="not a valid SHA-256 digest"):
+                table_script.build(r_dir, early_rows=[anon, dict(pending, **{key: val})])
+    # A pending row with no_counts and a valid unrelated digest still cannot satisfy acquisition.
+    with pytest.raises(NoiseVaultError, match="could not be reconciled"):
+        table_script.build(
+            r_dir,
+            early_rows=[anon, dict(pending, run_counts=flip(root.sha256))],
+        )
+
+    # R10-3 (part 2): a separate-attempt denial on a subset digest refuses damaged/null child.
+    original = _changed(root, attempt_id=_DROP)
+    origin_dir = tmp_path / "anon_origin"
+    origin_dir.mkdir()
+    original.save(origin_dir / "run.counts.json")
+    (origin_dir / "run.profile.json").write_bytes(positive.run.profile_path.read_bytes())
+    (old_saved,) = table_script.build(origin_dir)["rows"]
+    assert old_saved["attempt_id"] is None
+    sub = _changed(
+        original.select([ci.name for ci in original.circuits[:3]]).select(["readout"]),
+        publication_permitted=_DROP,
+    )
+    for mode in ("intact", "flip", "delete", "null"):
+        d = sub.to_dict()
+        op = d["execution"]["options"]
+        if mode == "flip":
+            op["lineage"]["root_counts_sha256"] = flip(op["lineage"]["root_counts_sha256"])
+        elif mode == "delete":
+            del op["lineage"]["root_counts_sha256"]
+        elif mode == "null":
+            op["lineage"] = None
+        child_obj = MeasuredCounts.model_validate(d)
+        sub_dir = tmp_path / f"sep_deny_{mode}"
+        sub_dir.mkdir()
+        child_obj.save(sub_dir / "part.counts.json")
+        deny_rec = {
+            "counts_sha256": child_obj.sha256,
+            "status": "collected",
+            "publication_permitted": False,
+        }
+        if mode == "intact":
+            # Both Z and +00:00 run_at timestamps agree cleanly and hide the run.
+            for ts in (old_saved["run_at"], old_saved["run_at"].replace("Z", "+00:00")):
+                z_ok = table_script.build(
+                    sub_dir, early_rows=[dict(old_saved, run_at=ts)], attempts=[deny_rec]
+                )
+                assert _summary(z_ok) == (0, 0) and not z_ok.get("early_rows")
+            # A decoy row stripped of both run_at and calibration is refused (Opus N-1).
+            stripped = omit(old_saved, "run_at", "calibration")
+            with pytest.raises(NoiseVaultError, match="conflicts with matched run"):
+                table_script.build(sub_dir, early_rows=[stripped], attempts=[deny_rec])
+        else:
+            with pytest.raises(NoiseVaultError):
+                table_script.build(sub_dir, early_rows=[old_saved], attempts=[deny_rec])
+
+    # R10-5: copy-count invariance for run_counts/counts AND multi-digest failed claim order.
+    for key in ("run_counts", "counts"):
+        alt = omit(a, "attempt_id", "counts_sha256") | {key: c.sha256}
+        assert direct(alt)["interval_eligible"] is True
+        assert _summary(table_script.build(folder, attempts=[alt])) == (1, 1)
+        assert _summary(table_script.build(folder, attempts=[alt, alt])) == (1, 1)
+        bad = {"status": "failed", "counts_sha256": flip(c.sha256), key: c.sha256}
+        rev = {"status": "failed", "counts_sha256": c.sha256, key: flip(c.sha256)}
+        assert _summary(table_script.build(folder, attempts=[a, bad])) == (0, 0)
+        assert _summary(table_script.build(folder, attempts=[a, rev])) == (0, 0)
+
+    # R10-6: malformed, empty, short, and conflicting legacy circuits plans all fail closed.
+    leg = omit(a, "planned_circuits")
+    short = dict(leg, circuits=leg["circuits"][:-1])
+    malformed = dict(leg, circuits=[*leg["circuits"][:-1], {}])
+    for item in (
+        short,
+        malformed,
+        dict(leg, circuits=[]),
+        dict(leg, circuits="abc"),
+        dict(a, circuits=short["circuits"]),
+    ):
+        assert qualify_run(c, attempt=item, factors_identified=True).interval_eligible is False
+        assert direct(item)["interval_eligible"] is False
+        assert _summary(table_script.build(folder, attempts=[item])) == (1, 0)
+        assert _summary(table_script.build(folder, attempts=[leg, item])) == (1, 0)
+
+    # R10-7: complete legacy/counts plans enforce exact total_requested_shots; invalid shot maps
+    # fail closed; equivalent scalar + per-circuit map keeps (1, 1) alone and merged.
+    for bad_shots in (
+        dict(a, total_requested_shots=19801),
+        dict(leg, total_requested_shots=19799),
+        dict(leg, total_requested_shots=19801),
+        dict(omit(a, "planned_circuits", "circuits"), total_requested_shots=19801),
+        dict(a, requested_shots={"non-existent": -1}),
+        dict(a, requested_shots={}),
+    ):
+        assert direct(bad_shots)["interval_eligible"] is False
+        assert _summary(table_script.build(folder, attempts=[bad_shots])) == (1, 0)
+    equiv_map = dict(a, shots={ci.name: 1800 for ci in c.circuits})
+    assert direct(equiv_map)["interval_eligible"] is True
+    assert _summary(table_script.build(folder, attempts=[equiv_map])) == (1, 1)
+    assert _summary(table_script.build(folder, attempts=[a, equiv_map])) == (1, 1)
+    assert _summary(table_script.build(folder, attempts=[equiv_map, a])) == (1, 1)
+    # Uppercase profile_id merged with original keeps (1, 1) (Opus N-2).
+    up_prof = dict(a, profile_id=a["profile_id"].upper())
+    assert _summary(table_script.build(folder, attempts=[a, up_prof])) == (1, 1)
+
+    # R10-8: falsy non-None run_counts on historical IBM row gets no implicit permission.
+    ibm = json.loads((ROOT / "docs" / "realism" / "table.json").read_text(encoding="utf-8"))[
+        "early_rows"
+    ][0]
+    for bad_val in (["x"], {"k": 1}, [], {}, 0, False, "", " "):
+        item = dict(ibm, run_counts=bad_val)
+        summary = table_script.summary_counts([], [item])
+        z_ibm = {"rows": [], "early_rows": [item], "summary": summary}
+        assert publication_permitted(item) is False, bad_val
+        assert _summary(z_ibm) == (0, 0), bad_val
+        assert site.hardware_status(z_ibm)["early"] == 0, bad_val
+    # Direct hardware_status handles non-string device safely (Opus N-4).
+    z_dev = {
+        "rows": [],
+        "early_rows": [dict(ibm, device=["ibm_fez"])],
+        "summary": table_script.summary_counts([], [dict(ibm, device=["ibm_fez"])]),
+    }
+    assert site.hardware_status(z_dev)["devices"] == 0

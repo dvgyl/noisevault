@@ -91,7 +91,7 @@ A recorded `provider_shots` that disagrees with the histogram withholds interval
 | --- | --- |
 | `count_origin`, `evidence_class`, `route`, `device_type` | Where the counts come from and how far they permit inference. |
 | `calibration_binding` | `bound`, `transition`, `inconclusive`, or `missing`. |
-| `completion` | `complete`, `partial`, or `failed`. The most restrictive status of the counts and the attempt record wins. |
+| `completion` | `complete`, `partial`, or `failed`. The most restrictive state across the counts entries and the attempt's `status` and `completion` wins. |
 | `split_valid`, `interval_eligible` | Whether the held-out split is valid and whether the run can qualify for an interval. |
 | `ineligible_reasons` | Every reason code that blocks a qualification. |
 | `factors_identified` | `None` before a fit runs, `True` when the fit identifies both factors, `False` otherwise. |
@@ -246,10 +246,10 @@ The original acquisition fields stay unchanged.
 A file without a `lineage` key is treated as an original run for publication and as unannotated for scoring.
 The realism table never counts an analytical subset as a new acquisition or a duplicate attempt, and a hardware subset gets the reason `analytical_subset`.
 A damaged lineage container (including `null`), an invalid `op`, a missing or malformed `root_counts_sha256` or `parent_counts_sha256`, or a first-level split without `root_programs` whose root and parent differ is refused before further selection, splitting, or fitting (whereas missing or invalid split parameters such as `seed` or `fraction` omit the split keys on further selection).
-For restrictions, the realism table follows every valid digest in the lineage (such as `root_counts_sha256` and `parent_counts_sha256`, across subset chains) and any unique `attempt_id`.
-If a restricted analytical subset (intact or damaged) cannot be reconciled with an acquired or saved run when acquired or saved runs exist (a match only to a pending no-counts attempt does not clear it), conflicts with a matched run's device, calibration, or run time, or carries no valid link at all when damaged, the builder raises `NoiseVaultError` before writing results.
+For restrictions, the realism table follows every valid digest in the lineage (such as `root_counts_sha256` and `parent_counts_sha256`, across subset chains) and any unique `attempt_id`, collecting restrictions from all matching sources (including separate attempts that target a subset digest).
+If a restricted analytical subset (intact or damaged) cannot be reconciled with a validated acquired or saved run when acquired or saved runs exist (a match only to a no-counts attempt does not clear it), conflicts with a matched run's device, calibration, or UTC run time (or lacks calibration and run-time metadata), or carries no valid link at all when damaged, the builder raises `NoiseVaultError` before writing results.
 A fitted profile keeps the root, the split, and the two digests of the fitted split half in `split_counts` and `split_other_counts` (which must differ).
-It also keeps the name, program hash, shots, and histogram hash of each fitted circuit ([Profile format](profile-format.md#unmodeled-error)).
+It also keeps the names of all circuits in the fit input file (`input_circuits`), and the name, program hash, shots, and histogram hash of each fitted circuit ([Profile format](profile-format.md#unmodeled-error)).
 `nv score` uses that record to detect a score on the training shots.
 When the complete circuit map of the run is present (on the fitted counts, the unsplit root, a first-level split, or via `root_programs`), every fitted name and program must appear in that map and agree.
 The other half of the fitted split keeps its test only when every check below passes, for a split half and for a selection of one at any depth.
@@ -261,16 +261,16 @@ The other half of the fitted split keeps its test only when every check below pa
 5. Each such circuit has a shot count consistent with a possible total that `split` could divide into the fitted shots and the scored shots. For example, a split at 0.5 of 4,000 shots gives 2,000 shots to each half, so a scored circuit with 1,000 shots fails this check, whereas an odd total such as 3,999 can divide into 2,000 and 1,999 shots.
 
 Outside a verified opposite split half, counts with a `lineage` key (intact, damaged, or `null`) give `"reused"` on every fitted program whenever they come from the same run (time, calibration, and device), link to the fit by any lineage digest or `split_id`, or copy a fitted histogram.
-When selecting the fit's recorded `fit_circuits` from the scored counts reproduces `fit.counts` exactly, overlapping programs also give `"reused"` even if `fit.root_counts` was altered.
-A partial fit record that lacks `root_counts` still gives `"reused"` when its remaining split digests, `split_id`, fitted histograms, exact selection, or same-run lineage show overlap.
-Genuine seven-field legacy fits and unannotated counts without a `lineage` key keep the `"unknown"` warning when a same-run or same-device candidate cannot establish reuse; an unrelated run at a different time gives no warning.
+When selecting the fit's recorded `input_circuits` (or `fit_circuits` on an older profile) from the scored counts reproduces `fit.counts` exactly, or when a derived fit's `root_counts` differs from the scored run by one hex digit on the same run and every fitted circuit histogram matches, overlapping programs also give `"reused"` while held-out circuits keep their test.
+A partial fit record that lacks `root_counts` still gives `"reused"` when its remaining split digests, `split_id`, fitted histograms, exact input selection, or same-run lineage show overlap.
+Genuine seven-field legacy fits warn `"unknown"` on same-device or same-calibration candidates (even at another run time), and unannotated counts without a `lineage` key warn `"unknown"` on same-run candidates when reuse is not established while an unannotated run at another time gives no warning for a complete fit.
 Genuine disjoint selections of held-out circuits keep their test.
 
 The histogram check can withhold a genuine test.
 Two genuine split halves can give the same histogram on one circuit by chance, most often on a circuit with few outcomes, such as a circuit whose shots all give one outcome.
 The score then gives `"reused"` and no test.
 
-These checks catch accidental reuse, a changed `partition` label, a changed `split_id` alone, a damaged lineage record, corrupted split parameters, shot totals incompatible with any split of the fitted circuit, and a copied training histogram.
+These checks catch accidental reuse, a changed `partition` label, a changed `split_id` alone, a damaged lineage record on a same-run or linked file, corrupted split parameters, shot totals incompatible with any split of the fitted circuit, a changed `root_counts` on a fit whose input selection reproduces `fit.counts` (or differs by one hex digit with matching fitted histograms), and a copied training histogram.
 Coordinated multi-field edits that leave shot counts consistent with a possible total, or arbitrary replacement histograms, cannot be separated without the original split parent and a deterministic replay of the split.
 
 ## Errors

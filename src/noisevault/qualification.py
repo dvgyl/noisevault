@@ -712,6 +712,43 @@ def _planned_items(raw: Any) -> list[tuple[str, str | None]] | None:
     return items
 
 
+def _legacy_circuit_items(raw: Any) -> list[tuple[str, str | None]] | None:
+    """Names of a legacy attempt ``circuits`` list, or None when empty or malformed."""
+    if not _is_list(raw) or not raw:
+        return None
+    items: list[tuple[str, str | None]] = []
+    for item in raw:
+        if isinstance(item, Mapping) and isinstance(item.get("name"), str) and item["name"]:
+            items.append((item["name"], None))
+        else:
+            return None
+    return items
+
+
+def _check_plan_items(
+    items: Sequence[tuple[str, str | None]],
+    by_name: Mapping[str, MeasuredCircuit],
+    *,
+    subset: bool,
+    found: list[IneligibleReason],
+) -> None:
+    names = [name for name, _ in items]
+    if len(set(names)) != len(names):
+        _add(found, "duplicate_circuit")
+    if not subset and any(name not in by_name for name in names):
+        _add(found, "missing_planned_circuit")
+    if any(name not in names for name in by_name):
+        _add(found, "unexpected_circuit")
+    for name, digest in items:
+        circuit = by_name.get(name)
+        if (
+            circuit is not None
+            and digest is not None
+            and digest != _hex_digest(program_hash(circuit))
+        ):
+            _add(found, "unexpected_circuit")
+
+
 def _planned_issues(
     counts: MeasuredCounts,
     planned_circuits: Sequence[Any] | None,
@@ -722,6 +759,8 @@ def _planned_issues(
     """Reconcile every recorded list of planned circuits with the circuits of the counts.
 
     A select or split subset leaves out circuits on purpose, so it reports no missing circuit.
+    Checks legacy attempt ``circuits`` lists through the same rules when ``planned_circuits`` is
+    absent, and flags contradictions when both lists are present and disagree.
     """
     sources = [
         planned_circuits,
@@ -730,28 +769,31 @@ def _planned_issues(
     ]
     found: list[IneligibleReason] = []
     by_name = {c.name: c for c in counts.circuits}
-    for raw in sources:
+    modern_items: list[tuple[str, str | None]] | None = None
+    for idx, raw in enumerate(sources):
         if raw is None:
             continue
         items = _planned_items(raw)
         if items is None:
             _add(found, "unreconciled_attempt")
             continue
-        names = [name for name, _ in items]
-        if len(set(names)) != len(names):
-            _add(found, "duplicate_circuit")
-        if not subset and any(name not in by_name for name in names):
-            _add(found, "missing_planned_circuit")
-        if any(name not in names for name in by_name):
-            _add(found, "unexpected_circuit")
-        for name, digest in items:
-            circuit = by_name.get(name)
-            if (
-                circuit is not None
-                and digest is not None
-                and digest != _hex_digest(program_hash(circuit))
+        if idx == 2:
+            modern_items = items
+        _check_plan_items(items, by_name, subset=subset, found=found)
+    if attempt is not None and attempt.get("circuits") is not None:
+        leg_items = _legacy_circuit_items(attempt["circuits"])
+        if attempt.get("planned_circuits") is not None:
+            if leg_items is None:
+                _add(found, "contradictory_attempt")
+            elif modern_items is not None and sorted(n for n, _ in leg_items) != sorted(
+                n for n, _ in modern_items
             ):
-                _add(found, "unexpected_circuit")
+                _add(found, "contradictory_attempt")
+        else:
+            if leg_items is None:
+                _add(found, "unreconciled_attempt")
+            else:
+                _check_plan_items(leg_items, by_name, subset=subset, found=found)
     return found
 
 
@@ -994,26 +1036,60 @@ def series_conflict(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
     return any(canonical(left.get(key)) != canonical(right.get(key)) for key in SERIES_FIELDS)
 
 
+def _resolve_attempt_shot_claim(
+    claimed: Any, circuit_names: set[str], known_names: set[str]
+) -> dict[str, int] | None:
+    """Resolve a scalar or per-circuit shot request into ``{name: positive_int}``, or None."""
+    if isinstance(claimed, Mapping):
+        if not claimed:
+            return None
+        resolved: dict[str, int] = {}
+        for name, value in claimed.items():
+            if not isinstance(name, str) or name not in known_names or not _is_request(value):
+                return None
+            resolved[name] = value
+        return resolved
+    if _is_request(claimed):
+        return dict.fromkeys(circuit_names, claimed)
+    return None
+
+
 def _requests_conflict(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bool:
     """True when any shot request of the attempt differs from what the counts record."""
-    claims = [attempt[k] for k in ("requested_shots", "shots") if attempt.get(k) is not None]
-    if len(claims) > 1:
-        canonical = {json.dumps(c, sort_keys=True, default=str) for c in claims}
-        if len(canonical) > 1:
-            return True
     options = counts.execution.options
+    circuit_names = {c.name for c in counts.circuits}
+    plan_lists = [
+        _planned_items(attempt.get("planned_circuits")),
+        _legacy_circuit_items(attempt.get("circuits")),
+        _planned_items(options.get("planned_circuits")),
+    ]
+    known_names = set(circuit_names)
+    for items in plan_lists:
+        if items is not None:
+            known_names.update(name for name, _ in items)
     matched = _match_entries(counts.circuits, options.get("entries")) or []
     by_name = {circuit.name: entry for circuit, entry in matched}
-    for claimed in claims:
-        for circuit in counts.circuits:
-            if isinstance(claimed, Mapping):
-                if circuit.name not in claimed:
-                    continue
-                want = claimed[circuit.name]
-            else:
-                want = claimed
-            if not _is_request(want):
+
+    resolved_claims: list[dict[str, int]] = []
+    for key in ("requested_shots", "shots"):
+        raw = attempt.get(key)
+        if raw is None:
+            continue
+        resolved = _resolve_attempt_shot_claim(raw, circuit_names, known_names)
+        if resolved is None:
+            return True
+        resolved_claims.append(resolved)
+    if len(resolved_claims) > 1:
+        all_keys = {name for claim in resolved_claims for name in claim}
+        for name in all_keys:
+            vals = {claim[name] for claim in resolved_claims if name in claim}
+            if len(vals) > 1:
                 return True
+    for claim in resolved_claims:
+        for circuit in counts.circuits:
+            want = claim.get(circuit.name)
+            if want is None:
+                continue
             recorded = _requested_shots(options, by_name.get(circuit.name), circuit.name)
             if recorded is not None and recorded != want:
                 return True
@@ -1026,8 +1102,13 @@ def _requests_conflict(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bo
         ]
         if recorded_list and all(r is not None for r in recorded_list):
             recorded_sum = sum(r for r in recorded_list if r is not None)
-            planned = _planned_items(attempt.get("planned_circuits"))
-            if planned is not None and len(planned) == len(counts.circuits):
+            complete_plan = any(
+                items is not None
+                and len(items) == len(circuit_names)
+                and {n for n, _ in items} == circuit_names
+                for items in plan_lists
+            )
+            if complete_plan:
                 if total != recorded_sum:
                     return True
             elif total < recorded_sum:
@@ -1048,7 +1129,7 @@ def publication_permitted(row: Mapping[str, Any]) -> bool:
         return value is True
     if row.get("source") == "simulated" or row.get("device_type") == "simulator":
         return True
-    raw_counts = row.get("run_counts") or row.get("counts")
+    raw_counts = row["run_counts"] if row.get("run_counts") is not None else row.get("counts")
     hex_counts = _hex_digest(raw_counts)
     if hex_counts is None or _HEX64.fullmatch(hex_counts) is None:
         return False
@@ -1125,7 +1206,7 @@ def _run_keys(record: Mapping[str, Any]) -> set[tuple[str, str]]:
     keys: set[tuple[str, str]] = set()
     for field in ("run_counts", "counts", "counts_sha256"):
         digest = _hex_digest(record.get(field))
-        if digest is not None:
+        if digest is not None and _HEX64.fullmatch(digest) is not None:
             keys.add(("counts", digest))
     attempt_id = record.get("attempt_id")
     if isinstance(attempt_id, str) and _UNIQUE_ATTEMPT_ID.fullmatch(attempt_id):

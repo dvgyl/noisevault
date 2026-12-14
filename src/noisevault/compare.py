@@ -283,6 +283,7 @@ class Comparison:
                 self.counts.sha256 if lineage is None else lineage["root_counts_sha256"]
             ),
             **_split_record(self.counts, lineage),
+            "input_circuits": [c.name for c in self.counts.circuits],
             "fit_circuits": [c.name for c in fitted],
             "fit_programs": [program_hash(c) for c in fitted],
             "fit_shots": [c.shots for c in fitted],

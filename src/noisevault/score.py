@@ -503,6 +503,7 @@ def training_overlap(
             fit.split_partition,
             fit.split_counts,
             fit.split_other_counts,
+            fit.input_circuits,
             fit.fit_circuits,
             fit.fit_programs,
             fit.fit_shots,
@@ -514,7 +515,7 @@ def training_overlap(
             contradicts = _fit_contradicts(fit, counts, lineage)
             return "reused" if shares_program or reuses_name or contradicts else None
         if (shares_program or reuses_name) and (
-            _reproduces_fitted_selection(fit, counts)
+            _reproduces_fitted_input(fit, counts)
             or any(_matches_fitted_histogram(fit, c) for c in chosen)
         ):
             return "reused"
@@ -533,7 +534,15 @@ def training_overlap(
             and fit.calibration == counts.profile.fingerprint
             and profile.device.name == counts.backend
         )
-        if (shares_program or reuses_name) and _reproduces_fitted_selection(fit, counts):
+        if (shares_program or reuses_name) and (
+            _reproduces_fitted_input(fit, counts)
+            or (
+                same_run
+                and fit.counts != fit.root_counts
+                and _differs_by_one_hex_digit(fit.root_counts, root)
+                and _all_fitted_histograms_match(fit, counts)
+            )
+        ):
             return "reused"
         if (has_lineage or counts.sha256 in fit_digests) and (shares_program or reuses_name):
             matches_histogram = any(_matches_fitted_histogram(fit, c) for c in chosen)
@@ -718,17 +727,44 @@ def _complements_the_fit(fit: CountsFit, circuit: MeasuredCircuit, fraction: flo
     return True
 
 
-def _reproduces_fitted_selection(fit: CountsFit, counts: MeasuredCounts) -> bool:
-    """True when selecting ``fit.fit_circuits`` from ``counts`` reproduces ``fit.counts``."""
-    if not fit.fit_circuits or (has_lineage_record(counts) and counts_lineage(counts) is None):
+def _reproduces_fitted_input(fit: CountsFit, counts: MeasuredCounts) -> bool:
+    """True when selecting ``fit.input_circuits`` (or ``fit.fit_circuits``) from ``counts``
+    reproduces ``fit.counts`` exactly."""
+    if has_lineage_record(counts) and counts_lineage(counts) is None:
         return False
     known = {c.name for c in counts.circuits}
-    if not all(name in known for name in fit.fit_circuits):
+    for candidate in (fit.input_circuits, fit.fit_circuits):
+        if not candidate or not all(name in known for name in candidate):
+            continue
+        try:
+            if counts.select(candidate).sha256 == fit.counts:
+                return True
+        except CountsError:
+            continue
+    return False
+
+
+def _differs_by_one_hex_digit(left: str | None, right: str | None) -> bool:
+    """True when two valid ``sha256:`` digests differ in exactly one hexadecimal digit."""
+    if not (is_sha256(left) and is_sha256(right)):
         return False
-    try:
-        return counts.select(fit.fit_circuits).sha256 == fit.counts
-    except CountsError:
+    return sum(a != b for a, b in zip(left[7:], right[7:], strict=True)) == 1
+
+
+def _all_fitted_histograms_match(fit: CountsFit, counts: MeasuredCounts) -> bool:
+    """True when every fitted circuit exists in ``counts`` with the exact fitted histogram hash."""
+    if not (fit.fit_circuits and fit.fit_programs and fit.fit_counts_hashes):
         return False
+    by_name = {c.name: c for c in counts.circuits}
+    for name, prog, digest in zip(
+        fit.fit_circuits, fit.fit_programs, fit.fit_counts_hashes, strict=True
+    ):
+        circuit = by_name.get(name)
+        if circuit is None or program_hash(circuit) != prog:
+            return False
+        if _counts_digest(name, prog, circuit.shots, circuit.counts) != digest:
+            return False
+    return True
 
 
 def _fit_has_lineage(profile: Profile | None) -> bool:
@@ -746,6 +782,7 @@ def _fit_has_lineage(profile: Profile | None) -> bool:
             fit.split_partition,
             fit.split_counts,
             fit.split_other_counts,
+            fit.input_circuits,
             fit.fit_circuits,
             fit.fit_programs,
             fit.fit_shots,

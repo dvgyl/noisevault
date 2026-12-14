@@ -849,3 +849,88 @@ def test_a_reused_wide_model_shows_no_diagnostic_of_its_own(
     assert models["calibration"]["events_margin"] is not None
     assert all(bit["error"]["fit"] is None for bit in payload["bits"])
     assert all(bit["error"]["calibration"] is not None for bit in payload["bits"])
+
+
+def test_a_mixed_input_wide_fit_with_one_changed_root_digit_withholds_tests_on_original(
+    line_14: Profile, tmp_path: Path
+) -> None:
+    from typer.testing import CliRunner
+
+    from noisevault.cli import app
+    from noisevault.counts import circuit_counts_hash, program_hash
+
+    truth = _factor(line_14, 2.0)
+    circuits = [_mirror(12, 1), _mirror(12, 2), _mirror(12, 3)]
+    all_three = events.simulate_wide(truth, circuits, shots=500, seed=6, run_at=RUN_AT)
+    first_two = all_three.select([circuits[0].name, circuits[1].name])
+    c0 = all_three.circuits[0]
+    bad_root = all_three.sha256[:-1] + ("0" if all_three.sha256[-1] != "0" else "1")
+    fit_block = {
+        "counts": first_two.sha256,
+        "root_counts": bad_root,
+        "fit_circuits": [c0.name],
+        "fit_programs": [program_hash(c0)],
+        "fit_shots": [c0.shots],
+        "fit_counts_hashes": [circuit_counts_hash(c0)],
+        "source": "simulated",
+        "qubits": list(range(12)),
+        "run_at": RUN_AT.isoformat(),
+        "calibration": line_14.fingerprint,
+        "p_value": 0.5,
+        "impossible_shots": 0,
+    }
+    # Works both without input_circuits (legacy 1-digit histogram fallback) and with input_circuits.
+    for extra in ({}, {"input_circuits": [circuits[0].name, circuits[1].name]}):
+        fitted = line_14.model_copy(
+            update={
+                "unmodeled_error": {
+                    "gates": {"factor": 2.0, "low": 1.5, "high": 2.5},
+                    "fit": fit_block | extra,
+                }
+            }
+        )
+        report = events.score_wide(
+            {"fit": fitted, "base": line_14}, all_three, samples=20_000, seed=0
+        )
+        fit_m = next(m for m in report.models if m.name == "fit")
+        assert fit_m.training_overlap == "reused", extra
+        assert fit_m.rate_p == () and fit_m.events_margin is None, extra
+        assert report.tests[0].bit.reason == "training_reuse", extra
+        assert report.tests[0].bit.p_value is None, extra
+
+        # The third (disjoint) circuit alone still keeps its valid test.
+        third_rep = events.score_wide(
+            {"fit": fitted, "base": line_14},
+            all_three,
+            circuits=[circuits[2].name],
+            samples=20_000,
+            seed=0,
+        )
+        third_m = next(m for m in third_rep.models if m.name == "fit")
+        assert third_m.training_overlap is None and third_m.rate_p, extra
+
+    # CLI --wide --json also withholds diagnostics on the synthetic legacy profile.
+    fitted_legacy = line_14.model_copy(
+        update={
+            "unmodeled_error": {
+                "gates": {"factor": 2.0, "low": 1.5, "high": 2.5},
+                "fit": fit_block,
+            }
+        }
+    )
+    f_fit, f_base, f_cnt = (
+        tmp_path / "fit.json",
+        tmp_path / "base.json",
+        tmp_path / "counts.json",
+    )
+    fitted_legacy.save(f_fit)
+    line_14.save(f_base)
+    all_three.save(f_cnt)
+    res = CliRunner().invoke(
+        app,
+        ["score", str(f_fit), str(f_base), str(f_cnt), "--wide", "--samples", "20000", "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    wide_json = json.loads(res.output)["wide"]
+    assert wide_json["paired"][0]["bit"]["reason"] == "training_reuse"
+    assert wide_json["paired"][0]["bit"]["p_value"] is None

@@ -95,8 +95,6 @@ _IDENTITY_FIELDS = (
     "pre_capture_sha256",
     "stable_device_sha256",
     "route",
-    "requested_shots",
-    "shots",
     "total_requested_shots",
 )
 _DIGEST_IDENTITY_FIELDS = frozenset(
@@ -235,7 +233,6 @@ def row(
         counts,
         factors_identified=factors_identified,
         attempt=attempt,
-        planned_circuits=None if attempt is None else _legacy_planned(attempt),
     )
     qual = more_restrictive(more_restrictive(derived, result.qualification), qualification)
 
@@ -316,10 +313,17 @@ def row(
             "worst_ideal_circuit": h.worst_ideal_circuit,
         }
 
-    permission = _resolve_permission(
-        options.get("publication_permitted"),
-        None if attempt is None else attempt.get("publication_permitted"),
-    )
+    has_link = attempt is not None and _has_physical_link(counts, attempt)
+    att_perm = None if attempt is None else attempt.get("publication_permitted")
+    if att_perm is True and not has_link:
+        att_perm = None
+    permission = _resolve_permission(options.get("publication_permitted"), att_perm)
+    cnt_uid = _unique_attempt_id(options)
+    if has_link and attempt is not None:
+        att_uid = _unique_attempt_id(attempt)
+        resolved_aid: str | None = att_uid or cnt_uid or _safe_attempt_id(attempt)
+    else:
+        resolved_aid = cnt_uid
     built = {
         "device": profile.id,
         "vendor": device.vendor,
@@ -352,9 +356,7 @@ def row(
         "unresolved_shots": result.unresolved_shots,
         "counts": counts.sha256,
         "run_counts": counts.sha256,
-        "attempt_id": (
-            _safe_attempt_id(attempt) if attempt is not None else _unique_attempt_id(options)
-        ),
+        "attempt_id": resolved_aid,
         "count_origin": qual.count_origin,
         "evidence_class": qual.evidence_class,
         "route": qual.route,
@@ -519,7 +521,7 @@ def build(
     raw_attempts = [
         dict(item) for item in [*disk_attempts, *(attempts or ())] if isinstance(item, Mapping)
     ]
-    all_attempts = _distinct_attempts(raw_attempts)
+    all_attempts, attempt_digests = _distinct_attempts_with_digests(raw_attempts)
     if not paths and not all_attempts and not early_rows:
         raise NoiseVaultError(
             f"no counts files in {folder}", hint="give a folder with .counts.json files"
@@ -540,7 +542,9 @@ def build(
         elif is_analytical_subset(counts):
             roots[sha] = lineage_root(counts) or sha
 
-    linked, contradictory, unlinked, design_only = _link_attempts(all_attempts, originals, roots)
+    linked, contradictory, unlinked, design_only = _link_attempts(
+        all_attempts, originals, roots, extra_digests=attempt_digests
+    )
     rows: list[dict[str, Any]] = []
     # The attempt record of each row: the attempt of an attempt row, the first claim of a counts
     # row, or None.
@@ -588,12 +592,27 @@ def build(
             unreconciled=(attempt is None or sha in design_only) and counts.source != "simulated",
         )
         if len(found) > 1:
-            # The counts row stands for the first claim, and keeps every claim's restriction.
-            built["attempt_id"] = _safe_attempt_id(found[0])
-            permission = _resolve_permission(
-                options.get("publication_permitted"),
-                *(item.get("publication_permitted") for item in found),
+            # The counts row keeps its own unique attempt_id if recorded, and only accepts
+            # positive permission or an attempt_id from claims with a consistent physical link
+            # while keeping every claim's restriction.
+            cnt_uid = _unique_attempt_id(options)
+            linked_claims = [item for item in found if _has_physical_link(counts, item)]
+            linked_uids = [
+                uid for item in linked_claims if (uid := _unique_attempt_id(item)) is not None
+            ]
+            built["attempt_id"] = (
+                cnt_uid
+                or (linked_uids[0] if linked_uids else None)
+                or (_safe_attempt_id(linked_claims[0]) if linked_claims else None)
             )
+            perm_sources: list[Any] = [options.get("publication_permitted")]
+            for item in found:
+                p = item.get("publication_permitted")
+                if p is None:
+                    continue
+                if p is not True or _has_physical_link(counts, item):
+                    perm_sources.append(p)
+            permission = _resolve_permission(*perm_sources)
             if permission is not None:
                 built["publication_permitted"] = permission
         rows.append(built)
@@ -685,11 +704,21 @@ def _device_norm(value: Any) -> str | None:
     return value.strip().lower().replace("-", "_").replace(" ", "_")
 
 
+def _parse_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return None if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
 def _subset_conflicts_with_run(counts: MeasuredCounts, target: Mapping[str, Any]) -> bool:
     """True when ``counts`` disagree with a matched acquired/saved row on device, calibration,
-    or run time."""
+    or run time, or when the row lacks enough run metadata to confirm identity."""
     target_device = _device_norm(target.get("device"))
-    if target_device is not None and target_device not in {
+    if target_device is None or target_device not in {
         _device_norm(counts.profile.id),
         _device_norm(counts.backend),
     }:
@@ -700,15 +729,29 @@ def _subset_conflicts_with_run(counts: MeasuredCounts, target: Mapping[str, Any]
         if _fingerprint_digest(target_fp) != _fingerprint_digest(counts.profile.fingerprint):
             return True
     target_run_at = target.get("run_at")
-    if isinstance(target_run_at, str) and target_run_at:
-        if target_run_at != iso_z(counts.run_at):
+    has_run_at = isinstance(target_run_at, str) and bool(target_run_at.strip())
+    if has_run_at:
+        parsed = _parse_utc(target_run_at)
+        if parsed is None or parsed != counts.run_at.astimezone(UTC):
             return True
     else:
+        if target_fp is None:
+            return True
         target_date = target.get("date")
         if isinstance(target_date, str) and target_date:
             if target_date != f"{counts.run_at:%Y-%m-%d}":
                 return True
     return False
+
+
+def _is_saved_acquisition(record: Mapping[str, Any]) -> bool:
+    """True when ``record`` holds a valid acquisition digest and is not a no-counts attempt."""
+    reasons = record.get("ineligible_reasons")
+    if isinstance(reasons, list | tuple) and "no_counts" in reasons:
+        return False
+    return (
+        _digest(record.get("run_counts")) is not None or _digest(record.get("counts")) is not None
+    )
 
 
 def _check_unresolved_restrictions(
@@ -719,28 +762,43 @@ def _check_unresolved_restrictions(
     sources: Sequence[Mapping[str, Any]],
 ) -> None:
     """Refuse to build a table when a restricted analytical subset fails to match an acquired
-    or saved run consistently."""
+    or saved run consistently.
+
+    Restrictions are collected from all matching sources, including separate attempts targeting
+    a subset digest.
+    """
     records = [*links, *saved]
     if not records:
         return
     all_rows = [*rows, *saved]
-    groups = run_groups([*records, *sources])
+    everything = [*records, *sources]
+    groups = run_groups(everything)
     known_groups = set(groups[: len(records)])
     source_groups = groups[len(records) :]
+    restricted_groups = {
+        group
+        for group, item in zip(groups, everything, strict=True)
+        if item.get("publication_permitted") is not None
+        and item.get("publication_permitted") is not True
+    }
     acquisitions: dict[int, list[Mapping[str, Any]]] = {}
     for index, record in enumerate(all_rows):
-        if record.get("run_counts") is not None or record.get("counts") is not None:
+        if _is_saved_acquisition(record):
             acquisitions.setdefault(groups[index], []).append(record)
     for sha in sorted(loaded):
         counts = loaded[sha]
-        perm = counts.execution.options.get("publication_permitted")
-        if not (is_analytical_subset(counts) and perm is not None and perm is not True):
+        if not is_analytical_subset(counts):
             continue
+        perm = counts.execution.options.get("publication_permitted")
         my_groups = {
             group
             for group, src in zip(source_groups, sources, strict=True)
             if src.get("counts") == sha
         }
+        own_restricted = perm is not None and perm is not True
+        restricted = own_restricted or not my_groups.isdisjoint(restricted_groups)
+        if not restricted:
+            continue
         if acquisitions:
             matched_acqs = [acq for g in my_groups for acq in acquisitions.get(g, ())]
             if not matched_acqs:
@@ -770,10 +828,21 @@ def _check_unresolved_restrictions(
 
 def _with_digests(r: Mapping[str, Any]) -> dict[str, Any]:
     """A copy of a saved row in which each counts digest has the form ``sha256:`` and 64
-    lowercase hex digits. Raises NoiseVaultError if a key field is not a string."""
+    lowercase hex digits. Raises NoiseVaultError if a key field is invalid."""
     if not isinstance(r, Mapping):
         raise NoiseVaultError(f"saved row must be a JSON object, not {type(r).__name__}")
-    for key in ("counts", "run_counts", "attempt_id", "device", "date", "run_at"):
+    for key in (
+        "counts",
+        "run_counts",
+        "attempt_id",
+        "device",
+        "vendor",
+        "technology",
+        "route",
+        "scheduled_role",
+        "date",
+        "run_at",
+    ):
         val = r.get(key)
         if val is not None and not isinstance(val, str):
             raise NoiseVaultError(
@@ -781,8 +850,13 @@ def _with_digests(r: Mapping[str, Any]) -> dict[str, Any]:
             )
     copy = dict(r)
     for key in ("counts", "run_counts"):
-        digest = _digest(copy.get(key))
-        if digest is not None:
+        val = copy.get(key)
+        if val is not None:
+            digest = _digest(val)
+            if digest is None:
+                raise NoiseVaultError(
+                    f"saved row field {key!r} is not a valid SHA-256 digest: {val!r}"
+                )
             copy[key] = digest
     return copy
 
@@ -966,23 +1040,45 @@ def _conflicts(counts: MeasuredCounts, root: str, attempt: Mapping[str, Any]) ->
     return attempt_contradicts(counts, attempt)
 
 
-def _has_physical_link(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bool:
-    """True when ``attempt`` names the physical run of ``counts``, not only its design.
+def _all_counts_claims(attempt: Mapping[str, Any]) -> tuple[set[str], bool]:
+    """All valid counts SHA-256 digests recorded across ``counts_sha256``, ``run_counts``,
+    and ``counts`` on ``attempt``, plus whether any supplied value is malformed."""
+    valid: set[str] = set()
+    invalid = False
+    for key in ("counts_sha256", "run_counts", "counts"):
+        raw = attempt.get(key)
+        if raw is None:
+            continue
+        digest = _digest(raw)
+        if digest is None:
+            invalid = True
+        else:
+            valid.add(digest)
+    return valid, invalid
 
-    The attempt names the run by a ``counts_sha256`` of the counts or of their root counts, or
-    by the unique submission id (``att_`` and 16 hex digits) that the counts record. This is
-    the rule of ``_link_attempts``. A status, a permission, a blank id or a manifest hash names
-    no physical run.
+
+def _has_physical_link(counts: MeasuredCounts, attempt: Mapping[str, Any]) -> bool:
+    """True when ``attempt`` consistently names the physical run of ``counts``, not only its design.
+
+    The attempt names the run by a consistent counts digest (``counts_sha256``, ``run_counts``,
+    or ``counts``) matching the counts or their root counts, or by the unique submission id
+    (``att_`` and 16 hex digits) that the counts record, with no conflicting id or digest.
+    A status, a permission, a blank id or a manifest hash names no physical run.
     """
-    claimed = _digest(attempt.get("counts_sha256"))
-    if claimed is not None:
+    valid_digests, has_invalid = _all_counts_claims(attempt)
+    if has_invalid or len(valid_digests) > 1:
+        return False
+    cnt_uid = _unique_attempt_id(counts.execution.options)
+    att_uid = _unique_attempt_id(attempt)
+    if cnt_uid is not None and att_uid is not None and cnt_uid != att_uid:
+        return False
+    if valid_digests:
+        (claimed,) = valid_digests
         lineage = counts_lineage(counts)
         root = lineage["root_counts_sha256"] if lineage else lineage_root(counts)
-        known = {counts.sha256} | ({root} if root else set())
-        if claimed in {_digest(sha) for sha in known}:
-            return True
-    given = _unique_attempt_id(attempt)
-    return given is not None and counts.execution.options.get("attempt_id") == given
+        known = {_digest(sha) for sha in ({counts.sha256} | ({root} if root else set()))}
+        return claimed in known
+    return att_uid is not None and cnt_uid == att_uid
 
 
 def series_seeds(arn: str, slot_id: str) -> tuple[int, int]:
@@ -1093,17 +1189,21 @@ def _planned_names(raw: Any) -> list[str] | None:
     return names if all(isinstance(n, str) and n for n in names) else None
 
 
+def _circuits_list_names(raw: Any) -> list[str] | None:
+    """Names of a ``circuits`` list, or None when empty or malformed."""
+    if not isinstance(raw, list | tuple) or not raw:
+        return None
+    names = [c.get("name") for c in raw if isinstance(c, Mapping)]
+    if len(names) != len(raw) or not all(isinstance(n, str) and n for n in names):
+        return None
+    return names
+
+
 def _legacy_planned(attempt: Mapping[str, Any]) -> list[str] | None:
     """The planned names of an attempt record that predates ``planned_circuits``."""
     if attempt.get("planned_circuits") is not None:
         return None
-    circuits = attempt.get("circuits")
-    if not isinstance(circuits, list) or not circuits:
-        return None
-    names = [c.get("name") for c in circuits if isinstance(c, Mapping)]
-    if len(names) != len(circuits) or not all(isinstance(n, str) for n in names):
-        return None
-    return names
+    return _circuits_list_names(attempt.get("circuits"))
 
 
 def _digest(value: Any) -> str | None:
@@ -1148,6 +1248,14 @@ def _distinct_attempts(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     Copies of one attempt id merge, and the most restrictive completion wins. Records without
     a unique attempt id stay distinct unless their contents are equal.
     """
+    return _distinct_attempts_with_digests(attempts)[0]
+
+
+def _distinct_attempts_with_digests(
+    attempts: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[int, set[str]]]:
+    """Like ``_distinct_attempts``, also returning all valid counts digests claimed by every
+    source copy of each merged attempt (keyed by ``id(merged_record)``)."""
     groups: dict[str, list[Mapping[str, Any]]] = {}
     for attempt in attempts:
         if not isinstance(attempt, Mapping):
@@ -1156,11 +1264,14 @@ def _distinct_attempts(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, 
         key = unique or "content:" + hashlib.sha256(_canonical(attempt).encode()).hexdigest()
         groups.setdefault(key, []).append(attempt)
     merged: list[dict[str, Any]] = []
+    extra_digests: dict[int, set[str]] = {}
     for key in sorted(groups):
         group = sorted(groups[key], key=_canonical)
         base = dict(group[0])
         statuses: list[str] = []
         invalid_status = False
+        valid_counts: set[str] = set()
+        invalid_counts = False
         for item in group:
             for field in ("completion", "status"):
                 raw = item.get(field)
@@ -1170,6 +1281,9 @@ def _distinct_attempts(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, 
                     statuses.append(_ATTEMPT_STATUS[raw.strip().lower()])
                 else:
                     invalid_status = True
+            item_valid, item_invalid = _all_counts_claims(item)
+            valid_counts.update(item_valid)
+            invalid_counts = invalid_counts or item_invalid
         if statuses:
             worst = max(statuses, key=_COMPLETION_ORDER.index)
             base["completion"] = worst
@@ -1177,10 +1291,65 @@ def _distinct_attempts(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, 
                 base["status"] = worst
         if len(group) > 1:
             _merge_evidence(base, group)
+        if invalid_counts or len(valid_counts) > 1:
+            _flag(base, "contradictory_attempt")
         if invalid_status:
             _flag(base, "unreconciled_attempt")
+        extra_digests[id(base)] = valid_counts
         merged.append(base)
-    return merged
+    return merged, extra_digests
+
+
+def _is_pos_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def _merge_shot_claims(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) -> None:
+    """Compare and preserve ``requested_shots`` and ``shots`` across copies, allowing
+    equivalent scalar and per-circuit maps while flagging any conflict or invalid value."""
+    scalars: set[int] = set()
+    maps: list[dict[str, int]] = []
+    invalid = False
+    for item in group:
+        for key in ("requested_shots", "shots"):
+            raw = item.get(key)
+            if raw is None:
+                continue
+            if _is_pos_int(raw):
+                scalars.add(raw)
+            elif isinstance(raw, Mapping) and raw:
+                parsed: dict[str, int] = {}
+                item_bad = False
+                for k, v in raw.items():
+                    if isinstance(k, str) and k and _is_pos_int(v):
+                        parsed[k] = v
+                    else:
+                        item_bad = True
+                        invalid = True
+                if not item_bad:
+                    maps.append(parsed)
+            else:
+                invalid = True
+    if invalid or len(scalars) > 1:
+        _flag(base, "contradictory_attempt")
+        return
+    merged_map: dict[str, int] = {}
+    for mapping in maps:
+        for k, v in mapping.items():
+            if k in merged_map and merged_map[k] != v:
+                _flag(base, "contradictory_attempt")
+                return
+            merged_map[k] = v
+    if scalars:
+        (want,) = scalars
+        if any(val != want for val in merged_map.values()):
+            _flag(base, "contradictory_attempt")
+        base["requested_shots"] = want
+        if merged_map:
+            base["shots"] = merged_map
+    elif merged_map:
+        base["requested_shots"] = merged_map
+        base.pop("shots", None)
 
 
 def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) -> None:
@@ -1201,15 +1370,10 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
             base[key] = union
     valid_counts: set[str] = set()
     for item in group:
-        for field in ("counts_sha256", "run_counts", "counts"):
-            raw = item.get(field)
-            if raw is None:
-                continue
-            digest = _digest(raw)
-            if digest is None:
-                _flag(base, "contradictory_attempt")
-            else:
-                valid_counts.add(digest)
+        item_valid, item_invalid = _all_counts_claims(item)
+        valid_counts.update(item_valid)
+        if item_invalid:
+            _flag(base, "contradictory_attempt")
     if len(valid_counts) > 1:
         _flag(base, "contradictory_attempt")
     for key in _IDENTITY_FIELDS:
@@ -1224,6 +1388,8 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
             if any(_fingerprint_digest(v) is None for v in present):
                 _flag(base, "contradictory_attempt")
             values = {_fingerprint_digest(v) or _canonical(v) for v in present}
+        elif key == "profile_id":
+            values = {_device_norm(v) or _canonical(v) for v in present}
         else:
             values = {_canonical(v) for v in present}
         if len(values) > 1:
@@ -1238,14 +1404,7 @@ def _merge_evidence(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
     }
     if None in captures or len(captures) > 1:
         _flag(base, "contradictory_attempt")
-    shot_claims = {
-        _canonical(item[k])
-        for item in group
-        for k in ("requested_shots", "shots")
-        if item.get(k) is not None
-    }
-    if len(shot_claims) > 1:
-        _flag(base, "contradictory_attempt")
+    _merge_shot_claims(base, group)
     for key in _FLAG_FIELDS:
         if len({item.get(key) is True for item in group}) > 1:
             _flag(base, "contradictory_attempt")
@@ -1324,12 +1483,8 @@ def _merge_plans(base: dict[str, Any], group: Sequence[Mapping[str, Any]]) -> No
     with_plan = [
         item["planned_circuits"] for item in group if item.get("planned_circuits") is not None
     ]
-    legacy_copies = [
-        item
-        for item in group
-        if item.get("planned_circuits") is None and item.get("circuits") is not None
-    ]
-    legacy_parsed = [_legacy_planned(item) for item in legacy_copies]
+    legacy_copies = [item for item in group if item.get("circuits") is not None]
+    legacy_parsed = [_circuits_list_names(item.get("circuits")) for item in legacy_copies]
     if any(names is None for names in legacy_parsed):
         _flag(base, "contradictory_attempt")
     valid_legacy = [names for names in legacy_parsed if names is not None]
@@ -1390,18 +1545,20 @@ def _link_attempts(
     attempts: Sequence[dict[str, Any]],
     originals: Mapping[str, MeasuredCounts],
     roots: Mapping[str, str],
+    *,
+    extra_digests: Mapping[int, set[str]] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], set[str], list[dict[str, Any]], set[str]]:
     """Link each attempt to the original counts that it produced, without consuming either side.
 
     Only original (non-subset) counts establish acquisition identity, so a subset with a damaged
     or missing root never creates a second submission for an existing attempt ID. An attempt
-    links by its counts SHA-256 (resolved through intact subset roots), by the attempt id that
-    the original counts record, or by a manifest hash that exactly one attempt and one original
-    share. A manifest hash names a design, and several submissions can share one design, so a
-    link by the manifest alone proves no physical submission. Links that disagree mark the
-    attempt and the counts contradictory. Returns the attempts of each original, the
-    contradictory originals, the attempts that link to no original, and the originals that only
-    a manifest hash links.
+    links by every valid counts digest (across ``counts_sha256``, ``run_counts``, ``counts``,
+    and merged source copies), by the attempt id that the original counts record, or by a
+    manifest hash that exactly one attempt and one original share when their unique attempt IDs
+    do not conflict. A manifest hash names a design, and several submissions can share one
+    design, so a link by the manifest alone proves no physical submission and never links two
+    distinct unique submission IDs. Links that disagree mark the attempt and every affected
+    original contradictory.
     """
     recorded: dict[str, str] = {}
     manifests: dict[str, set[str]] = {}
@@ -1419,18 +1576,26 @@ def _link_attempts(
     unlinked: list[dict[str, Any]] = []
     pending: list[dict[str, Any]] = []
     for attempt in attempts:
-        claimed = _attempt_counts(attempt)
-        claimed_root = roots.get(claimed, claimed) if claimed is not None else None
+        valid_claims, has_invalid = _all_counts_claims(attempt)
+        all_claims = set(valid_claims)
+        if extra_digests is not None:
+            all_claims.update(extra_digests.get(id(attempt), ()))
+        claimed_roots = {roots.get(d, d) for d in all_claims}
+        matched_roots = {r for r in claimed_roots if r in known}
         unique = _unique_attempt_id(attempt)
         by_id = {root for root, aid in recorded.items() if unique is not None and aid == unique}
-        targets = set(by_id)
-        if claimed_root in known:
-            targets.add(claimed_root)
-            other = recorded.get(claimed_root)
+        targets = by_id | matched_roots
+        for root in matched_roots:
+            other = recorded.get(root)
             if unique is not None and other is not None and other != unique:
-                contradictory.add(claimed_root)
+                contradictory.add(root)
                 _flag(attempt, "contradictory_attempt")
-        if (claimed_root is not None and by_id and by_id != {claimed_root}) or len(by_id) > 1:
+        if (
+            has_invalid
+            or len(claimed_roots) > 1
+            or (claimed_roots and by_id and claimed_roots != by_id)
+            or len(by_id) > 1
+        ):
             contradictory.update(targets)
             _flag(attempt, "contradictory_attempt")
         if not targets:
@@ -1442,7 +1607,10 @@ def _link_attempts(
     per_manifest: dict[str, list[dict[str, Any]]] = {}
     for attempt in pending:
         manifest = _digest(attempt.get("manifest_sha256"))
-        if manifest is not None and _attempt_counts(attempt) is None:
+        valid_claims, _ = _all_counts_claims(attempt)
+        if extra_digests is not None:
+            valid_claims = valid_claims | extra_digests.get(id(attempt), set())
+        if manifest is not None and not valid_claims:
             per_manifest.setdefault(manifest, []).append(attempt)
     for attempt in pending:
         manifest = _digest(attempt.get("manifest_sha256"))
@@ -1451,13 +1619,14 @@ def _link_attempts(
         if len(group) == 1 and len(candidates) == 1:
             (root,) = candidates
             if root not in linked:
-                linked[root] = [attempt]
-                design_only.add(root)
                 other = recorded.get(root)
                 unique = _unique_attempt_id(attempt)
                 if other is not None and unique is not None and other != unique:
-                    contradictory.add(root)
-                    _flag(attempt, "contradictory_attempt")
+                    # Two distinct unique submission IDs sharing a design are separate submissions.
+                    unlinked.append(attempt)
+                    continue
+                linked[root] = [attempt]
+                design_only.add(root)
                 continue
         unlinked.append(attempt)
     return linked, contradictory, unlinked, design_only

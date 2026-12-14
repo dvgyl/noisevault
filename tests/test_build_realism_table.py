@@ -1157,8 +1157,26 @@ def test_a_manifest_link_never_overrides_a_conflicting_attempt_id(
     }
     table = script.build(tmp_path, attempts=[attempt])
     (row,) = table["rows"]
-    assert "contradictory_attempt" in row["ineligible_reasons"]
+    assert row["attempt_id"] == AID
+    assert "unreconciled_attempt" in row["ineligible_reasons"]
     assert _counts_of(table) == (1, 0)
+    private = script.build(tmp_path, attempts=[attempt], include_unpermitted=True)
+    assert len(private["rows"]) == 2
+    assert {r["attempt_id"] for r in private["rows"]} == {AID, "att_" + "f" * 16}
+
+    # A foreign submission with the same manifest and publication_permitted=True never leaks an
+    # acquisition that has no permission of its own.
+    unpermitted = _hardware(
+        {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    )
+    dir2 = tmp_path / "unpermitted"
+    dir2.mkdir()
+    _save(dir2, unpermitted, "run.counts.json")
+    permitted = dict(attempt, publication_permitted=True)
+    leaked = script.build(dir2, attempts=[permitted])
+    assert all(r.get("run_counts") != unpermitted.sha256 for r in leaked["rows"])
+    assert "line" not in leaked["summary"]["per_device"]
+    assert (leaked["summary"]["count_1_vendors"], leaked["summary"]["count_2_vendors"]) == (0, 0)
 
 
 def test_a_supplied_qualification_never_erases_a_stricter_comparison_result(
@@ -2155,3 +2173,43 @@ def test_copies_with_different_program_hashes_or_missing_plan_keep_restrictions(
         [legacy_short, original] if edited_first else [original, legacy_short]
     )
     assert "contradictory_attempt" in merged_mix["ineligible_reasons"]
+
+    # Uppercase profile_id matches cleanly across copies without false contradiction.
+    up_prof = base_copy | {"profile_id": "IQM_GARNET"}
+    lo_prof = base_copy | {"profile_id": "iqm_garnet"}
+    (merged_prof,) = script._distinct_attempts(
+        [up_prof, lo_prof] if edited_first else [lo_prof, up_prof]
+    )
+    assert "contradictory_attempt" not in (merged_prof.get("ineligible_reasons") or ())
+
+    # Equivalent scalar and per-circuit shot map merge cleanly while keeping map keys for
+    # downstream validation; conflicting maps still flag contradiction.
+    scalar_copy = base_copy | {"requested_shots": 1800}
+    map_copy = base_copy | {"requested_shots": {"a": 1800, "b": 1800}}
+    (merged_shots,) = script._distinct_attempts(
+        [map_copy, scalar_copy] if edited_first else [scalar_copy, map_copy]
+    )
+    assert "contradictory_attempt" not in (merged_shots.get("ineligible_reasons") or ())
+    assert merged_shots["requested_shots"] == 1800
+    assert merged_shots["shots"] == {"a": 1800, "b": 1800}
+
+    bad_map_copy = base_copy | {"requested_shots": {"a": 1800, "b": 999}}
+    (merged_bad_shots,) = script._distinct_attempts(
+        [bad_map_copy, scalar_copy] if edited_first else [scalar_copy, bad_map_copy]
+    )
+    assert "contradictory_attempt" in merged_bad_shots["ineligible_reasons"]
+
+
+def test_saved_row_validation_rejects_malformed_digests_and_non_string_vendor() -> None:
+    valid_digest = "sha256:" + "a" * 64
+    base = {"device": "iqm_garnet", "vendor": "iqm", "run_counts": valid_digest}
+    assert script._with_digests(base)["run_counts"] == valid_digest
+    for key in ("run_counts", "counts"):
+        for bad in ("", "x", "sha256:0", "sha256:" + "g" * 64):
+            with pytest.raises(NoiseVaultError, match="not a valid SHA-256 digest"):
+                script._with_digests(base | {key: bad})
+    with pytest.raises(NoiseVaultError, match="vendor"):
+        script._with_digests(base | {"vendor": ["iqm"]})
+    assert script._parse_utc("2026-12-06T13:00:00Z") == script._parse_utc(
+        "2026-12-06T13:00:00+00:00"
+    )

@@ -1567,6 +1567,7 @@ LINEAGE = {
     "split_partition": "first",
     "split_counts": "sha256:" + "e" * 64,
     "split_other_counts": "sha256:" + "f" * 64,
+    "input_circuits": ["readout", "deep_d4_s0", "mirror"],
     "fit_circuits": ["readout", "deep_d4_s0"],
     "fit_programs": ["sha256:" + "c" * 64, "sha256:" + "d" * 64],
     "fit_shots": [2000, 1000],
@@ -1594,6 +1595,7 @@ def test_a_fit_with_lineage_saves_and_reads_each_optional_field() -> None:
     assert reread.unmodeled_error.fit.split_partition == "first"
     assert reread.unmodeled_error.fit.split_counts == LINEAGE["split_counts"]
     assert reread.unmodeled_error.fit.split_other_counts == LINEAGE["split_other_counts"]
+    assert reread.unmodeled_error.fit.input_circuits == ("readout", "deep_d4_s0", "mirror")
     assert reread.unmodeled_error.fit.fit_circuits == ("readout", "deep_d4_s0")
     assert reread.unmodeled_error.fit.fit_shots == (2000, 1000)
     assert reread.unmodeled_error.fit.fit_counts_hashes == tuple(LINEAGE["fit_counts_hashes"])

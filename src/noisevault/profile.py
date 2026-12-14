@@ -530,9 +530,9 @@ class CountsFit(_Model):
     """The counts that the fit used. The first seven fields are required, ``p_value`` included.
 
     The optional fields record the lineage of the fitted shots: the root counts, the split, its
-    part, the ``sha256`` of that split half and of that half with the other partition label, and
-    the name, physical program hash, shots and histogram hash of each fitted circuit. A file
-    leaves out an optional field that is None.
+    part, the ``sha256`` of that split half and of that half with the other partition label, the
+    names of all circuits in the fit input file, and the name, physical program hash, shots and
+    histogram hash of each fitted circuit. A file leaves out an optional field that is None.
     """
 
     counts: Sha256
@@ -547,6 +547,7 @@ class CountsFit(_Model):
     split_partition: Literal["first", "second"] | None = None
     split_counts: Sha256 | None = None
     split_other_counts: Sha256 | None = None
+    input_circuits: Annotated[tuple[str, ...], Field(min_length=1)] | None = None
     fit_circuits: Annotated[tuple[str, ...], Field(min_length=1)] | None = None
     fit_programs: Annotated[tuple[Sha256, ...], Field(min_length=1)] | None = None
     fit_shots: Annotated[tuple[Count, ...], Field(min_length=1)] | None = None
@@ -593,6 +594,7 @@ _FIT_LINEAGE = (
     "split_partition",
     "split_counts",
     "split_other_counts",
+    "input_circuits",
     "fit_circuits",
     "fit_programs",
     "fit_shots",

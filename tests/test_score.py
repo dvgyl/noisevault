@@ -1229,6 +1229,7 @@ def test_a_fit_with_no_lineage_warns_that_an_overlap_is_unknown() -> None:
         "split_partition",
         "split_counts",
         "split_other_counts",
+        "input_circuits",
         "fit_circuits",
         "fit_programs",
         "fit_shots",
@@ -2119,3 +2120,109 @@ def test_a_fit_with_a_one_digit_changed_root_still_withholds_tests_on_its_origin
     assert "records no lineage" not in text
     assert "does not resolve whether they share shots" in text
     assert "not an independent validation" in text
+
+
+def test_a_mixed_input_or_deeper_selection_fit_still_withholds_tests_after_a_one_digit_root_edit(
+    tmp_path: Path,
+) -> None:
+    from itertools import combinations
+
+    from typer.testing import CliRunner
+
+    from noisevault.cli import app
+    from noisevault.events import score_wide
+
+    suite = load_counts(SUITE_EXAMPLE)
+    base = nv.load(KINGSTON)
+
+    def flip(h: str) -> str:
+        return h[:-1] + ("0" if h[-1] != "0" else "1")
+
+    # Every selection of the suite containing all three training circuits (all 16 subsets)
+    # withholds tests on the original suite after a 1-digit root_counts edit.
+    others = [c.name for c in suite.circuits if c.name not in TRAIN]
+    checked = 0
+    for r in range(len(others) + 1):
+        for extra in combinations(others, r):
+            names = [*TRAIN, *extra]
+            sel = suite.select(names)
+            good = base.compare(sel).fitted_profile()
+            assert list(good.unmodeled_error.fit.input_circuits) == [c.name for c in sel.circuits]
+            data = good.to_dict()
+            data["unmodeled_error"]["fit"]["root_counts"] = flip(
+                data["unmodeled_error"]["fit"]["root_counts"]
+            )
+            bad = Profile.from_dict(data)
+            assert score(bad, suite).training_overlap == "reused", names
+            assert score(bad, suite, circuits=TRAIN).training_overlap == "reused", names
+            assert score(bad, suite).select(TRAIN).training_overlap == "reused", names
+            checked += 1
+    assert checked == 16
+
+    # Check mixed input [*TRAIN, "mirror"] across paired, wide, CLI, and held-out controls,
+    # both with input_circuits and as a legacy profile without input_circuits, plus depth-2.
+    inp = suite.select([*TRAIN, "mirror"])
+    good_mix = base.compare(inp).fitted_profile()
+    deep = inp.select(TRAIN)
+    good_deep = base.compare(deep).fitted_profile()
+
+    for label, prof, drop_input in (
+        ("mixed_with_input_circuits", good_mix, False),
+        ("mixed_legacy_without_input_circuits", good_mix, True),
+        ("depth2_without_input_circuits", good_deep, True),
+    ):
+        data = prof.to_dict()
+        data["unmodeled_error"]["fit"]["root_counts"] = flip(
+            data["unmodeled_error"]["fit"]["root_counts"]
+        )
+        if drop_input:
+            data["unmodeled_error"]["fit"].pop("input_circuits", None)
+        edited = Profile.from_dict(data)
+
+        whole = score(edited, suite)
+        assert whole.training_overlap == "reused", label
+        assert whole.p_value is None and whole.excess_noise_95 is None, label
+        assert paired(whole, score(base, suite)).log.p_value is None, label
+        assert paired(whole, score(base, suite)).quadratic.p_value is None, label
+        assert score(edited, suite, circuits=TRAIN).training_overlap == "reused", label
+        assert whole.select(TRAIN).training_overlap == "reused", label
+        assert score(edited, suite.select(TRAIN)).training_overlap == "reused", label
+
+        # Mirror (held out even though it was in inp) and HELD_FAR keep valid tests.
+        mirror_fc = score(edited, suite, circuits=["mirror"])
+        assert mirror_fc.training_overlap is None and mirror_fc.p_value is not None, label
+        far_fc = score(edited, suite, circuits=HELD_FAR)
+        assert far_fc.training_overlap is None and far_fc.p_value is not None, label
+
+        wide = score_wide(
+            {"fit": edited, "base": base}, suite, circuits=["readout"], samples=2000, seed=0
+        )
+        fit_model = next(m for m in wide.models if m.name == "fit")
+        assert fit_model.training_overlap == "reused", label
+        assert fit_model.rate_p == () and fit_model.events_margin is None, label
+        assert wide.tests[0].bit.p_value is None, label
+
+    # CLI JSON also reports training_reuse for the mixed-input edited profile.
+    mix_data = good_mix.to_dict()
+    mix_data["unmodeled_error"]["fit"]["root_counts"] = flip(
+        mix_data["unmodeled_error"]["fit"]["root_counts"]
+    )
+    mix_bad = Profile.from_dict(mix_data)
+    prof_path = tmp_path / "mix_bad.profile.json"
+    base_path = tmp_path / "base.profile.json"
+    counts_path = tmp_path / "suite.counts.json"
+    prof_path.write_text(mix_bad.to_json(), encoding="utf-8")
+    base_path.write_text(base.to_json(), encoding="utf-8")
+    suite.save(counts_path)
+    res = CliRunner().invoke(
+        app, ["score", str(prof_path), str(base_path), str(counts_path), "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert payload["paired"][0]["log"]["outcome"] == "training_reuse"
+
+    # A changed-option copy of suite stays unknown even for a mixed-input fit.
+    copy_data = suite.to_dict()
+    copy_data["execution"]["options"]["note"] = "copied"
+    copy_counts = MeasuredCounts.model_validate(copy_data)
+    assert score(good_mix, copy_counts).training_overlap == "unknown"

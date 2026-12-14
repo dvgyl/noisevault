@@ -482,7 +482,13 @@ def test_the_published_schema_declares_every_field_of_a_saved_split_fit() -> Non
     fit_schema = schema["$defs"]["CountsFit"]
     for part in (first, first.select(["readout", "readout_1", "deep_d24_s0"])):
         fit = kingston.compare(part).fitted_profile().to_dict()["unmodeled_error"]["fit"]
-        assert {"split_counts", "split_other_counts", "fit_shots", "fit_counts_hashes"} <= set(fit)
+        assert {
+            "split_counts",
+            "split_other_counts",
+            "input_circuits",
+            "fit_shots",
+            "fit_counts_hashes",
+        } <= set(fit)
         assert set(fit) <= set(fit_schema["properties"])
         assert set(fit_schema["required"]) <= set(fit)
         for key, value in fit.items():

@@ -229,14 +229,15 @@ def _hardware(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     """
     found: dict[str, Mapping[str, Any]] = {}
     for r in rows:
-        digest = r.get("run_counts") or r.get("counts")
+        digest = r["run_counts"] if r.get("run_counts") is not None else r.get("counts")
         if (
             r.get("source") != "simulated"
             and publication_permitted(r)
-            and digest is not None
+            and isinstance(digest, str)
+            and digest.strip()
             and r.get("completion") != "failed"
         ):
-            key = str(digest).strip().lower().removeprefix("sha256:")
+            key = digest.strip().lower().removeprefix("sha256:")
             found.setdefault(key, r)
     return list(found.values())
 
@@ -266,14 +267,16 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     early = _hardware(joined[len(given) :])
     summary = table["summary"]
     cohorts = Counter(str(r.get("scheduled_role") or "unknown") for r in rows)
-    dates = sorted(r["date"] for r in [*rows, *early] if r.get("date"))
+    dates = sorted(
+        r["date"] for r in [*rows, *early] if isinstance(r.get("date"), str) and r["date"]
+    )
     mismatch = _mismatch([*rows, *early])
     return {
         "weekly": len(rows),
         "qualified": sum(1 for r in rows if r.get("interval_eligible") is True),
         "cohorts": {c: cohorts[c] for c in sorted(cohorts, key=_cohort_order)},
         "early": len(early),
-        "devices": len({r["device"] for r in [*rows, *early]}),
+        "devices": len({r["device"] for r in [*rows, *early] if isinstance(r.get("device"), str)}),
         "latest": dates[-1] if dates else None,
         "count1": list(summary["count_1_vendor_names"]),
         "count2": list(summary["count_2_vendor_names"]),
