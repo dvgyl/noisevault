@@ -2366,3 +2366,73 @@ def test_source_level_permission_collisions_saved_id_retention_and_site_renderin
     )
     assert _summary(after_r12) == (0, 0)
     assert root_r12.sha256 not in json.dumps(after_r12)
+
+    # R13-1 & Opus R13-1/R13-3: damaged, uppercase, truncated, substituted, or relabelled
+    # selections from a colliding original still block ID-only positive permission and Count 2.
+    for mode in ("missing", "truncated", "upper", "substituted", "relabelled"):
+        d_bad = tmp_path / f"r13_sub_{mode}"
+        save_run(d_bad, c, "a")
+        part_d = c2.select(["readout"]).to_dict()
+        lin_d = part_d["execution"]["options"]["lineage"]
+        if mode == "missing":
+            del lin_d["root_counts_sha256"]
+        elif mode == "truncated":
+            lin_d["root_counts_sha256"] = lin_d["root_counts_sha256"][:-1]
+        elif mode == "upper":
+            lin_d["root_counts_sha256"] = c2.sha256.upper()
+        elif mode == "substituted":
+            lin_d["root_counts_sha256"] = c.sha256
+        elif mode == "relabelled":
+            lin_d["root_counts_sha256"] = c.sha256
+            lin_d["parent_counts_sha256"] = c.sha256
+        MeasuredCounts.model_validate(part_d).save(d_bad / "part.counts.json")
+        z_bad = table_script.build(d_bad, attempts=[id_only])
+        assert _summary(z_bad) == (0, 0), mode
+        assert c.sha256 not in json.dumps(z_bad), mode
+
+    # R13-2: a planning date on the previous UTC day across midnight still preserves the verified
+    # submission ID on a saved row so a reload + ID-only denial hides the acquisition.
+    midnight_old = dict(
+        row_r12,
+        attempt_id="sha256:" + "d" * 64,
+        date="2026-12-06",
+        run_at="2026-12-06T00:01:00Z",
+    )
+    midnight_att = dict(
+        att_r12,
+        counts_sha256=root_r12.sha256,
+        date="2026-12-05",
+        planned_at="2026-12-05T23:57:00Z",
+    )
+    mid_first = table_script.build(None, early_rows=[midnight_old], attempts=[midnight_att])
+    assert mid_first["early_rows"][0]["attempt_id"] == att_r12["attempt_id"]
+    mid_path = tmp_path / "mid_first.json"
+    mid_path.write_text(json.dumps(mid_first), encoding="utf-8")
+    mid_after = table_script.build(
+        None, early_rows=table_script.load_early_rows(mid_path), attempts=[ban_r12]
+    )
+    assert _summary(mid_after) == (0, 0)
+    assert root_r12.sha256 not in json.dumps(mid_after)
+
+    # R13-3 (G3-A): reconciling multiple saved stubs before deduplication preserves worst
+    # completion and disqualifying reasons in both orders, while a clean collected stub keeps (1,1).
+    good_stub = table_script.attempt_row(a)
+    failed_stub = table_script.attempt_row(dict(a, status="failed", completion="failed"))
+    partial_stub = table_script.attempt_row(dict(a, status="submitted"))
+    reason_stub = table_script.attempt_row(dict(a, ineligible_reasons=["unreconciled_attempt"]))
+    for stubs, expect_sum, expect_comp in (
+        ([good_stub], (1, 1), "complete"),
+        ([failed_stub], (0, 0), "failed"),
+        ([good_stub, failed_stub], (0, 0), "failed"),
+        ([failed_stub, good_stub], (0, 0), "failed"),
+        ([good_stub, partial_stub], (1, 0), "partial"),
+        ([partial_stub, good_stub], (1, 0), "partial"),
+        ([reason_stub], (1, 0), "complete"),
+        ([good_stub, reason_stub], (1, 0), "complete"),
+        ([reason_stub, good_stub], (1, 0), "complete"),
+    ):
+        z_st = table_script.build(folder, attempts=[a], early_rows=stubs)
+        assert _summary(z_st) == expect_sum, (expect_comp, expect_sum)
+        assert z_st["rows"][0]["completion"] == expect_comp
+        if expect_comp == "complete" and expect_sum == (1, 0):
+            assert "unreconciled_attempt" in z_st["rows"][0]["ineligible_reasons"]

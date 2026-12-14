@@ -418,8 +418,10 @@ def test_site_normalizes_dates_ignores_blank_devices_and_suppresses_class_c_mism
         dict(m_row, evidence_class="C", p_value=str(m_row["p_value"])),
         dict(m_row, p_value=True),
         dict(m_row, p_value=float("nan")),
+        dict(m_row, p_value=10**400),
         dict(m_row, gates="bad"),
         dict(m_row, gates={"factor": float("inf")}),
+        dict(m_row, gates={"factor": 10**400}),
         dict(m_row, gates={"factor": True}),
     ):
         bad_table = {

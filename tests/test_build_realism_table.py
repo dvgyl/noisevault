@@ -2395,3 +2395,69 @@ def test_disputed_saved_ids_legacy_attempts_and_non_displacing_pending_stubs(
     inv_b = script.build(dir_b, early_rows=[saved_a], include_unpermitted=True)
     assert c_a.sha256 in json.dumps(inv_b) and c_b.sha256 in json.dumps(inv_b)
     assert inv_b["summary"]["distinct_runs"] == 2
+
+
+def test_stub_dedup_named_holders_legacy_slots_histogram_ids_and_utc_overflow(
+    tmp_path: Path,
+) -> None:
+    # G1: cycle detection in _resolve_root marks cycles cleanly without infinite loops.
+    d1, d2 = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+    assert script._resolve_root(d1, {d1: d2, d2: d1}) == (None, True)
+    assert script._resolve_root(d1, {d1: d2}) == (d2, False)
+
+    # R13-3 (saved-only): a saved acquisition and a matching saved pending stub stay one
+    # acquisition and one attempt (whether stub has null digest or matching digest).
+    saved = _saved_early()
+    pending = script.attempt_row(
+        _claim(saved, status="submitted", attempt_id=AID, publication_permitted=True)
+    )
+    for digest in (None, saved["run_counts"]):
+        z_saved = script.build(None, early_rows=[saved, dict(pending, run_counts=digest)])
+        assert _stats(z_saved, "iqm_garnet") == (1, 1), digest
+        assert z_saved["early_rows"][0]["run_counts"] == saved["run_counts"]
+        assert z_saved["early_rows"][0]["completion"] == "partial"
+
+    # R13-4: an unmatched named saved acquisition never consumes a different named submission.
+    second = _claim(
+        saved, attempt_id=OTHER_AID, counts_sha256=saved["run_counts"], publication_permitted=True
+    )
+    first = dict(second, attempt_id=AID)
+    for claims in ([second], [first, second], [dict(second, status="failed")]):
+        z_named = script.build(None, early_rows=[saved], attempts=claims, include_unpermitted=True)
+        assert _stats(z_named, "iqm_garnet") == (2, 1), claims
+        assert [r["attempt_id"] for r in z_named["rows"]] == [OTHER_AID]
+
+    # R13-5: legacy failed attempts differing only in slot_id stay distinct in summary counts.
+    for slots, want_n in ((("A", "A"), 1), (("A", "B"), 2)):
+        claims = [
+            _claim(saved, status="failed", slot_id=s, manifest_sha256="a" * 64) for s in slots
+        ]
+        z_slots = script.build(None, attempts=claims, include_unpermitted=True)
+        assert len(z_slots["rows"]) == want_n
+        assert _stats(z_slots, "iqm_garnet") == (want_n, 0)
+
+    # R13-6: a nested selection whose circuit histogram contradicts the loaded original never
+    # stamps its submission ID onto the saved row of that original.
+    opts = dict(QUALIFIED_OPTIONS, scheduled_role="early")
+    left = _hardware(opts, seed=5)
+    right = _hardware(dict(opts, attempt_id=OTHER_AID), seed=6)
+    assert left.circuits[0].counts != right.circuits[0].counts
+    link_dir = tmp_path / "r13_hist_link"
+    link_dir.mkdir()
+    _save(link_dir, left, "left.counts.json")
+    pair = script.build(link_dir)["rows"]
+    names = [c.name for c in right.circuits]
+    part_data = right.select(names[:3]).select(names[:1]).to_dict()
+    part_data["execution"]["options"]["lineage"]["root_counts_sha256"] = left.sha256
+    MeasuredCounts.model_validate(part_data).save(link_dir / "part.counts.json")
+    z_hist = script.build(link_dir, early_rows=pair)
+    assert z_hist["early_rows"][0]["attempt_id"] is None
+
+    # R13-7 (UTC overflow): extreme out-of-range UTC offsets return None rather than crashing.
+    for extreme in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"):
+        assert script._parse_utc(extreme) is None
+        bad_ts_att = _claim(
+            saved, attempt_id=AID, counts_sha256=saved["run_counts"], run_at=extreme
+        )
+        z_utc = script.build(None, early_rows=[dict(saved, attempt_id=None)], attempts=[bad_ts_att])
+        assert z_utc["early_rows"][0]["attempt_id"] is None
