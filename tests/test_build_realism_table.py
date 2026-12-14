@@ -3718,3 +3718,501 @@ def test_anonymous_ambiguity_matches_across_live_saved_public_private_and_reload
             aid is None and comp == "complete" and kind == "acq"
             for aid, comp, kind in _sig(live)[1]
         )
+
+
+def test_replacement_stub_preserves_secondary_denials_and_multi_direct_claims_ignore_sort_order(
+    tmp_path: Path,
+) -> None:
+    site = _load_site_module()
+    # R18-1: converting a conflicting saved acquisition (B != orig A) preserves secondary denials
+    # from counts_sha256, counts, and linked_counts_sha256 across private save and reload.
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c = _hardware(opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    hist = script.load_early_rows(ROOT / "docs" / "realism" / "table.json")[0]
+    d_hist = hist["run_counts"]
+    folder = tmp_path / "r18_1"
+    _save(folder, c, "run.counts.json")
+    (orig_r,) = script.build(folder, include_unpermitted=True)["rows"]
+    for idx, key in enumerate(("counts_sha256", "counts", "linked_counts_sha256")):
+        foreign_acq = dict(
+            orig_r,
+            attempt_id=OTHER_AID,
+            publication_permitted=False,
+            **{key: [d_hist] if key.startswith("linked") else d_hist},
+        )
+        priv = script.build(folder, early_rows=[foreign_acq], include_unpermitted=True)
+        out_p = tmp_path / f"r18_1_priv_{idx}.json"
+        out_p.write_bytes(script.write(priv, out_p, "R")[out_p])
+        reloaded = script.load_early_rows(out_p)
+        assert d_hist in json.dumps(reloaded)
+        for rows_in in ([foreign_acq], reloaded):
+            pub = script.build(None, early_rows=[hist, *rows_in])
+            assert d_hist not in json.dumps(pub)
+            assert site.hardware_status(pub)["early"] == 0
+
+    # R18-8 & N1: multi-direct-claim stubs store extra direct claims in extra_counts_sha256
+    # regardless of lexicographical digest sort order, and public scrubbing promotes remaining
+    # non-private direct digests into counts_sha256.
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    a = _claim(s, attempt_id=AID, publication_permitted=True)
+    f = dict(a, status="failed", counts_sha256=s["run_counts"])
+    for other_d in ("sha256:" + "4" * 64, "sha256:" + "e" * 64):
+        raw = [f, dict(a, counts_sha256=other_d)]
+        pending = script.build(
+            None, early_rows=[script.attempt_row(a)], attempts=raw, include_unpermitted=True
+        )
+        (stub_p,) = pending["early_rows"]
+        assert {stub_p["counts_sha256"], *stub_p.get("extra_counts_sha256", ())} == {
+            s["run_counts"],
+            other_d,
+        }
+        assert stub_p.get("linked_counts_sha256") is None
+        for rows_in, claims_in in (([s], raw), ([s, stub_p], [])):
+            z = script.build(None, early_rows=rows_in, attempts=claims_in)
+            assert _stats(z, s["device"]) == (1, 0)
+            assert site.hardware_status(z)["count1"] == []
+
+    d_priv, d_pub = "sha256:" + "4" * 64, "sha256:" + "e" * 64
+    priv_acq = _saved_early(
+        attempt_id=OTHER_AID, counts=d_priv, run_counts=d_priv, publication_permitted=None
+    )
+    pub_acq = _saved_early(
+        attempt_id=AID, counts=d_pub, run_counts=d_pub, publication_permitted=True
+    )
+    multi = script.attempt_row(
+        {
+            "attempt_id": "att_" + "9" * 16,
+            "device": "line",
+            "status": "failed",
+            "publication_permitted": True,
+            "counts_sha256": d_priv,
+        },
+        extra_digests={d_pub},
+    )
+    z_scrub = script.build(None, early_rows=[priv_acq, pub_acq, multi])
+    kept_m = next(r for r in z_scrub["early_rows"] if r.get("attempt_id") == "att_" + "9" * 16)
+    assert kept_m["counts_sha256"] == d_pub and "extra_counts_sha256" not in kept_m
+    assert d_priv not in json.dumps(z_scrub)
+
+
+def test_raw_linked_ids_direct_row_parity_and_malformed_claim_identity(tmp_path: Path) -> None:
+    # R18-2: raw attempts carrying linked_attempt_ids join collision checks identically to stubs.
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c = _hardware(opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    a = {"attempt_id": AID, "status": "collected", "publication_permitted": True}
+    x = "sha256:" + "4" * 64
+    folder = tmp_path / "r18_2"
+    _save(folder, c, "run.counts.json")
+    for dig in (x, "bad"):
+        other = {
+            "attempt_id": OTHER_AID,
+            "counts_sha256": dig,
+            "linked_attempt_ids": [AID],
+            "status": "collected",
+            "device": "line",
+        }
+        z_raw = script.build(folder, attempts=[a, other])
+        z_sav = script.build(folder, attempts=[a], early_rows=[script.attempt_row(other)])
+        assert (z_raw["summary"]["distinct_runs"], z_raw["summary"]["count_2_devices"]) == (0, 0)
+        assert (z_sav["summary"]["distinct_runs"], z_sav["summary"]["count_2_devices"]) == (0, 0)
+
+    # R18-3 & N1: direct row() matches build() on has_invalid_counts_claim and linked_counts_sha256,
+    # and an exact digest never overrides a conflicting unique submission ID.
+    result = _line_profile().compare(c)
+    for extra in ({"has_invalid_counts_claim": True}, {"linked_counts_sha256": [x]}):
+        for claim, want_perm, want_totals in (
+            (a, None, (0, 0)),
+            (dict(a, counts_sha256=c.sha256), True, (1, 0)),
+        ):
+            raw = dict(claim, **extra)
+            direct_r = script.row(c, result, scheduled_role="scheduled", attempt=raw)
+            built_z = script.build(folder, attempts=[raw])
+            assert direct_r.get("publication_permitted") is want_perm
+            assert direct_r["interval_eligible"] is False
+            assert script.summary_counts([direct_r])["count_2_devices"] == 0
+            assert (
+                built_z["summary"]["distinct_runs"],
+                built_z["summary"]["count_2_devices"],
+            ) == want_totals
+    foreign_exact = script.row(
+        c,
+        result,
+        scheduled_role="scheduled",
+        attempt=dict(
+            attempt_id=OTHER_AID,
+            counts_sha256=c.sha256,
+            status="collected",
+            publication_permitted=True,
+        ),
+    )
+    assert foreign_exact.get("publication_permitted") is None
+
+    # R18-17: persisted has_invalid_counts_claim=True blocks physical ID assignment just like a
+    # live malformed digest.
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    base_claim = _claim(s, counts_sha256=s["run_counts"], attempt_id=AID)
+    for extra, want_aid, want_runs in (
+        ({}, AID, 0),
+        ({"device": "other"}, None, 1),
+        ({"has_invalid_counts_claim": True}, None, 1),
+        ({"counts": "bad"}, None, 1),
+    ):
+        first = script.build(
+            None, early_rows=[s], attempts=[dict(base_claim, **extra)], include_unpermitted=True
+        )
+        (kept,) = first["early_rows"]
+        assert kept.get("attempt_id") == want_aid
+        later = script.build(
+            None, early_rows=[kept], attempts=[{"attempt_id": AID, "status": "failed"}]
+        )
+        assert later["summary"]["distinct_runs"] == want_runs
+
+
+def test_explicit_hardware_evidence_foreign_saved_claims_and_missing_stub_devices(
+    tmp_path: Path,
+) -> None:
+    site = _load_site_module()
+    # R18-4: explicit hardware evidence on a foreign direct claim hides a simulated measurement
+    # across all four live/saved and raw/stub combinations.
+    prof = _line_profile()
+    sim = simulate(prof, suite(prof), shots=400, seed=5, run_at=RUN_AT)
+    c_sim = _with_options(sim, scheduled_role="early", attempt_id=AID)
+    hw_b = _collected(c_sim, attempt_id=OTHER_AID, source="hardware", device_type="qpu")
+    f_sim = tmp_path / "r18_4"
+    _save(f_sim, c_sim, "run.counts.json")
+    (r_sim,) = script.build(f_sim)["rows"]
+    for folder_in, rows_in, raw_in in (
+        (f_sim, [], [hw_b]),
+        (f_sim, [script.attempt_row(hw_b)], []),
+        (None, [r_sim], [hw_b]),
+        (None, [r_sim, script.attempt_row(hw_b)], []),
+    ):
+        z = script.build(folder_in, early_rows=rows_in, attempts=raw_in)
+        assert c_sim.sha256 not in json.dumps(z)
+        assert "| `line` |" not in script.markdown(z, "R")
+
+    # Opus R18-1: all four forms of a foreign claim on a named original flag contradictory_attempt.
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c_hw = _hardware(opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    perm = _collected(c_hw, publication_permitted=True)
+    foreign = _collected(c_hw, attempt_id=OTHER_AID)
+    f_op = tmp_path / "opus_r18_1"
+    _save(f_op, c_hw, "run.counts.json")
+    (r_hw,) = script.build(f_op, include_unpermitted=True)["rows"]
+    converted = script.build(
+        f_op,
+        early_rows=[dict(r_hw, attempt_id=OTHER_AID)],
+        attempts=[perm],
+        include_unpermitted=True,
+    )["early_rows"]
+    for saved_in, raw_in in (
+        ([], [perm, foreign]),
+        ([script.attempt_row(foreign)], [perm]),
+        ([dict(r_hw, attempt_id=OTHER_AID)], [perm]),
+        (converted, [perm]),
+    ):
+        z_pub = script.build(f_op, early_rows=saved_in, attempts=raw_in)
+        z_priv = script.build(f_op, early_rows=saved_in, attempts=raw_in, include_unpermitted=True)
+        assert _stats(z_priv, "line") == (2, 1)
+        assert "contradictory_attempt" in z_pub["rows"][0]["ineligible_reasons"]
+        assert z_pub["summary"]["count_2_devices"] == 0
+        assert site.hardware_status(z_pub)["count2Devices"] == 0
+
+    # R18-16: stubs omitting device resolve their device from an unambiguous primary digest so
+    # live+raw, saved+raw, and saved+saved all give {'line': (2, 1, 2)}.
+    c_sp = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="spare"))
+    a_sp = _collected(c_sp, attempt_id=AID, publication_permitted=True)
+    b_sp = dict(a_sp, attempt_id=OTHER_AID)
+    del a_sp["device"], b_sp["device"]
+    f_sp = tmp_path / "r18_16"
+    _save(f_sp, c_sp, "run.counts.json")
+    (s_sp,) = script.build(f_sp)["rows"]
+    for folder_in, rows_in, raw_in in (
+        (f_sp, [], [a_sp, b_sp]),
+        (None, [s_sp], [a_sp, b_sp]),
+        (None, [s_sp, script.attempt_row(a_sp), script.attempt_row(b_sp)], []),
+    ):
+        z_sp = script.build(
+            folder_in, early_rows=rows_in, attempts=raw_in, include_unpermitted=True
+        )
+        got = {
+            k: (v["attempted"], v["acquired"], v["spare"])
+            for k, v in z_sp["summary"]["per_device"].items()
+        }
+        assert got == {"line": (2, 1, 2)}
+
+
+def test_direct_markdown_merges_cross_list_copies_and_rejects_invalid_markers() -> None:
+    site = _load_site_module()
+    # R18-5: direct markdown() reconciles physical evidence across rows and early_rows before
+    # public filtering and renders overlapping acquisitions once with early-list precedence.
+    r = _saved_early(scheduled_role="scheduled")
+    z_hw_sim = {
+        "rows": [dict(r, publication_permitted=None)],
+        "early_rows": [
+            dict(r, source="simulated", device_type="simulator", publication_permitted=None)
+        ],
+    }
+    md1 = script.markdown(z_hw_sim, "R")
+    assert "| `iqm_garnet` |" not in md1 and "p = 0.005" not in md1
+    assert script.summary_counts(z_hw_sim["rows"], z_hw_sim["early_rows"])["count_2_devices"] == 0
+    assert site.hardware_status(z_hw_sim)["count2Devices"] == 0
+
+    z_ac = {"rows": [r], "early_rows": [dict(r, evidence_class="C")]}
+    md2 = script.markdown(z_ac, "R")
+    assert "| `iqm_garnet` |" in md2 and "| qualified |" not in md2 and "p = 0.005" not in md2
+    assert script.summary_counts(z_ac["rows"], z_ac["early_rows"])["count_2_devices"] == 0
+    assert site.hardware_status(z_ac)["count2Devices"] == 0
+
+    # R18-14 & N6-A: invalid digests/markers are rejected in build() and withhold Count 2 in direct
+    # reports even when accompanied by a valid duplicate copy.
+    for extra in (
+        {"counts_sha256": "bad"},
+        {"linked_counts_sha256": ["bad"]},
+        {"extra_counts_sha256": ["bad"]},
+        {"has_invalid_counts_claim": 1},
+        {"source_unspecified": True},
+    ):
+        bad = dict(r, **extra)
+        with pytest.raises(NoiseVaultError):
+            script.build(None, early_rows=[bad])
+        for rows_in in ([bad], [r, bad], [bad, r]):
+            assert script.summary_counts(rows_in)["count_2_devices"] == 0
+            assert "| qualified |" not in script.markdown({"rows": rows_in}, "R")
+            assert site.hardware_status({"rows": rows_in})["count2Devices"] == 0
+
+
+def test_unnamed_claim_identity_named_plus_unnamed_reloads_and_legacy_stub_sorting(
+    tmp_path: Path,
+) -> None:
+    site = _load_site_module()
+
+    def _reload(z: dict[str, Any], name: str) -> list[dict[str, Any]]:
+        out_p = tmp_path / f"{name}.json"
+        out_p.write_bytes(script.write(z, out_p, "R")[out_p])
+        return script.load_early_rows(out_p)
+
+    # R18-6A: duplicate unnamed claims with different status casing merge into one failed claim.
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c_sp = _hardware(opts | {"scheduled_role": "spare", "publication_permitted": True})
+    f_sp = _collected(c_sp, status="failed", completion="failed", publication_permitted=True)
+    f_sp.pop("attempt_id", None)
+    copies = [f_sp, dict(f_sp, status="FAILED")]
+    f_dir = tmp_path / "r18_6a"
+    _save(f_dir, c_sp, "run.counts.json")
+    for raw_in, saved_in in (
+        ([f_sp], []),
+        (copies, []),
+        ([], list(map(script.attempt_row, copies))),
+    ):
+        z = script.build(f_dir, attempts=raw_in, early_rows=saved_in)
+        assert (z["summary"]["distinct_runs"], z["summary"]["per_device"]["line"]["permitted"]) == (
+            0,
+            0,
+        )
+        assert site.hardware_status(z)["weekly"] == 0
+
+    # R18-6B: raw legacy sha256 attempt_id matches its saved stub substitute ID.
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    a_leg = _claim(
+        s,
+        counts_sha256=s["run_counts"],
+        attempt_id="sha256:" + "4" * 64,
+        status="failed",
+        publication_permitted=True,
+    )
+    stub_leg = script.attempt_row(a_leg)
+    for rows_in, raw_in in (([s], [a_leg]), ([s, stub_leg], []), ([s, stub_leg], [a_leg])):
+        z_leg = script.build(None, early_rows=rows_in, attempts=raw_in, include_unpermitted=True)
+        assert _stats(z_leg, s["device"]) == (1, 0) and site.hardware_status(z_leg)["count1"] == []
+
+    # R18-6C & N3 amendment: unspecified + single explicit merges to (1, 0); unspecified + both
+    # complete and failed keeps both explicit claims separate at (2, 1) across 3 reloads.
+    a_un = _claim(s, counts_sha256=s["run_counts"], publication_permitted=True)
+    a_un.pop("status")
+    f_un = dict(a_un, status="failed")
+    ok_un = dict(a_un, status="collected")
+    z_c = script.build(None, early_rows=[s], attempts=[a_un, f_un], include_unpermitted=True)
+    for step in range(3):
+        assert _stats(z_c, s["device"]) == (1, 0) and site.hardware_status(z_c)["count1"] == []
+        z_c = script.build(
+            None, early_rows=_reload(z_c, f"r18_6c_{step}"), include_unpermitted=True
+        )
+    for idx, (er_in, raw_in) in enumerate(
+        (
+            ([s], [ok_un, f_un, a_un]),
+            (
+                [s, script.attempt_row(ok_un), script.attempt_row(f_un), script.attempt_row(a_un)],
+                [],
+            ),
+            ([s, script.attempt_row(ok_un), script.attempt_row(f_un)], [a_un]),
+            ([s, script.attempt_row(a_un)], [ok_un, f_un]),
+        )
+    ):
+        z_n3 = script.build(None, early_rows=er_in, attempts=raw_in, include_unpermitted=True)
+        for step in range(3):
+            assert _stats(z_n3, s["device"]) == (2, 1)
+            z_n3 = script.build(
+                None, early_rows=_reload(z_n3, f"n3_{idx}_{step}"), include_unpermitted=True
+            )
+
+    # R18-7 (N3-A): named acquisition + named stub + unnamed failure gives failed (2, 0) on Build 1
+    # and across repeated private reloads.
+    s_a = _saved_early(interval_eligible=False)
+    claim_a = _claim(s_a, counts_sha256=s_a["run_counts"], publication_permitted=True)
+    own_a = script.attempt_row(dict(claim_a, attempt_id=AID))
+    fail_u = script.attempt_row(dict(claim_a, status="failed"))
+    z_7 = script.build(None, early_rows=[s_a, own_a, fail_u], include_unpermitted=True)
+    for step in range(3):
+        assert len(z_7["early_rows"]) == 2 and _stats(z_7, s_a["device"]) == (2, 0)
+        acq_7 = next(r for r in z_7["early_rows"] if r.get("counts"))
+        assert acq_7["completion"] == "failed" and site.hardware_status(z_7)["count1"] == []
+        z_7 = script.build(None, early_rows=_reload(z_7, f"r18_7_{step}"), include_unpermitted=True)
+
+    # R18-15: legacy stubs lacking attempt_id or completion never raise TypeError and are
+    # order-independent and stable across private reloads.
+    stub_15 = script.attempt_row(claim_a)
+    for legacy_stub, expected_stats in (
+        (dict(stub_15, attempt_id=None), (3, 1)),
+        (dict(stub_15, completion=None), (1, 1)),
+    ):
+        z_15_a = script.build(
+            None, early_rows=[s_a, stub_15, legacy_stub], include_unpermitted=True
+        )
+        z_15_b = script.build(
+            None, early_rows=[s_a, legacy_stub, stub_15], include_unpermitted=True
+        )
+        assert z_15_a == z_15_b
+        assert _stats(z_15_a, s_a["device"]) == expected_stats
+        z_15_r = script.build(
+            None,
+            early_rows=_reload(z_15_a, f"r18_15_{expected_stats[0]}"),
+            include_unpermitted=True,
+        )
+        assert z_15_r == z_15_a
+
+
+def test_singular_reasons_no_counts_classification_and_per_copy_raw_merge_parity(
+    tmp_path: Path,
+) -> None:
+    site = _load_site_module()
+    # R18-9: singular ineligible_reason="no_counts" stays a stub in build(), summary, and site.
+    r = _saved_early(scheduled_role="scheduled")
+    for extra in ({"ineligible_reason": "no_counts"}, {"ineligible_reasons": ["no_counts"]}):
+        row_nc = dict(r, **extra)
+        st = site.hardware_status({"rows": [row_nc]})
+        assert (script.summary_counts([row_nc])["distinct_runs"], st["weekly"], st["count1"]) == (
+            0,
+            0,
+            [],
+        )
+        foreign_nc = dict(
+            row_nc, attempt_id=OTHER_AID, completion="failed", publication_permitted=None
+        )
+        z_nc = script.build(None, early_rows=[r, foreign_nc], include_unpermitted=True)
+        assert _stats(z_nc, r["device"]) == (2, 1)
+
+    # R18-10: literal saved JSON stub carrying singular ineligible_reason blocks Count 2 on Build 1
+    # as well as after private reload.
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c = _hardware(opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    a = _collected(c, publication_permitted=True)
+    stub = script.attempt_row(a)
+    reason = "missing_executed_mapping"
+    folder = tmp_path / "r18_10"
+    _save(folder, c, "run.counts.json")
+    for idx, u in enumerate(
+        (
+            dict(stub, ineligible_reason=reason),
+            dict(stub, ineligible_reasons=[*stub["ineligible_reasons"], reason]),
+        )
+    ):
+        z1 = script.build(folder, early_rows=[u], attempts=[a])
+        assert (z1["summary"]["distinct_runs"], z1["summary"]["count_2_devices"]) == (1, 0)
+        assert reason in z1["rows"][0]["ineligible_reasons"]
+        assert site.hardware_status(z1)["count2Devices"] == 0
+        out_p = tmp_path / f"r18_10_{idx}.json"
+        out_p.write_bytes(script.write(z1, out_p, "R")[out_p])
+        z2 = script.build(folder, early_rows=script.load_early_rows(out_p), attempts=[a])
+        assert (z2["summary"]["distinct_runs"], z2["summary"]["count_2_devices"]) == (1, 0)
+
+    # R18-11: explicit incomplete_run and unknown_cohort restrictions apply per copy before raw
+    # merge so raw, mixed, and saved combinations agree in every order.
+    s_e = _saved_early(interval_eligible=False)
+    base_11 = {"attempt_id": AID, "device": s_e["device"], "publication_permitted": True}
+    ok_11 = dict(base_11, status="collected", scheduled_role="early")
+    for rsn, want_comp, want_role in (
+        ("incomplete_run", "failed", "early"),
+        ("unknown_cohort", "complete", "unknown"),
+    ):
+        for rsn_field in ({"ineligible_reasons": [rsn]}, {"ineligible_reason": rsn}):
+            inc = dict(base_11, **rsn_field)
+            for rows_in, raw_in in (
+                ([s_e], [ok_11, inc]),
+                ([s_e], [inc, ok_11]),
+                ([s_e, script.attempt_row(inc)], [ok_11]),
+                ([s_e, script.attempt_row(ok_11)], [inc]),
+                ([s_e, script.attempt_row(inc), script.attempt_row(ok_11)], []),
+            ):
+                z_11 = script.build(None, early_rows=rows_in, attempts=raw_in)
+                (kept_11,) = z_11["early_rows"]
+                assert (kept_11["completion"], kept_11["scheduled_role"]) == (want_comp, want_role)
+                assert site.hardware_status(z_11)["count1"] == []
+
+
+def test_subset_lineage_checks_saved_device_type_root_programs_and_split_forbidden_keys(
+    tmp_path: Path,
+) -> None:
+    # R18-12 & N5: saved device_type="qpu" with source=None rejects simulated subsets, wrong
+    # root_programs for a selected circuit is rejected even without the original, while extra root
+    # circuits in root_programs are accepted when the original is absent.
+    c = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="early"))
+    n0 = c.circuits[0].name
+    x = "sha256:" + "4" * 64
+    f_orig = tmp_path / "r18_12_orig"
+    _save(f_orig, c, "run.counts.json")
+    (s,) = script.build(f_orig)["rows"]
+    f_sub = tmp_path / "r18_12_sub"
+    f_sub.mkdir()
+    for change, want_aid in (
+        ("valid", AID),
+        ("extra_root", AID),
+        ("source", None),
+        ("root_programs", None),
+        ("program_hashes", None),
+    ):
+        data = _with_options(c.select([n0]), attempt_id=AID).to_dict()
+        if change == "source":
+            data["source"] = "simulated"
+        elif change == "extra_root":
+            data["execution"]["options"]["lineage"]["root_programs"]["other_root_circuit"] = x
+        elif change in ("root_programs", "program_hashes"):
+            data["execution"]["options"]["lineage"][change][n0] = x
+        MeasuredCounts.model_validate(data).save(f_sub / "leaf.counts.json")
+        for row_in in (s, dict(s, source=None)):
+            z = script.build(f_sub, early_rows=[row_in], include_unpermitted=True)
+            assert z["early_rows"][0]["attempt_id"] == want_aid, (change, row_in["source"])
+
+    # R18-13 & N5: op="split" rejects selection-only fields (split_fraction, split_seed,
+    # split_counts_sha256, split_other_partition_sha256, split_parent_sha256, split_algorithm).
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c_sp = _hardware(opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    left = c_sp.split(0.4, seed=1)[0]
+    perm = {"attempt_id": AID, "status": "collected", "publication_permitted": True}
+    f_13 = tmp_path / "r18_13"
+    _save(f_13, c_sp, "run.counts.json")
+    for extra, want in (
+        ({}, (1, 1)),
+        ({"split_fraction": 0.8}, (0, 0)),
+        ({"split_seed": 2}, (0, 0)),
+        ({"split_counts_sha256": x}, (0, 0)),
+        ({"split_other_partition_sha256": x}, (0, 0)),
+        ({"split_parent_sha256": x}, (0, 0)),
+        ({"split_algorithm": "other"}, (0, 0)),
+        ({"selected_circuits": [n0]}, (0, 0)),
+    ):
+        data = left.to_dict()
+        data["execution"]["options"]["lineage"].update(extra)
+        MeasuredCounts.model_validate(data).save(f_13 / "half.counts.json")
+        z = script.build(f_13, attempts=[perm])
+        assert (z["summary"]["distinct_runs"], z["summary"]["count_2_devices"]) == want, extra

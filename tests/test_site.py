@@ -559,17 +559,56 @@ def test_site_rejects_duplicate_json_keys_and_matches_table_on_secondary_digests
     for extra in (
         {"counts_sha256": other_d},
         {"linked_counts_sha256": [other_d]},
+        {"extra_counts_sha256": [other_d]},
         {"counts": other_d},
         {"fit_on": "train", "counts": other_d},
         {"evidence_class": "invalid"},
         {"ineligible_reason": "unknown_cohort"},
         {"has_invalid_counts_claim": True},
+        {"counts_sha256": "bad"},
+        {"linked_counts_sha256": ["bad"]},
+        {"extra_counts_sha256": ["bad"]},
+        {"has_invalid_counts_claim": 1},
+        {"source_unspecified": True},
     ):
         row = dict(hw, **extra)
-        for n in (1, 2):
-            t_sum = TABLES.summary_counts([row] * n)
-            s_st = SITE.hardware_status({"rows": [row] * n, "early_rows": []})
-            assert t_sum["count_2_devices"] == s_st["count2Devices"] == 0, (extra, n)
-            assert "| qualified |" not in TABLES.markdown(
-                {"rows": [row] * n, "early_rows": []}, "T"
-            )
+        for rows_in in ([row], [row, row], [hw, row], [row, hw]):
+            t_sum = TABLES.summary_counts(rows_in)
+            s_st = SITE.hardware_status({"rows": rows_in, "early_rows": []})
+            assert t_sum["count_2_devices"] == s_st["count2Devices"] == 0, (extra, len(rows_in))
+            assert "| qualified |" not in TABLES.markdown({"rows": rows_in, "early_rows": []}, "T")
+
+    # R18-9: singular ineligible_reason="no_counts" is excluded from site hardware totals.
+    for extra in ({"ineligible_reason": "no_counts"}, {"ineligible_reasons": ["no_counts"]}):
+        no_cnt = dict(hw, **extra)
+        st_nc = SITE.hardware_status({"rows": [no_cnt], "early_rows": []})
+        assert (st_nc["weekly"], st_nc["count1"], st_nc["mismatch"]) == (0, [], None)
+
+    # R18-14: build_site.py CLI rejects malformed digests and invalid markers before writing HTML.
+    for idx, bad_extra in enumerate(
+        (
+            {"counts_sha256": "bad"},
+            {"linked_counts_sha256": ["bad"]},
+            {"extra_counts_sha256": ["bad"]},
+            {"has_invalid_counts_claim": 1},
+            {"source_unspecified": True},
+        )
+    ):
+        bad_path = tmp_path / f"bad_field_{idx}.json"
+        bad_out = tmp_path / f"bad_out_{idx}"
+        bad_path.write_text(json.dumps({"rows": [dict(hw, **bad_extra)]}), encoding="utf-8")
+        proc_bad = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "build_site.py"),
+                "--table",
+                str(bad_path),
+                "--out",
+                str(bad_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_bad.returncode == 1, bad_extra
+        assert not (bad_out / "index.html").exists(), bad_extra

@@ -2040,3 +2040,18 @@ def test_historical_ibm_exception_excludes_no_counts_stubs_and_honors_singular_r
     q_att = qualify_attempt({"device": "iqm_garnet", "ineligible_reason": "unknown_cohort"})
     assert "unknown_cohort" in q_att.ineligible_reasons
     assert q_att.completion == "failed"
+
+    # N1: run_groups and reconcile_publication also follow extra_counts_sha256 on stubs.
+    d_extra = "sha256:" + "9" * 64
+    stub_multi = {
+        "counts": None,
+        "run_counts": None,
+        "counts_sha256": "sha256:" + "1" * 64,
+        "extra_counts_sha256": [d_extra],
+        "ineligible_reasons": ["no_counts"],
+        "publication_permitted": False,
+    }
+    target_row = {"run_counts": d_extra, "publication_permitted": True}
+    assert run_groups([target_row, stub_multi]) == [0, 0]
+    (reconciled_target,) = reconcile_publication([target_row], [stub_multi])
+    assert reconciled_target["publication_permitted"] is False

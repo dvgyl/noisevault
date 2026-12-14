@@ -2762,3 +2762,37 @@ def test_anonymous_and_named_live_originals_keep_claim_identities_order_independ
         assert (
             len(acqs) == 1 and acqs[0]["attempt_id"] is None and acqs[0]["completion"] == "complete"
         )
+
+    # Opus R18-1 parity on Braket fixture: raw foreign claim, saved foreign stub, conflicting saved
+    # acquisition, and reloaded builder output all flag contradictory_attempt (Count 2 = 0).
+    site = _load_script("build_site")
+    own_id2 = "att_" + "2" * 16
+    foreign_id2 = "att_" + "3" * 16
+    c_named = _changed(live.counts, attempt_id=own_id2)
+    f_named = make_folder("opus_r18_1", c_named)
+    own_claim = dict(
+        live.attempt, attempt_id=own_id2, counts_sha256=c_named.sha256, publication_permitted=True
+    )
+    foreign_claim = dict(
+        live.attempt,
+        attempt_id=foreign_id2,
+        counts_sha256=c_named.sha256,
+        publication_permitted=True,
+    )
+    (base_live,) = table_script.build(f_named, include_unpermitted=True)["rows"]
+    converted_early = table_script.build(
+        f_named,
+        early_rows=[dict(base_live, attempt_id=foreign_id2)],
+        attempts=[own_claim],
+        include_unpermitted=True,
+    )["early_rows"]
+    for saved_in, raw_in in (
+        ([], [own_claim, foreign_claim]),
+        ([table_script.attempt_row(foreign_claim)], [own_claim]),
+        ([dict(base_live, attempt_id=foreign_id2)], [own_claim]),
+        (converted_early, [own_claim]),
+    ):
+        z_op = table_script.build(f_named, early_rows=saved_in, attempts=raw_in)
+        assert "contradictory_attempt" in z_op["rows"][0]["ineligible_reasons"]
+        assert z_op["summary"]["count_2_devices"] == 0
+        assert site.hardware_status(z_op)["count2Devices"] == 0

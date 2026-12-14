@@ -317,6 +317,85 @@ def _site_digest(value: Any) -> str | None:
     return f"sha256:{cleaned}"
 
 
+def _explicit_site_reasons(row: Mapping[str, Any]) -> set[str]:
+    """Every non-empty string reason recorded in ``ineligible_reasons`` or ``ineligible_reason``."""
+    found: set[str] = set()
+    raw = row.get("ineligible_reasons")
+    if isinstance(raw, list | tuple):
+        for item in raw:
+            if isinstance(item, str) and item:
+                found.add(item)
+    single = row.get("ineligible_reason")
+    if isinstance(single, str) and single:
+        found.add(single)
+    return found
+
+
+def _is_site_no_counts(row: Mapping[str, Any]) -> bool:
+    return "no_counts" in _explicit_site_reasons(row)
+
+
+def _site_row_validation_error(row: Mapping[str, Any]) -> str | None:
+    """Return an error description when ``row`` carries malformed digests or invalid markers."""
+    if not isinstance(row, Mapping):
+        return "table row must be a JSON object"
+    for key in ("counts", "run_counts"):
+        val = row.get(key)
+        if val is not None and (
+            not isinstance(val, str)
+            or not val.strip().lower().startswith("sha256:")
+            or len(val.strip()) <= 7
+        ):
+            return f"saved row field {key!r} is not a valid SHA-256 digest: {val!r}"
+    cs = row.get("counts_sha256")
+    if cs is not None and _site_digest(cs) is None:
+        return f"saved row field 'counts_sha256' is not a valid SHA-256 digest: {cs!r}"
+    for list_field in ("extra_counts_sha256", "linked_counts_sha256"):
+        raw_list = row.get(list_field)
+        if raw_list is not None:
+            if not isinstance(raw_list, list):
+                return f"saved row field {list_field!r} must be a list of SHA-256 digests"
+            for item in raw_list:
+                if not isinstance(item, str) or _site_digest(item) is None:
+                    return (
+                        f"saved row field {list_field!r} holds an invalid SHA-256 digest: {item!r}"
+                    )
+    linked_ids = row.get("linked_attempt_ids")
+    if linked_ids is not None and (
+        not isinstance(linked_ids, list) or not all(isinstance(x, str) for x in linked_ids)
+    ):
+        return "saved row field 'linked_attempt_ids' must be a list of strings"
+    for marker in (
+        "status_unspecified",
+        "scheduled_role_unspecified",
+        "source_unspecified",
+        "has_invalid_counts_claim",
+    ):
+        val = row.get(marker)
+        if val is not None and not isinstance(val, bool):
+            return f"saved row field {marker!r} must be a boolean, not {type(val).__name__}"
+    is_acq = (not _is_site_no_counts(row)) and (
+        row.get("run_counts") is not None or row.get("counts") is not None
+    )
+    if row.get("status_unspecified") is True and (is_acq or row.get("completion") != "failed"):
+        return "saved row field 'status_unspecified' may be true only on a failed no_counts stub"
+    if row.get("scheduled_role_unspecified") is True and (
+        is_acq or row.get("scheduled_role") != "unknown"
+    ):
+        return (
+            "saved row field 'scheduled_role_unspecified' may be true only on an unknown-role"
+            " no_counts stub"
+        )
+    if row.get("source_unspecified") is True and (
+        is_acq or row.get("source") != "hardware" or row.get("device_type") != "qpu"
+    ):
+        return (
+            "saved row field 'source_unspecified' may be true only on an unspecified-source"
+            " hardware no_counts stub"
+        )
+    return None
+
+
 def _has_conflicting_secondary_digest(copies: Sequence[Mapping[str, Any]]) -> bool:
     """True when any acquisition copy carries a secondary digest outside its own primary digest
     (and the two historical ``fit_on == 'train'`` pairs)."""
@@ -339,12 +418,13 @@ def _has_conflicting_secondary_digest(copies: Sequence[Mapping[str, Any]]) -> bo
         cs = _site_digest(c.get("counts_sha256"))
         if cs is not None and cs not in allowed:
             return True
-        linked = c.get("linked_counts_sha256")
-        if isinstance(linked, list | tuple):
-            for item in linked:
-                ld = _site_digest(item)
-                if ld is not None and ld not in allowed:
-                    return True
+        for list_field in ("extra_counts_sha256", "linked_counts_sha256"):
+            linked = c.get(list_field)
+            if isinstance(linked, list | tuple):
+                for item in linked:
+                    ld = _site_digest(item)
+                    if ld is not None and ld not in allowed:
+                        return True
     return False
 
 
@@ -363,15 +443,11 @@ def _merge_site_copies(copies: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         chosen.pop("publication_permitted", None)
     reasons: set[str] = set()
     for c in copies:
-        raw_reasons = c.get("ineligible_reasons")
-        if isinstance(raw_reasons, list | tuple):
-            for reason in raw_reasons:
-                if isinstance(reason, str) and reason:
-                    reasons.add(reason)
-        single_reason = c.get("ineligible_reason")
-        if isinstance(single_reason, str) and single_reason:
-            reasons.add(single_reason)
-    if any(c.get("has_invalid_counts_claim") is True for c in copies):
+        reasons.update(_explicit_site_reasons(c))
+    if any(
+        c.get("has_invalid_counts_claim") is True or _site_row_validation_error(c) is not None
+        for c in copies
+    ):
         reasons.add("contradictory_attempt")
     intra_bad = [c for c in copies if _has_contradictory_source_type(c)]
     has_hw = any(c.get("source") == "hardware" or c.get("device_type") == "qpu" for c in copies)
@@ -487,8 +563,7 @@ def _hardware(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     """
     grouped: dict[str, list[Mapping[str, Any]]] = {}
     for r in rows:
-        reasons = r.get("ineligible_reasons")
-        if isinstance(reasons, list | tuple) and "no_counts" in reasons:
+        if _is_site_no_counts(r):
             continue
         digest = r["run_counts"] if r.get("run_counts") is not None else r.get("counts")
         if _is_hardware_row(r) and isinstance(digest, str) and digest.strip():
@@ -556,8 +631,7 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     in_early: set[str] = set()
     for is_early, bucket in ((False, rec_rows), (True, rec_early)):
         for r in bucket:
-            reasons = r.get("ineligible_reasons")
-            if isinstance(reasons, list | tuple) and "no_counts" in reasons:
+            if _is_site_no_counts(r):
                 continue
             digest = r["run_counts"] if r.get("run_counts") is not None else r.get("counts")
             if isinstance(digest, str) and digest.strip():
@@ -716,9 +790,23 @@ def _unique_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _read_table_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_keys)
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_keys)
     except (OSError, ValueError) as exc:
         raise SystemExit(f"error: could not read table JSON from {path} ({exc})") from None
+    if not isinstance(data, Mapping):
+        raise SystemExit(f"error: could not read table JSON from {path} (expected a JSON object)")
+    for bucket in ("rows", "early_rows"):
+        items = data.get(bucket)
+        if items is None:
+            continue
+        if not isinstance(items, list):
+            raise SystemExit(
+                f"error: could not read table JSON from {path} ({bucket!r} must be a list)"
+            )
+        for item in items:
+            if (err := _site_row_validation_error(item)) is not None:
+                raise SystemExit(f"error: could not read table JSON from {path} ({err})")
+    return data
 
 
 def main() -> None:
