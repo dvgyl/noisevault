@@ -30,7 +30,7 @@ import noisevault as nv  # noqa: E402
 from noisevault.profile import gate_stats, qubit_medians  # noqa: E402
 from noisevault.qualification import (  # noqa: E402
     publication_permitted,
-    reconcile_publication,
+    reconcile_publication_rows,
     validate_saved_row_fields,
 )
 
@@ -359,8 +359,13 @@ def _site_direct_digest_keys(row: Mapping[str, Any]) -> set[str]:
 
 def _has_site_explicit_hardware(row: Mapping[str, Any]) -> bool:
     """True when ``row`` carries explicit hardware evidence (ignoring ``source_unspecified`` only
-    on a valid ``no_counts`` stub, never on an acquisition)."""
-    if row.get("source_unspecified") is True and _is_site_no_counts(row):
+    on a valid default hardware ``no_counts`` stub, never on an acquisition or malformed stub)."""
+    if (
+        row.get("source_unspecified") is True
+        and _is_site_no_counts(row)
+        and row.get("source") == "hardware"
+        and row.get("device_type") == "qpu"
+    ):
         return False
     return row.get("source") == "hardware" or row.get("device_type") == "qpu"
 
@@ -592,9 +597,9 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     Duplicate copies of a digest across both lists merge conservatively, with ``early_rows``
     taking precedence over ``rows`` as in the realism table builder.
     """
-    given = list(table.get("rows", ()))
-    given_early = list(table.get("early_rows", ()))
-    joined = reconcile_publication([*given, *given_early])
+    given = list(table.get("rows") or ())
+    given_early = list(table.get("early_rows") or ())
+    joined = reconcile_publication_rows([*given, *given_early])
     rec_rows = joined[: len(given)]
     rec_early = joined[len(given) :]
 
@@ -773,9 +778,9 @@ def _read_table_json(path: Path) -> Any:
     if not isinstance(data, Mapping):
         raise SystemExit(f"error: could not read table JSON from {path} (expected a JSON object)")
     for bucket in ("rows", "early_rows"):
-        items = data.get(bucket)
-        if items is None:
+        if bucket not in data:
             continue
+        items = data[bucket]
         if not isinstance(items, list):
             raise SystemExit(
                 f"error: could not read table JSON from {path} ({bucket!r} must be a list)"

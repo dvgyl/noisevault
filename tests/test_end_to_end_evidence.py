@@ -2533,8 +2533,10 @@ def test_source_level_permission_collisions_saved_id_retention_and_site_renderin
     MeasuredCounts.model_validate(bad_child_d).save(d_split_bad_other / "child.counts.json")
     assert _summary(table_script.build(d_split_bad_other, attempts=[id_only])) == (0, 0)
 
-    # R15-2 (B1): a saved no_counts stub claiming another digest blocks ID-only permission while
-    # preserving an exact-digest permission.
+    # R15-2 (B1) & Q3-A: a saved no_counts stub claiming another digest blocks ID-only permission
+    # while an exact-digest permission still publishes (Count 1 = 1); when the same submission ID
+    # claims two digests it flags contradictory_attempt (Count 2 = 0, matching raw input), whereas
+    # a foreign submission linking A preserves Count 2 = 1 for A's exact-digest permission.
     c_no_id = _changed(c, attempt_id=_DROP)
     other_r15 = c_no_id.model_copy(update={"run_at": c.run_at + timedelta(hours=2)})
     stub_other = dict(
@@ -2547,7 +2549,23 @@ def test_source_level_permission_collisions_saved_id_retention_and_site_renderin
         0,
         0,
     )
-    assert _summary(table_script.build(folder, attempts=[a], early_rows=[stub_other])) == (1, 1)
+    assert _summary(table_script.build(folder, attempts=[a], early_rows=[stub_other])) == (1, 0)
+    stub_other_foreign = table_script.attempt_row(
+        {
+            "attempt_id": "att_" + "e" * 16,
+            "counts_sha256": other_r15.sha256,
+            "status": "collected",
+            "device": "iqm_garnet",
+            "linked_attempt_ids": [a["attempt_id"]],
+        }
+    )
+    assert _summary(
+        table_script.build(folder, attempts=[id_only], early_rows=[stub_other_foreign])
+    ) == (0, 0)
+    assert _summary(table_script.build(folder, attempts=[a], early_rows=[stub_other_foreign])) == (
+        1,
+        1,
+    )
 
     # R15-3 (B2): a nested selection walks all loaded ancestors so an intermediate selection whose
     # parent names another run blocks ID-only permission for both raw claims and direct IDs.
@@ -2798,17 +2816,28 @@ def test_anonymous_and_named_live_originals_keep_claim_identities_order_independ
         assert site.hardware_status(z_op)["count2Devices"] == 0
 
     # R19-5 & N3-A parity on Braket fixture: named live run + own claim + unnamed claim give the
-    # same contradictory (2, 1) and Count 2 = 0 across raw, saved, and mixed forms and reloads.
+    # same contradictory (2, 1) and Count 2 = 0 across raw, saved, mixed forms, and private reloads.
     unnamed_claim = {k: v for k, v in own_claim.items() if k != "attempt_id"}
-    for saved_in, raw_in in (
-        ([], [own_claim, unnamed_claim]),
-        ([table_script.attempt_row(unnamed_claim)], [own_claim]),
-        ([table_script.attempt_row(own_claim)], [unnamed_claim]),
+    for idx, (saved_in, raw_in) in enumerate(
+        (
+            ([], [own_claim, unnamed_claim]),
+            ([table_script.attempt_row(unnamed_claim)], [own_claim]),
+            ([table_script.attempt_row(own_claim)], [unnamed_claim]),
+        )
     ):
         z_mix = table_script.build(f_named, early_rows=saved_in, attempts=raw_in)
-        live_row = next(r for r in z_mix["rows"] if r.get("counts"))
-        assert "contradictory_attempt" in live_row["ineligible_reasons"]
-        assert z_mix["summary"]["count_2_devices"] == 0
-        assert site.hardware_status(z_mix)["count2Devices"] == 0
-        per = z_mix["summary"]["per_device"][live_row["device"]]
-        assert (per["attempted"], per["acquired"]) == (2, 1)
+        z_priv = table_script.build(
+            f_named, early_rows=saved_in, attempts=raw_in, include_unpermitted=True
+        )
+        p_rel = tmp_path / f"r19_5_reload_{idx}.json"
+        p_rel.write_bytes(table_script.write(z_priv, p_rel, "T")[p_rel])
+        z_rel = table_script.build(
+            f_named, early_rows=table_script.load_early_rows(p_rel), attempts=raw_in
+        )
+        for z_check in (z_mix, z_rel):
+            live_row = next(r for r in z_check["rows"] if r.get("counts"))
+            assert "contradictory_attempt" in live_row["ineligible_reasons"]
+            assert z_check["summary"]["count_2_devices"] == 0
+            assert site.hardware_status(z_check)["count2Devices"] == 0
+            per = z_check["summary"]["per_device"][live_row["device"]]
+            assert (per["attempted"], per["acquired"]) == (2, 1)

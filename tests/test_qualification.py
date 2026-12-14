@@ -2082,6 +2082,9 @@ def test_historical_ibm_exception_excludes_no_counts_stubs_and_honors_singular_r
         {"p_value": True},
         {"shots": False},
         {"gates": []},
+        {"gates": {"not_identified": [], "factor": True}},
+        {"gates": {"not_identified": "   "}},
+        {"gates": {"not_identified": "unknown", "factor": 1.0, "low": 3.0, "high": 2.0}},
         {"tvd_profile": float("nan")},
         {"simulated_with": {"gates": True, "readout": 1.0}},
         {"ineligible_reasons": "no_counts"},
@@ -2089,6 +2092,39 @@ def test_historical_ibm_exception_excludes_no_counts_stubs_and_honors_singular_r
         {"counts": "sha256:" + "z" * 64},
         {"reconciled_attempt_ids": ["not_unique"]},
         {"reconciled_attempt_ids": [aid_b]},
+        {"reconciled_attempt_ids": [aid_a, aid_a]},
     ):
         assert validate_saved_row_fields(valid_row | bad_fields, strict_primary=False) is not None
         assert validate_saved_row_fields(valid_row | bad_fields, strict_primary=True) is not None
+
+    # Q1 (R20-1 / Opus F-1): reconcile_publication_rows transitively closes denials across
+    # empty-direct-digest unnamed stub copies linked by digest or unique attempt ID.
+    from noisevault.qualification import reconcile_publication_rows, row_restriction_groups
+
+    sub_id = "sha256:" + "7" * 64
+    deny_stub = {
+        "attempt_id": sub_id,
+        "device": "aux",
+        "completion": "complete",
+        "ineligible_reasons": ["no_counts"],
+        "publication_permitted": False,
+    }
+    for link_field, link_val, acq in (
+        ("linked_counts_sha256", [d_main], {"run_counts": d_main, "publication_permitted": True}),
+        (
+            "linked_attempt_ids",
+            [aid_a],
+            {"run_counts": d_main, "attempt_id": aid_a, "publication_permitted": True},
+        ),
+    ):
+        link_stub = {
+            "attempt_id": sub_id,
+            "device": "aux",
+            "completion": "failed",
+            "ineligible_reasons": ["no_counts"],
+            link_field: link_val,
+        }
+        for pair in ([deny_stub, link_stub], [link_stub, deny_stub]):
+            assert len(set(row_restriction_groups([acq, *pair]))) == 1
+            rec = reconcile_publication_rows([acq, *pair])
+            assert rec[0]["publication_permitted"] is False

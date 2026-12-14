@@ -669,3 +669,99 @@ def test_site_rejects_duplicate_json_keys_and_matches_table_on_secondary_digests
         assert s_sum["count_2_devices"] == s_site["count2Devices"]
         assert s_sum["count_1_vendor_names"] == s_site["count1"]
     assert "| qualified |" not in TABLES.markdown({"rows": [hw], "early_rows": [hw]}, "R")
+
+    # R20-1 / Opus N-1: direct hardware_status closes denials across split unnamed stub copies.
+    aid_s = "att_" + "a" * 16
+    deny_u = TABLES.attempt_row(
+        {"device": "aux", "status": "collected", "publication_permitted": False}
+    )
+    for link_field, link_val, target in (
+        ("linked_counts_sha256", [hw["run_counts"]], dict(hw, attempt_id=None)),
+        ("linked_attempt_ids", [aid_s], dict(hw, attempt_id=aid_s)),
+    ):
+        link_u = TABLES.attempt_row({"device": "aux", "status": "failed", link_field: link_val})
+        for pair in ([deny_u, link_u], [link_u, deny_u]):
+            st_u = SITE.hardware_status({"early_rows": [target, *pair]})
+            assert st_u["early"] == 0 and st_u["count1"] == []
+
+    # R20-7: malformed source_unspecified stubs still upgrade unpermitted simulated rows in site.
+    base_unspec = TABLES.attempt_row(
+        {
+            "attempt_id": "att_" + "8" * 16,
+            "counts_sha256": hw["run_counts"],
+            "status": "collected",
+            "device": hw["device"],
+        }
+    )
+    for bad_unspec in (
+        dict(base_unspec, device_type=None),
+        dict(base_unspec, device_type="simulator"),
+    ):
+        st_bad_u = SITE.hardware_status({"rows": [sim_unperm], "early_rows": [bad_unspec]})
+        assert st_bad_u["count1"] == []
+
+    # R20-16, R20-21: site CLI refuses mixed not_identified factors and duplicate reconciled IDs.
+    for idx, extra in enumerate(
+        (
+            {"gates": {"not_identified": [], "factor": True}},
+            {"gates": {"not_identified": "unknown", "factor": 1, "low": 3, "high": 2}},
+            {
+                "linked_attempt_ids": [aid_s],
+                "reconciled_attempt_ids": [aid_s, aid_s],
+            },
+        )
+    ):
+        bad_row = dict(hw, **extra)
+        bad_p = tmp_path / f"bad_r20_{idx}.json"
+        bad_out = tmp_path / f"bad_r20_out_{idx}"
+        bad_p.write_text(json.dumps({"rows": [bad_row]}), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "build_site.py"),
+                "--table",
+                str(bad_p),
+                "--out",
+                str(bad_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1 and not (bad_out / "index.html").exists()
+
+    # R20-17: explicit JSON null for rows or early_rows fails cleanly without a traceback.
+    for bucket in ("rows", "early_rows"):
+        null_p = tmp_path / f"null_{bucket}.json"
+        null_out = tmp_path / f"null_{bucket}_out"
+        null_p.write_text(json.dumps({bucket: None}), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "build_site.py"),
+                "--table",
+                str(null_p),
+                "--out",
+                str(null_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert "Traceback" not in proc.stderr
+        assert f"'{bucket}' must be a list" in proc.stderr
+    assert SITE.hardware_status({"rows": None, "early_rows": None})["weekly"] == 0
+
+    # R20-19 (Q5-A): partial legacy held_out rows validate in both site reader and table builder.
+    for held in (
+        {"log_gain": 0.1},
+        {"mean_tvd_profile": 0.1},
+        {"mean_tvd_profile": None, "mean_tvd_fitted": None},
+    ):
+        part_row = dict(hw, held_out=held)
+        part_p = tmp_path / "partial_held.json"
+        part_p.write_text(json.dumps({"rows": [part_row], "early_rows": []}), encoding="utf-8")
+        loaded_part = SITE._read_table_json(part_p)
+        assert SITE.hardware_status(loaded_part)["count2Devices"] == 1
+        assert "TVD unavailable (not recorded)" in TABLES.markdown(loaded_part, "R")

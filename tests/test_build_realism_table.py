@@ -3384,10 +3384,11 @@ def test_raw_copy_restriction_links_and_malformed_claims_survive_private_reload(
             z = script.build(folder, early_rows=rows_in, attempts=atts_in)
             assert (z["summary"]["distinct_runs"], z["summary"]["count_2_devices"]) == (0, 0)
         z_exact = script.build(folder, early_rows=first["early_rows"], attempts=[perm_exact])
-        want_c2 = 0 if digest == "bad" else 1
+        # Q3-A: both a conflicting same-ID digest and a malformed claim flag contradictory_attempt
+        # on exact-digest publication (Count 1 = 1, Count 2 = 0, matching all-raw input).
         assert (z_exact["summary"]["distinct_runs"], z_exact["summary"]["count_2_devices"]) == (
             1,
-            want_c2,
+            0,
         )
     priv_live = script.build(
         folder, attempts=[dict(att, counts_sha256="bad")], include_unpermitted=True
@@ -3769,7 +3770,7 @@ def test_replacement_stub_preserves_secondary_denials_and_multi_direct_claims_ig
         assert stub_p.get("linked_counts_sha256") is None
         for rows_in, claims_in in (([s], raw), ([s, stub_p], [])):
             z = script.build(None, early_rows=rows_in, attempts=claims_in)
-            assert _stats(z, s["device"]) == (1, 0)
+            assert _stats(z, s["device"]) == (2, 0)
             assert site.hardware_status(z)["count1"] == []
 
     d_priv, d_pub = "sha256:" + "4" * 64, "sha256:" + "e" * 64
@@ -4451,15 +4452,28 @@ def test_r19_claim_merging_n3a_mixed_legacy_reasons_and_reconciled_ids(tmp_path:
     fail_a = dict(ok_a, counts_sha256=e_hex, status="failed")
     stubs_9 = list(map(script.attempt_row, [ok_a, fail_a]))
     merged_9 = _reload(script.build(None, early_rows=stubs_9, include_unpermitted=True), "r19_9")
-    for sav_in, raw_in in (
-        ([], [ok_a, fail_a]),
-        (stubs_9, []),
-        (merged_9, []),
-        ([stubs_9[0]], [fail_a]),
-        ([stubs_9[1]], [ok_a]),
+    for idx, (sav_in, raw_in) in enumerate(
+        (
+            ([], [ok_a, fail_a]),
+            (stubs_9, []),
+            (merged_9, []),
+            ([stubs_9[0]], [fail_a]),
+            ([stubs_9[1]], [ok_a]),
+        )
     ):
         z9 = script.build(None, early_rows=[s, *sav_in], attempts=raw_in)
-        assert _stats(z9, s["device"]) == (1, 0) and site.hardware_status(z9)["count1"] == []
+        assert _stats(z9, s["device"]) == (2, 0) and site.hardware_status(z9)["count1"] == []
+        z9_priv = script.build(
+            None, early_rows=[s, *sav_in], attempts=raw_in, include_unpermitted=True
+        )
+        z9_rel = script.build(
+            None,
+            early_rows=_reload(z9_priv, f"r19_9_rel_{idx}"),
+            attempts=raw_in,
+            include_unpermitted=True,
+        )
+        assert _stats(z9_rel, s["device"]) == (2, 0)
+        assert site.hardware_status(z9_rel)["count1"] == []
 
     # R19-11: legacy stubs missing completion or scheduled_role still apply explicit reasons.
     for reason, missing, want_comp, want_role in (
@@ -4684,3 +4698,385 @@ def test_r19_direct_markdown_hardware_reconciliation_and_stub_device_resolution(
     )
     md = script.markdown({"rows": [sched], "early_rows": [no_dev_stub]}, "R")
     assert "| `unknown` |" not in md and no_dev_stub["device"] == "unknown"
+
+
+def test_r20_transitive_denials_collisions_placeholders_and_source_parity(tmp_path: Path) -> None:
+    """R20-1 (Opus F-1 / N-1), R20-2, R20-3, R20-4, R20-5, R20-6, R20-7, R20-16, R20-18, R20-19."""
+    site = _load_site_module()
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    d = s["run_counts"]
+    x = "sha256:" + "4" * 64
+    a_base = _claim(s, counts_sha256=d, publication_permitted=True)
+
+    def _reload(z: dict[str, Any], name: str) -> list[dict[str, Any]]:
+        p = tmp_path / f"{name}.json"
+        p.write_bytes(script.write(z, p, "R")[p])
+        return script.load_early_rows(p)
+
+    # R20-1 / Opus F-1 / Opus N-1: split unnamed denial + link hides run across first public build,
+    # private reload, reversed orders, all storage splits, different completions, and direct views.
+    deny_u = {"device": "aux", "status": "collected", "publication_permitted": False}
+    for field, val, target in (
+        ("linked_counts_sha256", d, s),
+        ("linked_attempt_ids", AID, dict(s, attempt_id=AID)),
+    ):
+        link_u = {"device": "aux", "status": "failed", field: [val]}
+        for idx, (sav_c, raw_c) in enumerate(
+            (
+                ([deny_u, link_u], []),
+                ([link_u, deny_u], []),
+                ([deny_u], [link_u]),
+                ([link_u], [deny_u]),
+                ([], [deny_u, link_u]),
+            )
+        ):
+            stubs = list(map(script.attempt_row, sav_c))
+            pub = script.build(None, early_rows=[target, *stubs], attempts=raw_c)
+            assert d not in json.dumps(pub)
+            assert "iqm_garnet" not in script.markdown(pub, "R")
+            assert site.hardware_status(pub)["early"] == 0
+            priv = script.build(
+                None, early_rows=[target, *stubs], attempts=raw_c, include_unpermitted=True
+            )
+            pub_rel = script.build(
+                None, early_rows=_reload(priv, f"r20_1_{field}_{idx}"), attempts=raw_c
+            )
+            assert d not in json.dumps(pub_rel)
+            assert site.hardware_status(pub_rel)["early"] == 0
+            if not raw_c:
+                direct = [target, *stubs]
+                assert "p = 0.005" not in script.markdown({"early_rows": direct}, "R")
+                assert script.summary_counts([], direct)["count_1_vendor_names"] == []
+                assert site.hardware_status({"early_rows": direct})["early"] == 0
+
+    # R20-2 & R20-3: unnamed component aggregation and loaded original digests in linked ID checks.
+    opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c_a = _hardware(opts | {"scheduled_role": "scheduled", "attempt_id": AID})
+    c_b = _hardware(opts | {"scheduled_role": "scheduled", "attempt_id": OTHER_AID}, seed=8)
+    perm_id = {"attempt_id": AID, "status": "collected", "publication_permitted": True}
+    perm_exact = dict(perm_id, counts_sha256=c_a.sha256)
+    f_r20_2 = tmp_path / "r20_2"
+    _save(f_r20_2, c_a, "a.counts.json")
+    u_link = {"device": "aux", "status": "collected", "linked_attempt_ids": [AID]}
+    u_other = {"device": "aux", "status": "collected", "linked_counts_sha256": [x]}
+    for idx, copies in enumerate(([u_link | u_other], [u_link, u_other], [u_other, u_link])):
+        stubs = list(map(script.attempt_row, copies))
+        z_raw = script.build(f_r20_2, attempts=[perm_id, *copies])
+        z_sav = script.build(f_r20_2, attempts=[perm_id], early_rows=stubs)
+        z_priv = script.build(
+            f_r20_2, attempts=[perm_id], early_rows=stubs, include_unpermitted=True
+        )
+        z_rel = script.build(
+            f_r20_2, attempts=[perm_id], early_rows=_reload(z_priv, f"r20_2_{idx}")
+        )
+        for z_chk in (z_raw, z_sav, z_rel):
+            assert (z_chk["summary"]["distinct_runs"], z_chk["summary"]["count_2_devices"]) == (
+                0,
+                0,
+            )
+            assert c_a.sha256 not in json.dumps(z_chk)
+        z_ex = script.build(f_r20_2, attempts=[perm_exact], early_rows=stubs)
+        assert (z_ex["summary"]["distinct_runs"], z_ex["summary"]["count_2_devices"]) == (1, 1)
+
+    f_r20_3 = tmp_path / "r20_3"
+    _save(f_r20_3, c_a, "a.counts.json")
+    _save(f_r20_3, c_b, "b.counts.json")
+    b_links_a = {
+        "attempt_id": OTHER_AID,
+        "status": "collected",
+        "device": "line",
+        "linked_attempt_ids": [AID],
+    }
+    for claim in (b_links_a, dict(b_links_a, counts_sha256=c_b.sha256)):
+        for raw_in, sav_in in (
+            ([perm_id, claim], []),
+            ([perm_id], [script.attempt_row(claim)]),
+        ):
+            z_3 = script.build(f_r20_3, attempts=raw_in, early_rows=sav_in)
+            assert (z_3["summary"]["distinct_runs"], z_3["summary"]["count_2_devices"]) == (0, 0)
+        z_3_ex = script.build(f_r20_3, attempts=[perm_exact, claim])
+        assert (z_3_ex["summary"]["distinct_runs"], z_3_ex["summary"]["count_2_devices"]) == (1, 1)
+
+    # R20-4 & R20-5: explicit raw completions never inherit placeholder positive permission or
+    # extra direct claims (and preserve their own explicit permissions across placeholder orders).
+    ok_neut = dict(a_base, publication_permitted=None)
+    fail_neut = dict(ok_neut, status="failed")
+    u_perm = {k: v for k, v in a_base.items() if k != "status"}
+    u_neut = dict(u_perm, publication_permitted=None)
+    for copies in ([u_perm], [u_neut, u_perm], [u_perm, u_neut]):
+        z4 = script.build(
+            None, attempts=[ok_neut, fail_neut], early_rows=list(map(script.attempt_row, copies))
+        )
+        assert z4.get("early_rows", []) == [] and z4["rows"] == []
+    ok_perm = dict(a_base, publication_permitted=True)
+    fail_perm = dict(ok_perm, status="failed")
+    for copies in ([u_neut], [u_neut, u_perm], [u_perm, u_neut]):
+        z4_inv = script.build(
+            None, attempts=[ok_perm, fail_perm], early_rows=list(map(script.attempt_row, copies))
+        )
+        got4 = sorted(
+            (r["completion"], r.get("publication_permitted")) for r in z4_inv.get("early_rows", [])
+        )
+        assert got4 == [("complete", True), ("failed", True)]
+
+    other_acq = dict(s, counts=x, run_counts=x)
+    u_extra = {k: v for k, v in dict(a_base, extra_counts_sha256=[x]).items() if k != "status"}
+    for idx, (sav_c, raw_c) in enumerate(
+        (([a_base, fail_perm, u_extra], []), ([a_base, u_extra], [fail_perm]))
+    ):
+        z5_1 = script.build(
+            None,
+            early_rows=list(map(script.attempt_row, sav_c)),
+            attempts=raw_c,
+            include_unpermitted=True,
+        )
+        re5_1 = _reload(z5_1, f"r20_5_a_{idx}")
+        z5_2 = script.build(None, early_rows=re5_1, include_unpermitted=True)
+        re5_2 = _reload(z5_2, f"r20_5_b_{idx}")
+        stub_f = next(r for r in re5_2 if r["completion"] == "failed")
+        assert x not in script._all_counts_claims(stub_f)[0]
+        assert x in stub_f.get("linked_counts_sha256", [])
+        later5 = script.build(None, early_rows=[*re5_2, other_acq])
+        assert _stats(later5, s["device"]) == (3, 1)
+        assert site.hardware_status(later5)["count1"] == ["iqm"]
+
+    # R20-6 & R20-7: direct hardware evidence collected pre-merge; malformed source_unspecified and
+    # contradictory source/type acquisitions stay hidden in direct Markdown too.
+    sim = dict(s, source="simulated", device_type="simulator", publication_permitted=None)
+    hw_other = dict(s, run_counts=x, counts=x, publication_permitted=None)
+    for change, expect_pub in (
+        ({"counts_sha256": d}, False),
+        ({"extra_counts_sha256": [d]}, False),
+        ({"counts": d}, False),
+        ({"linked_counts_sha256": [d]}, True),
+    ):
+        rows6 = [sim, hw_other | change]
+        pub6 = script.build(None, early_rows=rows6)
+        assert (d in json.dumps(pub6)) is expect_pub
+        assert ("p = 0.005" in script.markdown(pub6, "R")) is expect_pub
+        assert ("p = 0.005" in script.markdown({"early_rows": rows6}, "R")) is expect_pub
+
+    stub_unspec = script.attempt_row(dict(a_base, attempt_id=OTHER_AID))
+    for other7, expect_ok in (
+        (stub_unspec, True),
+        (dict(stub_unspec, device_type=None), False),
+        (dict(stub_unspec, device_type="simulator"), False),
+    ):
+        rows7 = [sim, other7]
+        if expect_ok:
+            script.build(None, early_rows=rows7)
+        else:
+            with pytest.raises(NoiseVaultError):
+                script.build(None, early_rows=rows7)
+        assert ("p = 0.005" in script.markdown({"rows": rows7}, "R")) is expect_ok
+    for bad7 in (dict(s, device_type="simulator"), dict(s, source="simulated")):
+        assert site.hardware_status({"rows": [bad7]})["weekly"] == 0
+        assert "p = 0.005" not in script.markdown({"rows": [bad7]}, "R")
+
+    # R20-16, R20-18, R20-19: mixed not_identified rejected, blank stub devices resolve, partial
+    # held_out renders unavailable TVD cleanly across CLI and direct Markdown.
+    sched = _saved_early(scheduled_role="scheduled")
+    for bad_gates in (
+        {"not_identified": [], "factor": True},
+        {"not_identified": "unknown", "factor": 1, "low": 3, "high": 2},
+    ):
+        with pytest.raises(NoiseVaultError):
+            script.build(None, early_rows=[dict(sched, gates=bad_gates)])
+        assert script.summary_counts([dict(sched, gates=bad_gates)])["count_2_devices"] == 0
+    for blank_dev in (None, "", "unknown", "  "):
+        stubs18 = [
+            dict(script.attempt_row(dict(a_base, attempt_id=uid)), device=blank_dev)
+            for uid in (AID, OTHER_AID)
+        ]
+        z18 = script.build(None, early_rows=[s, *stubs18], include_unpermitted=True)
+        assert {k: v["attempted"] for k, v in z18["summary"]["per_device"].items()} == {
+            "iqm_garnet": 2
+        }
+        assert "| `unknown` |" not in script.markdown(z18, "R")
+    for held in (
+        {"log_gain": 0.1},
+        {"mean_tvd_profile": 0.1},
+        {"mean_tvd_profile": None, "mean_tvd_fitted": None},
+    ):
+        z19 = script.build(None, early_rows=[dict(sched, held_out=held)])
+        assert "TVD unavailable (not recorded)" in script.markdown(z19, "R")
+
+
+def test_r20_live_matching_unnamed_components_n3a_and_reconciled_ids(tmp_path: Path) -> None:
+    """R20-8, R20-9, R20-10, R20-11, R20-12, R20-13, R20-14 (Opus F-2), R20-15, R20-20, R20-21."""
+    site = _load_site_module()
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    d = s["run_counts"]
+    x = "sha256:" + "4" * 64
+    a_base = _claim(s, counts_sha256=d, publication_permitted=True)
+
+    def _reload(z: dict[str, Any], name: str) -> list[dict[str, Any]]:
+        p = tmp_path / f"{name}.json"
+        p.write_bytes(script.write(z, p, "R")[p])
+        return script.load_early_rows(p)
+
+    # R20-8 (Q3-A): saved failed stub for same submission ID claiming another digest reconciles
+    # onto live run (named or anonymous) and stays failed across reloads.
+    for with_id in (True, False):
+        opts = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+        opts["scheduled_role"] = "scheduled"
+        if with_id:
+            opts["attempt_id"] = AID
+        c_live = _hardware(opts)
+        ok_l = {
+            "attempt_id": AID,
+            "counts_sha256": c_live.sha256,
+            "status": "collected",
+            "publication_permitted": True,
+        }
+        fail_l = dict(ok_l, counts_sha256=x, status="failed")
+        f_live = tmp_path / f"r20_8_{with_id}"
+        _save(f_live, c_live, "run.counts.json")
+        z_raw = script.build(f_live, attempts=[ok_l, fail_l])
+        z_mix = script.build(f_live, attempts=[ok_l], early_rows=[script.attempt_row(fail_l)])
+        z_rel = script.build(
+            f_live, attempts=[ok_l], early_rows=_reload(z_mix, f"r20_8_rel_{with_id}")
+        )
+        for z_chk in (z_raw, z_mix, z_rel):
+            assert (z_chk["summary"]["distinct_runs"], z_chk["summary"]["count_2_devices"]) == (
+                0,
+                0,
+            )
+            assert site.hardware_status(z_chk)["count2Devices"] == 0
+
+    # R20-9 (Q4-A1): unnamed overlapping component across raw and saved copies gives uniform
+    # (2, 0) and [] across all 4 storage forms and reloads.
+    u_ov = {k: v for k, v in dict(a_base, extra_counts_sha256=[x]).items() if k != "status"}
+    f_ov = dict(a_base, status="failed", counts_sha256=x)
+    for idx, (raw_in, sav_in) in enumerate(
+        (([u_ov, f_ov], []), ([u_ov], [f_ov]), ([f_ov], [u_ov]), ([], [u_ov, f_ov]))
+    ):
+        stubs9 = [s, *map(script.attempt_row, sav_in)]
+        z9 = script.build(None, early_rows=stubs9, attempts=raw_in)
+        assert _stats(z9, s["device"]) == (2, 0) and site.hardware_status(z9)["count1"] == []
+        z9_p = script.build(None, early_rows=stubs9, attempts=raw_in, include_unpermitted=True)
+        z9_r = script.build(
+            None,
+            early_rows=_reload(z9_p, f"r20_9_{idx}"),
+            attempts=raw_in,
+            include_unpermitted=True,
+        )
+        assert _stats(z9_r, s["device"]) == (2, 0) and site.hardware_status(z9_r)["count1"] == []
+
+    # R20-10 & R20-20: saved ID-only stub triggers N3-A, while duplicate saved acquisition does not.
+    opts_n = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
+    c_n = _hardware(opts_n | {"scheduled_role": "scheduled", "attempt_id": AID})
+    perm_id = {"attempt_id": AID, "status": "collected", "publication_permitted": True}
+    unnamed_n = _collected(c_n, publication_permitted=True)
+    del unnamed_n["attempt_id"]
+    f_n10 = tmp_path / "r20_10"
+    _save(f_n10, c_n, "run.counts.json")
+    for raw_in, sav_in in (
+        ([perm_id, unnamed_n], []),
+        ([perm_id], [unnamed_n]),
+        ([unnamed_n], [perm_id]),
+    ):
+        z10 = script.build(f_n10, attempts=raw_in, early_rows=list(map(script.attempt_row, sav_in)))
+        live10 = next(r for r in z10["rows"] if r.get("counts"))
+        assert _stats(z10, "line") == (2, 1)
+        assert "contradictory_attempt" in live10["ineligible_reasons"]
+        assert z10["summary"]["count_2_devices"] == 0
+        assert site.hardware_status(z10)["count2Devices"] == 0
+
+    c_n20 = _hardware(
+        opts_n | {"scheduled_role": "scheduled", "attempt_id": AID, "publication_permitted": True}
+    )
+    unnamed_20 = _collected(c_n20, publication_permitted=True)
+    del unnamed_20["attempt_id"]
+    f_n20 = tmp_path / "r20_20"
+    _save(f_n20, c_n20, "run.counts.json")
+    (copy_20,) = script.build(f_n20)["rows"]
+    for folder_in, sav_in, raw_in in (
+        (f_n20, [], [unnamed_20]),
+        (None, [copy_20], [unnamed_20]),
+        (f_n20, [copy_20], [unnamed_20]),
+        (f_n20, [copy_20, script.attempt_row(unnamed_20)], []),
+    ):
+        z20 = script.build(folder_in, attempts=raw_in, early_rows=sav_in, include_unpermitted=True)
+        acq20 = next(r for r in z20["rows"] + z20.get("early_rows", []) if r.get("counts"))
+        assert _stats(z20, "line") == (1, 1)
+        assert "contradictory_attempt" not in acq20["ineligible_reasons"]
+
+    # R20-11, R20-12, R20-13, R20-21: reconciled_attempt_ids unambiguous target, malformed claims,
+    # immediate retirement on physical ID assignment, and duplicate ID rejection.
+    stub_a = script.attempt_row(dict(a_base, attempt_id=AID))
+    z_rec = script.build(None, early_rows=[s, stub_a], include_unpermitted=True)
+    saved_rec = _reload(z_rec, "r20_rec")
+    assert saved_rec[0].get("reconciled_attempt_ids") == [AID]
+    other_phys = dict(s, counts=x, run_counts=x, attempt_id=AID)
+    fail_id = dict(a_base, attempt_id=AID, status="failed", counts_sha256=None)
+    for rec_fail in (dict(fail_id, counts_sha256=x), fail_id):
+        z11 = script.build(
+            None, early_rows=[*saved_rec, other_phys], attempts=[rec_fail], include_unpermitted=True
+        )
+        assert z11["summary"]["distinct_runs"] == 1
+        anon11 = next(r for r in z11["early_rows"] if r["attempt_id"] is None)
+        assert anon11["completion"] == "complete" and anon11.get("reconciled_attempt_ids") is None
+    for claim12, want_stats, want_comp in (
+        ({"counts_sha256": x}, (2, 1), "complete"),
+        ({"counts_sha256": "bad"}, (2, 1), "complete"),
+        ({"counts_sha256": None, "has_invalid_counts_claim": True}, (2, 1), "complete"),
+        ({"counts_sha256": None}, (1, 0), "failed"),
+    ):
+        z12 = script.build(
+            None, early_rows=saved_rec, attempts=[fail_id | claim12], include_unpermitted=True
+        )
+        assert _stats(z12, s["device"]) == want_stats
+        assert z12["early_rows"][0]["completion"] == want_comp
+
+    raw_confirm = dict(a_base, attempt_id=AID)
+    for recs13 in ([s], [s, stub_a], saved_rec):
+        z13 = script.build(
+            None, early_rows=recs13, attempts=[raw_confirm], include_unpermitted=True
+        )
+        (r13,) = z13["early_rows"]
+        assert r13["attempt_id"] == AID
+        assert r13.get("reconciled_attempt_ids") is None
+        assert r13["ineligible_reasons"] == []
+
+    with pytest.raises(NoiseVaultError):
+        script.build(
+            None,
+            early_rows=[dict(s, linked_attempt_ids=[AID], reconciled_attempt_ids=[AID, AID])],
+        )
+
+    # R20-14 (Opus F-2) & R20-15: conflicting claims keep stable inventory across 3 builds, and
+    # invalid or conflicting copies across one submission never create reconciled_attempt_ids.
+    ok_a14 = dict(a_base, attempt_id=AID)
+    fail_x14 = dict(ok_a14, status="failed", counts_sha256=x)
+    for name14, st_in, raw_in, want_stats in (
+        ("other_fail", ok_a14, fail_x14, (2, 0)),
+        ("other_ok", ok_a14, dict(ok_a14, counts_sha256=x), (2, 1)),
+        ("invalid", dict(ok_a14, counts="bad"), dict(fail_x14, counts_sha256=None), (2, 0)),
+    ):
+        cur_rows = [s, script.attempt_row(st_in)]
+        for step in range(3):
+            z14 = script.build(
+                None, early_rows=cur_rows, attempts=[raw_in], include_unpermitted=True
+            )
+            assert _stats(z14, s["device"]) == want_stats
+            assert len(z14["rows"]) == 1 and z14["early_rows"][0]["attempt_id"] is None
+            cur_rows = _reload(z14, f"r20_14_{name14}_{step}")
+
+    for change_name, change in (
+        ("counts", {"counts": "bad"}),
+        ("device", {"device": "other"}),
+        ("invalid_flag", {"has_invalid_counts_claim": True}),
+    ):
+        other15 = script.attempt_row(ok_a14 | change)
+        prior15 = script.build(None, early_rows=[stub_a, other15], include_unpermitted=True)
+        prior_rel = _reload(prior15, f"r20_15_prior_{change_name}")
+        for idx, copies15 in enumerate(([stub_a, other15], [other15, stub_a], prior_rel)):
+            z15 = script.build(None, early_rows=[s, *copies15], include_unpermitted=True)
+            assert z15["early_rows"][0].get("reconciled_attempt_ids") is None
+            later15 = script.build(
+                None,
+                early_rows=_reload(z15, f"r20_15_{change_name}_{idx}"),
+                attempts=[{"attempt_id": AID, "status": "failed"}],
+            )
+            assert later15["summary"]["distinct_runs"] == 1

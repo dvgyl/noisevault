@@ -8,6 +8,7 @@ multinomial p-values. Simulated runs keep normal inference.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -1324,6 +1325,143 @@ def _run_keys(record: Mapping[str, Any]) -> set[tuple[str, str]]:
     return keys
 
 
+def _canonical_digest(value: Any) -> str | None:
+    hex_digest = _hex_digest(value)
+    if hex_digest is None or _HEX64.fullmatch(hex_digest) is None:
+        return None
+    return f"sha256:{hex_digest}"
+
+
+def _unnamed_substitute_id(record: Mapping[str, Any]) -> str:
+    """Canonical substitute ID for an unnamed non-acquisition record across raw and saved copies."""
+    if "no_counts" in _explicit_attempt_reasons(record):
+        raw_aid = record.get("attempt_id")
+        if isinstance(raw_aid, str) and raw_aid.startswith("sha256:"):
+            return raw_aid
+        if raw_aid:
+            if (canon := _canonical_digest(raw_aid)) is not None:
+                return canon
+            if isinstance(raw_aid, str | int | float | bool):
+                return str(raw_aid)
+            return json.dumps(raw_aid, sort_keys=True, separators=(",", ":"), default=str)
+        return "meta:" + json.dumps(
+            (record.get("device"), record.get("date"), record.get("run_at")),
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+    payload: dict[str, Any] = {
+        "device": record.get("device"),
+        "date": record.get("date"),
+        "planned_at": record.get("planned_at") or record.get("run_at"),
+        "route": record.get("route"),
+        "manifest": _canonical_digest(record.get("manifest_sha256")),
+        "attempt": _canonical_digest(record.get("attempt_id")),
+    }
+    slot_id = record.get("slot_id")
+    if slot_id is not None and (not isinstance(slot_id, str) or bool(slot_id.strip())):
+        payload["slot_id"] = slot_id
+    raw = json.dumps(payload, sort_keys=True)
+    return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _row_restriction_keys(record: Mapping[str, Any]) -> set[tuple[str, str]]:
+    """Keys that link table rows and restriction sources into one transitive closure.
+
+    Combines ``_run_keys`` (64-hex counts digests and unique ``att_...`` IDs) with row-identity
+    keys for acquisitions (including synthetic test digests) and empty-direct-digest unnamed
+    stubs/attempts sharing the same canonical substitute ID, so a denial on one unnamed copy
+    transitively reaches any run linked by another copy of that unnamed submission.
+    """
+    keys = _run_keys(record)
+    explicit_reasons = _explicit_attempt_reasons(record)
+    is_no_counts = "no_counts" in explicit_reasons
+    run_c = record.get("run_counts")
+    cnt_c = record.get("counts")
+    is_acq = (not is_no_counts) and (run_c is not None or cnt_c is not None)
+    if is_acq:
+        primary = run_c if run_c is not None else cnt_c
+        if isinstance(primary, str) and primary.strip():
+            keys.add(("acq_id", _canonical_digest(primary) or primary.strip().lower()))
+        else:
+            keys.add(
+                (
+                    "acq_meta",
+                    json.dumps(
+                        (record.get("device"), record.get("date"), record.get("run_at")),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        default=str,
+                    ),
+                )
+            )
+        return keys
+    attempt_id = record.get("attempt_id")
+    has_unique_id = (
+        isinstance(attempt_id, str) and _UNIQUE_ATTEMPT_ID.fullmatch(attempt_id) is not None
+    )
+    if not has_unique_id:
+        has_direct_digest = any(
+            _canonical_digest(record.get(f)) is not None
+            for f in ("run_counts", "counts", "counts_sha256")
+        )
+        if not has_direct_digest:
+            raw_extra = record.get("extra_counts_sha256")
+            if _is_list(raw_extra):
+                has_direct_digest = any(_canonical_digest(item) is not None for item in raw_extra)
+        if not has_direct_digest:
+            keys.add(("unnamed_stub_empty", _unnamed_substitute_id(record)))
+    return keys
+
+
+def row_restriction_groups(records: Sequence[Mapping[str, Any]]) -> list[int]:
+    """Transitive restriction group index for each table row or restriction source."""
+    parent = list(range(len(records)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    owner: dict[tuple[str, str], int] = {}
+    for index, record in enumerate(records):
+        for key in _row_restriction_keys(record):
+            other = owner.setdefault(key, index)
+            parent[find(index)] = find(other)
+    return [find(i) for i in range(len(records))]
+
+
+def reconcile_publication_rows(
+    records: Sequence[Mapping[str, Any]], sources: Sequence[Mapping[str, Any]] = ()
+) -> list[dict[str, Any]]:
+    """Copies of ``records`` with complete transitive publication-restriction closure.
+
+    Applies one union-find over ``_row_restriction_keys`` across ``records`` and ``sources`` so
+    restrictions propagate through counts digests, linked digests, unique attempt IDs, linked
+    attempt IDs, acquisition row keys, and empty-direct-digest unnamed submission copies in one
+    complete closure without ever transferring positive permission.
+    """
+    everything = [*records, *sources]
+    groups = row_restriction_groups(everything)
+    restrictions: dict[int, list[Any]] = {}
+    for group, record in zip(groups, everything, strict=True):
+        value = record.get("publication_permitted")
+        if value is not None and value is not True:
+            restrictions.setdefault(group, []).append(value)
+    reconciled: list[dict[str, Any]] = []
+    for group, record in zip(groups[: len(records)], records, strict=True):
+        copy = dict(record)
+        own = copy.get("publication_permitted")
+        found = restrictions.get(group)
+        if found and (own is None or own is True):
+            copy["publication_permitted"] = min(
+                found, key=lambda v: (v is not False, json.dumps(v, sort_keys=True, default=str))
+            )
+        reconciled.append(copy)
+    return reconciled
+
+
 def _is_ibm_sampler_v2(client: str) -> bool:
     return client.startswith("qiskit-ibm-runtime") and "SamplerV2" in client
 
@@ -1997,6 +2135,8 @@ def validate_saved_row_fields(
             isinstance(x, str) and _UNIQUE_ATTEMPT_ID.fullmatch(x) for x in reconciled_raw
         ):
             return "saved row field 'reconciled_attempt_ids' must be a list of unique attempt IDs"
+        if len(set(reconciled_raw)) != len(reconciled_raw):
+            return "saved row field 'reconciled_attempt_ids' must not contain duplicate IDs"
         linked_set = set(linked_raw) if isinstance(linked_raw, list) else set()
         if any(uid not in linked_set for uid in reconciled_raw):
             return (
@@ -2098,6 +2238,13 @@ def validate_saved_row_fields(
         if not isinstance(factor, Mapping):
             return f"saved row field {axis!r} must be a JSON object, not {type(factor).__name__}"
         if "not_identified" in factor:
+            reason = factor["not_identified"]
+            if not isinstance(reason, str) or not reason.strip():
+                return f"saved row field '{axis}.not_identified' must be a non-empty string"
+            if set(factor) != {"not_identified"}:
+                return (
+                    f"saved row field {axis!r} must not mix 'not_identified' with estimate fields"
+                )
             continue
         if "factor" in factor:
             if (
