@@ -2159,8 +2159,10 @@ def test_historical_ibm_exception_excludes_no_counts_stubs_and_honors_singular_r
         r_true = {"run_counts": d_main, "publication_permitted": True}
         r_num = {"run_counts": d_main, "publication_permitted": non_true}
         r_false = {"run_counts": d_main, "publication_permitted": False}
-        assert reconcile_publication_rows([r_true, r_num])[0]["publication_permitted"] == non_true
-        assert reconcile_publication_rows([r_num, r_true])[0]["publication_permitted"] == non_true
+        got_ab = reconcile_publication_rows([r_true, r_num])[0]["publication_permitted"]
+        got_ba = reconcile_publication_rows([r_num, r_true])[0]["publication_permitted"]
+        assert type(got_ab) is type(non_true) and got_ab == non_true
+        assert type(got_ba) is type(non_true) and got_ba == non_true
         assert reconcile_publication_rows([r_false, r_num])[0]["publication_permitted"] is False
         assert reconcile_publication_rows([r_num, r_false])[0]["publication_permitted"] is False
     r_str_a = {"run_counts": d_main, "publication_permitted": "alpha"}
@@ -2170,18 +2172,62 @@ def test_historical_ibm_exception_excludes_no_counts_stubs_and_honors_singular_r
         == reconcile_publication_rows([r_str_b, r_str_a])[0]["publication_permitted"]
     )
 
-    # R5-A: planned_at accepts ISO-8601 UTC timestamps and rejects malformed or naive values.
+    # R5-A / R22-11 / R22-13 / R22-14 / R22-16: shared ID, missing-device, UTC overflow,
+    # run_at/planned_at, profile_fingerprint, and linked_attempt_ids checks.
+    from noisevault.qualification import (
+        is_missing_device,
+        is_unique_attempt_id,
+        parse_utc_timestamp,
+    )
+
+    assert is_unique_attempt_id(aid_a) is True
+    for bad_uid in ("att_" + "z" * 16, "legacy", [], {}, None, 123):
+        assert is_unique_attempt_id(bad_uid) is False
+    for miss_dev in (None, "", "   ", "unknown", "UNKNOWN", "UnKnown"):
+        assert is_missing_device(miss_dev) is True
+    for non_miss_dev in ("iqm_garnet", 123, [], True):
+        assert is_missing_device(non_miss_dev) is False
+    assert parse_utc_timestamp("9999-12-31T23:59:59-12:00") is None
+    assert parse_utc_timestamp("0001-01-01T00:00:00+12:00") is None
     assert (
         validate_saved_row_fields(
-            valid_row | {"planned_at": "2026-12-14T10:00:00Z"}, strict_primary=True
+            valid_row
+            | {
+                "run_at": "2026-12-14T10:00:00Z",
+                "planned_at": "2026-12-14T09:59:00Z",
+                "profile_id": "iqm_garnet",
+                "profile_fingerprint": "a" * 64,
+            },
+            strict_primary=True,
         )
         is None
     )
-    for bad_planned in (123, True, "", "   ", "not-a-time", "2026-12-14T10:00:00"):
-        assert (
-            validate_saved_row_fields(valid_row | {"planned_at": bad_planned}, strict_primary=True)
-            is not None
+    for bad_ts in (
+        123,
+        True,
+        "",
+        "   ",
+        "not-a-time",
+        "2026-12-14T10:00:00",
+        "9999-12-31T23:59:59-12:00",
+    ):
+        for field in ("planned_at", "run_at"):
+            assert (
+                validate_saved_row_fields(valid_row | {field: bad_ts}, strict_primary=True)
+                is not None
+            )
+    assert (
+        validate_saved_row_fields(
+            valid_row | {"linked_attempt_ids": [aid_a, "bad"]}, strict_primary=True
         )
+        is not None
+    )
+    assert (
+        validate_saved_row_fields(
+            valid_row | {"profile_fingerprint": "not-hex"}, strict_primary=True
+        )
+        is not None
+    )
 
     # R5 / Opus F-2: missing, blank, or unknown device strings do not contradict counts device.
     counts_garnet = _garnet_program_set({"shots": 200})

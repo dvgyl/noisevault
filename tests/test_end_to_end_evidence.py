@@ -2928,3 +2928,26 @@ def test_anonymous_and_named_live_originals_keep_claim_identities_order_independ
             p_f3 = tmp_path / f"opus_f3_{mask}_{step}.json"
             p_f3.write_bytes(table_script.write(z_f3, p_f3, "T")[p_f3])
             cur_f3 = table_script.load_early_rows(p_f3)
+
+    # R22-4 on Braket fixture: overlapping unnamed placeholder bridge propagates a saved failure
+    # on secondary digest X onto both anonymous and named live counts across all 4 storage forms.
+    c_named_perm = _changed(c_named, publication_permitted=True)
+    f_named_perm = make_folder("named_perm", c_named_perm)
+    for tag, live_dir, live_sha in (
+        ("anon", f_sg, un_perm.sha256),
+        ("named", f_named_perm, c_named_perm.sha256),
+    ):
+        p_br = {"device": "iqm_garnet", "scheduled_role": "scheduled"}
+        fail_x = p_br | {"counts_sha256": other_d, "status": "failed"}
+        bridge = p_br | {"counts_sha256": live_sha, "extra_counts_sha256": [other_d]}
+        for mask in ("RR", "RS", "SR", "SS"):
+            sav_b = [
+                table_script.attempt_row(r)
+                for r, m in zip((fail_x, bridge), mask, strict=True)
+                if m == "S"
+            ]
+            raw_b = [r for r, m in zip((fail_x, bridge), mask, strict=True) if m == "R"]
+            z_b = table_script.build(live_dir, early_rows=sav_b, attempts=raw_b)
+            live_b = next(r for r in z_b["rows"] if r.get("run_counts") == live_sha)
+            assert live_b["completion"] == "failed", (tag, mask)
+            assert site.hardware_status(z_b)["weekly"] == 0, (tag, mask)

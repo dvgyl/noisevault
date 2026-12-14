@@ -481,7 +481,8 @@ def _qualification(
     )
 
 
-def _parse_utc(value: Any) -> datetime | None:
+def parse_utc_timestamp(value: Any) -> datetime | None:
+    """Parse a timezone-aware ISO-8601 timestamp into UTC, returning None on error or overflow."""
     if not isinstance(value, str) or not value.strip():
         return None
     try:
@@ -494,6 +495,19 @@ def _parse_utc(value: Any) -> datetime | None:
         return parsed.astimezone(UTC)
     except OverflowError:
         return None
+
+
+_parse_utc = parse_utc_timestamp
+
+
+def is_missing_device(value: Any) -> bool:
+    """True when ``value`` is omitted, blank, or case-insensitive ``unknown``.
+
+    Malformed non-string non-null values return False so identity checks treat them as invalid.
+    """
+    return value is None or (
+        isinstance(value, str) and (not value.strip() or value.strip().lower() == "unknown")
+    )
 
 
 def _contradictory_source_type(record: Mapping[str, Any]) -> bool:
@@ -1024,10 +1038,7 @@ def _execution_conflicts(
 ) -> bool:
     options = counts.execution.options
     raw_device = attempt.get("device")
-    if raw_device is not None and not (
-        isinstance(raw_device, str)
-        and (not raw_device.strip() or raw_device.strip().lower() == "unknown")
-    ):
+    if not is_missing_device(raw_device):
         device = _device_key(raw_device)
         if device is None or device not in {
             _device_key(counts.profile.id),
@@ -1301,6 +1312,11 @@ def reconcile_publication(
 
 
 _UNIQUE_ATTEMPT_ID = re.compile(r"^att_[0-9a-f]{16}$")
+
+
+def is_unique_attempt_id(value: Any) -> bool:
+    """True when ``value`` is a canonical unique submission ID (``att_`` + 16 lowercase hex)."""
+    return isinstance(value, str) and _UNIQUE_ATTEMPT_ID.fullmatch(value) is not None
 
 
 def _run_keys(record: Mapping[str, Any]) -> set[tuple[str, str]]:
@@ -2122,6 +2138,8 @@ def validate_saved_row_fields(
         "counts_sha256",
         "attempt_id",
         "device",
+        "profile_id",
+        "profile_fingerprint",
         "vendor",
         "technology",
         "route",
@@ -2135,16 +2153,16 @@ def validate_saved_row_fields(
         val = row.get(key)
         if val is not None and not isinstance(val, str):
             return f"saved row field {key!r} must be a string, not {type(val).__name__}"
-    planned_val = row.get("planned_at")
-    if planned_val is not None:
-        if not planned_val.strip():
-            return "saved row field 'planned_at' must be a valid ISO-8601 timestamp"
-        try:
-            parsed_planned = datetime.fromisoformat(planned_val.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return f"saved row field 'planned_at' is not a valid timestamp: {planned_val!r}"
-        if parsed_planned.tzinfo is None:
-            return f"saved row field 'planned_at' must include a timezone: {planned_val!r}"
+    raw_pfp = row.get("profile_fingerprint")
+    if raw_pfp is not None and _fingerprint_hex(raw_pfp) is None:
+        return f"saved row field 'profile_fingerprint' must be a 64-hex digest: {raw_pfp!r}"
+    for ts_key in ("run_at", "planned_at"):
+        ts_val = row.get(ts_key)
+        if ts_val is not None and parse_utc_timestamp(ts_val) is None:
+            return (
+                f"saved row field {ts_key!r} must be a valid timezone-aware"
+                f" ISO-8601 timestamp: {ts_val!r}"
+            )
     if reject_contradictory_source and _contradictory_source_type(row):
         return (
             f"saved row has conflicting source {row.get('source')!r}"
@@ -2169,9 +2187,9 @@ def validate_saved_row_fields(
 
     linked_raw = row.get("linked_attempt_ids")
     if linked_raw is not None and (
-        not isinstance(linked_raw, list) or not all(isinstance(x, str) for x in linked_raw)
+        not isinstance(linked_raw, list) or not all(is_unique_attempt_id(x) for x in linked_raw)
     ):
-        return "saved row field 'linked_attempt_ids' must be a list of strings"
+        return "saved row field 'linked_attempt_ids' must be a list of unique attempt IDs"
 
     reconciled_raw = row.get("reconciled_attempt_ids")
     if reconciled_raw is not None:

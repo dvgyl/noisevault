@@ -18,7 +18,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import date
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,10 @@ sys.path.insert(0, str(ROOT / "src"))
 import noisevault as nv  # noqa: E402
 from noisevault.profile import gate_stats, qubit_medians  # noqa: E402
 from noisevault.qualification import (  # noqa: E402
+    _unnamed_substitute_id,
+    is_missing_device,
+    is_unique_attempt_id,
+    parse_utc_timestamp,
     publication_permitted,
     reconcile_publication_rows,
     validate_saved_row_fields,
@@ -338,18 +342,6 @@ def _site_device_norm(value: Any) -> str | None:
     return value.strip().lower().replace("-", "_").replace(" ", "_")
 
 
-def _site_parse_utc(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            return None
-        return parsed.astimezone(UTC)
-    except (ValueError, OverflowError):
-        return None
-
-
 def _is_site_no_counts(row: Mapping[str, Any]) -> bool:
     return "no_counts" in _explicit_site_reasons(row)
 
@@ -450,21 +442,22 @@ def _merge_site_copies(
         for c in copies
     ):
         reasons.add("contradictory_attempt")
-    merged_devices = {
-        norm
-        for c in copies
-        if isinstance(c.get("device"), str)
-        and c["device"].strip()
-        and c["device"].strip().lower() != "unknown"
-        and (norm := _site_device_norm(c["device"])) is not None
-    }
+    non_missing_devs = [c.get("device") for c in copies if not is_missing_device(c.get("device"))]
+    if any(_site_device_norm(v) is None for v in non_missing_devs):
+        reasons.add("contradictory_attempt")
+    merged_devices = {norm for v in non_missing_devs if (norm := _site_device_norm(v)) is not None}
     if len(merged_devices) > 1:
         reasons.add("contradictory_attempt")
+    str_devs = [v.strip() for v in non_missing_devs if isinstance(v, str)]
+    if str_devs:
+        chosen["device"] = min(str_devs, key=lambda d: (_site_device_norm(d) or "", d))
     run_at_raws = [c.get("run_at") for c in copies if c.get("run_at") is not None]
-    if len(run_at_raws) > 1:
-        parsed_times = [_site_parse_utc(v) for v in run_at_raws]
+    if run_at_raws:
+        parsed_times = [parse_utc_timestamp(v) for v in run_at_raws]
         if any(ts is None for ts in parsed_times) or len(set(parsed_times)) > 1:
             reasons.add("contradictory_attempt")
+        elif chosen.get("run_at") is None:
+            chosen["run_at"] = run_at_raws[0]
     intra_bad = [c for c in copies if _has_contradictory_source_type(c)]
     has_hw = external_hw or any(_has_site_explicit_hardware(c) for c in copies)
     has_sim = any(
@@ -630,6 +623,80 @@ def _mismatch(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
     return min(candidates, key=lambda item: item[0])[1]
 
 
+def _apply_site_stub_restrictions(acq: dict[str, Any], stub: Mapping[str, Any]) -> None:
+    """Apply completion, cohort/role, device/time, and explicit reasons from a matched saved
+    ``no_counts`` stub onto a merged site acquisition."""
+    reasons = _explicit_site_reasons(acq)
+    status_unspec = stub.get("status_unspecified") is True
+    role_unspec = stub.get("scheduled_role_unspecified") is True
+    if not status_unspec:
+        stub_comp_raw = stub.get("completion")
+        if stub_comp_raw is None and "incomplete_run" in _explicit_site_reasons(stub):
+            stub_comp_raw = "failed"
+        if stub_comp_raw is not None:
+            s_comp, s_bad = _site_completion(stub_comp_raw)
+            a_comp, a_bad = _site_completion(acq.get("completion"))
+            if s_bad or a_bad:
+                acq["completion"] = "failed"
+                reasons.update({"unreconciled_attempt", "incomplete_run"})
+            elif s_comp is not None:
+                if a_comp is None or _COMPLETION_ORDER.index(s_comp) > _COMPLETION_ORDER.index(
+                    a_comp
+                ):
+                    acq["completion"] = s_comp
+                if acq.get("completion") != "complete":
+                    reasons.add("incomplete_run")
+    if not role_unspec:
+        stub_role_raw = stub.get("scheduled_role")
+        if stub_role_raw is None and "unknown_cohort" in _explicit_site_reasons(stub):
+            stub_role_raw = "unknown"
+        if stub_role_raw is not None:
+            acq_role_raw = acq.get("scheduled_role")
+            if acq_role_raw is not None:
+                worst_role = max(
+                    (_site_role(acq_role_raw), _site_role(stub_role_raw)), key=_ROLE_ORDER.index
+                )
+                acq["scheduled_role"] = worst_role
+                if json.dumps(acq_role_raw, sort_keys=True, default=str) != json.dumps(
+                    stub_role_raw, sort_keys=True, default=str
+                ):
+                    reasons.add("contradictory_attempt")
+            else:
+                acq["scheduled_role"] = _site_role(stub_role_raw)
+    for reason in _explicit_site_reasons(stub):
+        if reason in ("no_counts", "fit_not_run"):
+            continue
+        if reason == "incomplete_run" and status_unspec:
+            continue
+        if reason == "unknown_cohort" and role_unspec:
+            continue
+        reasons.add(reason)
+    if stub.get("has_invalid_counts_claim") is True or _site_row_validation_error(stub) is not None:
+        reasons.add("contradictory_attempt")
+    stub_dev = stub.get("device")
+    if not is_missing_device(stub_dev):
+        acq_dev = acq.get("device")
+        s_norm = _site_device_norm(stub_dev)
+        a_norm = None if is_missing_device(acq_dev) else _site_device_norm(acq_dev)
+        if s_norm is None or (a_norm is not None and s_norm != a_norm):
+            reasons.add("contradictory_attempt")
+    stub_run_at = stub.get("run_at")
+    if stub_run_at is not None:
+        s_ts = parse_utc_timestamp(stub_run_at)
+        a_raw = acq.get("run_at")
+        a_ts = None if a_raw is None else parse_utc_timestamp(a_raw)
+        if s_ts is None or (a_raw is not None and (a_ts is None or s_ts != a_ts)):
+            reasons.add("contradictory_attempt")
+    acq["ineligible_reasons"] = sorted(reasons)
+    if (
+        reasons
+        or _site_completion(acq.get("completion"))[0] != "complete"
+        or _site_role(acq.get("scheduled_role")) not in ("scheduled", "spare")
+    ):
+        if "interval_eligible" in acq:
+            acq["interval_eligible"] = False
+
+
 def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     """The numbers of the hardware status block, all derived from reconciled table rows.
 
@@ -643,42 +710,38 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
     rec_rows = joined[: len(given)]
     rec_early = joined[len(given) :]
 
+    # Fixed-point hardware evidence expansion across both lists and valid unique physical IDs
+    # (never via restriction-only linked_attempt_ids or linked_counts_sha256).
     explicit_hw_keys: set[str] = set()
-    hw_stub_uids: set[str] = set()
+    explicit_hw_uids: set[str] = set()
     all_joined = [*rec_rows, *rec_early]
-    for r in all_joined:
-        if _has_site_explicit_hardware(r):
-            explicit_hw_keys.update(_site_direct_digest_keys(r))
-            if _is_site_no_counts(r):
-                raw_aid = r.get("attempt_id")
-                if isinstance(raw_aid, str) and raw_aid.startswith("att_") and len(raw_aid) == 20:
-                    hw_stub_uids.add(raw_aid)
-    if hw_stub_uids:
-        for r in all_joined:
-            if _is_site_no_counts(r) and r.get("attempt_id") in hw_stub_uids:
-                explicit_hw_keys.update(_site_direct_digest_keys(r))
-    # Fixed-point hardware evidence expansion: if a simulated acquisition is upgraded to hardware,
-    # any secondary direct counts digest it carries also becomes explicit hardware evidence.
     hw_changed = True
     while hw_changed:
         hw_changed = False
         for r in all_joined:
-            if _is_site_no_counts(r):
-                continue
-            digest = r["run_counts"] if r.get("run_counts") is not None else r.get("counts")
-            if isinstance(digest, str) and digest.strip():
-                key = digest.strip().lower().removeprefix("sha256:")
-                if key in explicit_hw_keys:
-                    before = len(explicit_hw_keys)
-                    explicit_hw_keys.update(_site_direct_digest_keys(r))
-                    if len(explicit_hw_keys) != before:
-                        hw_changed = True
+            raw_aid = r.get("attempt_id")
+            r_uid = raw_aid if is_unique_attempt_id(raw_aid) else None
+            r_keys = _site_direct_digest_keys(r)
+            if (
+                _has_site_explicit_hardware(r)
+                or bool(r_keys & explicit_hw_keys)
+                or (r_uid is not None and r_uid in explicit_hw_uids)
+            ):
+                before_k = len(explicit_hw_keys)
+                before_u = len(explicit_hw_uids)
+                explicit_hw_keys.update(r_keys)
+                if r_uid is not None:
+                    explicit_hw_uids.add(r_uid)
+                if len(explicit_hw_keys) != before_k or len(explicit_hw_uids) != before_u:
+                    hw_changed = True
 
     grouped: dict[str, list[Mapping[str, Any]]] = {}
     in_early: set[str] = set()
+    stubs: list[Mapping[str, Any]] = []
     for is_early, bucket in ((False, rec_rows), (True, rec_early)):
         for r in bucket:
             if _is_site_no_counts(r):
+                stubs.append(r)
                 continue
             digest = r["run_counts"] if r.get("run_counts") is not None else r.get("counts")
             if isinstance(digest, str) and digest.strip():
@@ -687,17 +750,171 @@ def hardware_status(table: Mapping[str, Any]) -> dict[str, Any]:
                 if is_early:
                     in_early.add(key)
 
-    rows: list[Mapping[str, Any]] = []
-    early: list[Mapping[str, Any]] = []
+    merged_by_key: dict[str, dict[str, Any]] = {}
+    had_intra_bad: dict[str, bool] = {}
     for key, copies in grouped.items():
         ext_hw = key in explicit_hw_keys
-        if not ext_hw and not any(_is_hardware_row(c) for c in copies):
+        merged_by_key[key] = _merge_site_copies(copies, external_hw=ext_hw)
+        had_intra_bad[key] = any(_has_contradictory_source_type(c) for c in copies)
+
+    # Apply matched no_counts stub restrictions BEFORE same-physical-ID acquisition checks,
+    # preserving ambiguous claimant rules on anonymous acquisitions.
+    physical_uid_keys: dict[str, set[str]] = {}
+    rec_uid_targets: dict[str, set[str]] = {}
+    for key, acq in merged_by_key.items():
+        raw_aid = acq.get("attempt_id")
+        if is_unique_attempt_id(raw_aid):
+            physical_uid_keys.setdefault(raw_aid, set()).add(key)
+        else:
+            rec_ids = acq.get("reconciled_attempt_ids")
+            linked_ids = acq.get("linked_attempt_ids")
+            linked_set = (
+                {u for u in linked_ids if is_unique_attempt_id(u)}
+                if isinstance(linked_ids, list)
+                else set()
+            )
+            if isinstance(rec_ids, list):
+                for u in rec_ids:
+                    if is_unique_attempt_id(u) and u in linked_set:
+                        rec_uid_targets.setdefault(u, set()).add(key)
+    allowed_rec: dict[str, str] = {}
+    for u, keys_set in rec_uid_targets.items():
+        if u not in physical_uid_keys and len(keys_set) == 1:
+            (only_k,) = keys_set
+            allowed_rec[u] = only_k
+
+    def _site_claimant_key(st: Mapping[str, Any]) -> tuple[str, ...]:
+        st_aid = st.get("attempt_id")
+        if is_unique_attempt_id(st_aid):
+            return ("uid", st_aid)
+        if st.get("status_unspecified") is True:
+            ex_comp = ""
+        else:
+            raw_c = st.get("completion")
+            if raw_c is None and "incomplete_run" in _explicit_site_reasons(st):
+                ex_comp = "failed"
+            else:
+                norm_c, bad_c = _site_completion(raw_c)
+                ex_comp = "failed" if bad_c else (norm_c or "")
+        return ("unnamed", _unnamed_substitute_id(st, is_raw=False), ex_comp)
+
+    def _collapse_site_claimants(keys: set[tuple[str, ...]]) -> set[tuple[str, ...]]:
+        explicit_subs = {k[1] for k in keys if k[0] == "unnamed" and k[2]}
+        return {k for k in keys if not (k[0] == "unnamed" and not k[2] and k[1] in explicit_subs)}
+
+    stub_claimants_by_key: dict[str, set[tuple[str, ...]]] = {}
+    for st in stubs:
+        ckey = _site_claimant_key(st)
+        for dk in _site_direct_digest_keys(st):
+            stub_claimants_by_key.setdefault(dk, set()).add(ckey)
+
+    for key, acq in merged_by_key.items():
+        raw_aid = acq.get("attempt_id")
+        acq_uid = raw_aid if is_unique_attempt_id(raw_aid) else None
+        if acq_uid is not None:
+            own_stubs = [
+                st
+                for st in stubs
+                if is_unique_attempt_id(st.get("attempt_id")) and st.get("attempt_id") == acq_uid
+            ]
+            foreign_stubs = [
+                st
+                for st in stubs
+                if is_unique_attempt_id(st.get("attempt_id"))
+                and st.get("attempt_id") != acq_uid
+                and key in _site_direct_digest_keys(st)
+            ]
+            unnamed_stubs = [
+                st
+                for st in stubs
+                if not is_unique_attempt_id(st.get("attempt_id"))
+                and key in _site_direct_digest_keys(st)
+            ]
+            for st in own_stubs:
+                _apply_site_stub_restrictions(acq, st)
+            if foreign_stubs:
+                reasons = _explicit_site_reasons(acq)
+                reasons.add("contradictory_attempt")
+                acq["ineligible_reasons"] = sorted(reasons)
+                if "interval_eligible" in acq:
+                    acq["interval_eligible"] = False
+            if unnamed_stubs:
+                u_keys = _collapse_site_claimants({_site_claimant_key(st) for st in unnamed_stubs})
+                if own_stubs or len(u_keys) > 1:
+                    reasons = _explicit_site_reasons(acq)
+                    reasons.add("contradictory_attempt")
+                    acq["ineligible_reasons"] = sorted(reasons)
+                    if "interval_eligible" in acq:
+                        acq["interval_eligible"] = False
+                for st in unnamed_stubs:
+                    _apply_site_stub_restrictions(acq, st)
+        else:
+            matched_stubs: list[Mapping[str, Any]] = []
+            for st in stubs:
+                st_aid = st.get("attempt_id")
+                st_uid = st_aid if is_unique_attempt_id(st_aid) else None
+                st_keys = _site_direct_digest_keys(st)
+                if key in st_keys or (
+                    st_uid is not None and not st_keys and allowed_rec.get(st_uid) == key
+                ):
+                    matched_stubs.append(st)
+            if matched_stubs:
+                distinct_c = set(stub_claimants_by_key.get(key, ()))
+                for st in matched_stubs:
+                    distinct_c.add(_site_claimant_key(st))
+                if len(_collapse_site_claimants(distinct_c)) > 1:
+                    reasons = _explicit_site_reasons(acq)
+                    reasons.add("contradictory_attempt")
+                    acq["ineligible_reasons"] = sorted(reasons)
+                    if "interval_eligible" in acq:
+                        acq["interval_eligible"] = False
+                else:
+                    for st in matched_stubs:
+                        _apply_site_stub_restrictions(acq, st)
+
+    # Same-physical-ID acquisition conflict check across combined rows + early_rows (never via
+    # restriction-only linked_attempt_ids).
+    acqs_by_uid: dict[str, list[dict[str, Any]]] = {}
+    for merged in merged_by_key.values():
+        auid = merged.get("attempt_id")
+        if is_unique_attempt_id(auid):
+            acqs_by_uid.setdefault(auid, []).append(merged)
+    for same_uid_acqs in acqs_by_uid.values():
+        if len(same_uid_acqs) <= 1:
             continue
-        merged = _merge_site_copies(copies, external_hw=ext_hw)
+        valid_cs: list[str] = []
+        bad_c = False
+        for a in same_uid_acqs:
+            comp, invalid = _site_completion(a.get("completion"))
+            if invalid:
+                bad_c = True
+            elif comp is not None:
+                valid_cs.append(comp)
+        worst_c = (
+            "failed"
+            if ("failed" in valid_cs or bad_c)
+            else (max(valid_cs, key=_COMPLETION_ORDER.index) if valid_cs else None)
+        )
+        for a in same_uid_acqs:
+            a_reasons = _explicit_site_reasons(a)
+            a_reasons.add("contradictory_attempt")
+            if worst_c is not None:
+                a["completion"] = worst_c
+            if bad_c:
+                a_reasons.update({"unreconciled_attempt", "incomplete_run"})
+            if a.get("completion") not in (None, "complete"):
+                a_reasons.add("incomplete_run")
+            a["ineligible_reasons"] = sorted(a_reasons)
+            if "interval_eligible" in a:
+                a["interval_eligible"] = False
+
+    rows: list[Mapping[str, Any]] = []
+    early: list[Mapping[str, Any]] = []
+    for key, merged in merged_by_key.items():
         if not (
             _is_hardware_row(merged)
             and not _has_contradictory_source_type(merged)
-            and not any(_has_contradictory_source_type(c) for c in copies)
+            and not had_intra_bad[key]
             and publication_permitted(merged)
             and _site_completion(merged.get("completion"))[0] != "failed"
         ):

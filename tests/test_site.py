@@ -821,41 +821,92 @@ def test_site_rejects_duplicate_json_keys_and_matches_table_on_secondary_digests
     assert SITE.hardware_status({"rows": [hw_t1, hw_t2]})["count2Devices"] == 0
     assert SITE.hardware_status({"rows": [hw_t2, hw_t1]})["count2Devices"] == 0
 
-    # R2 amendment fixed-point hardware closure in build_site.hardware_status:
-    # hardware stub on att_... upgrades a simulated acquisition sharing att_..., whose
-    # secondary direct digest upgrades a second unpermitted simulated acquisition.
+    # R2 / R22-2 / R22-13 fixed-point hardware closure with positive and negative controls
+    # (no denial hiding the result) across disjoint digests linked by valid unique attempt_id.
     d2_site = "sha256:" + "d" * 64
     d3_site = "sha256:" + "e" * 64
     aid_fp = "att_" + "f" * 16
-    hw_stub_fp = {
-        "attempt_id": aid_fp,
-        "device": hw["device"],
-        "source": "hardware",
-        "device_type": "qpu",
-        "counts": None,
-        "run_counts": None,
-        "counts_sha256": d2_site,
-        "ineligible_reasons": ["no_counts"],
-        "publication_permitted": False,
-    }
-    sim_a_fp = dict(
-        hw,
-        attempt_id=aid_fp,
-        counts=d2_site,
-        run_counts=d2_site,
-        extra_counts_sha256=[d3_site],
-        source="simulated",
-        device_type="simulator",
-        publication_permitted=True,
+    hw_stub_fp = TABLES.attempt_row(
+        {
+            "attempt_id": aid_fp,
+            "device": hw["device"],
+            "source": "hardware",
+            "status": "collected",
+            "counts_sha256": d2_site,
+        }
     )
-    sim_b_fp = dict(
+    direct_stub_fp = TABLES.attempt_row(
+        {
+            "attempt_id": aid_fp,
+            "device": hw["device"],
+            "status": "collected",
+            "counts_sha256": d3_site,
+        }
+    )
+    sim_perm_fp = dict(
         hw,
         attempt_id=None,
         counts=d3_site,
         run_counts=d3_site,
         source="simulated",
         device_type="simulator",
-        publication_permitted=None,
+        publication_permitted=True,
     )
-    st_fp = SITE.hardware_status({"rows": [sim_a_fp, sim_b_fp], "early_rows": [hw_stub_fp]})
-    assert st_fp["count1"] == [] and st_fp["weekly"] == 0
+    sim_unperm_fp = dict(sim_perm_fp, publication_permitted=None)
+    for main_fp, early_fp in (
+        ([sim_perm_fp, direct_stub_fp], [hw_stub_fp]),
+        ([sim_perm_fp], [direct_stub_fp, hw_stub_fp]),
+    ):
+        assert SITE.hardware_status({"rows": main_fp, "early_rows": early_fp})["count1"] == ["iqm"]
+    for main_fp, early_fp in (
+        ([sim_unperm_fp, direct_stub_fp], [hw_stub_fp]),
+        ([sim_unperm_fp], [direct_stub_fp, hw_stub_fp]),
+    ):
+        assert SITE.hardware_status({"rows": main_fp, "early_rows": early_fp})["count1"] == []
+        assert "iqm_garnet" not in TABLES.markdown({"rows": main_fp, "early_rows": early_fp}, "R")
+    # Invalid and unhashable attempt_id values never join hardware evidence or raise TypeError.
+    for bad_uid in ("att_" + "z" * 16, "legacy"):
+        bad_direct = dict(direct_stub_fp, attempt_id=bad_uid)
+        bad_hw = dict(hw_stub_fp, attempt_id=bad_uid)
+        assert SITE.hardware_status({"rows": [sim_perm_fp, bad_direct, bad_hw]})["count1"] == []
+    for unhash_uid in ([], {}):
+        bad_u = dict(direct_stub_fp, attempt_id=unhash_uid)
+        assert SITE.hardware_status({"rows": [hw_stub_fp, bad_u]})["weekly"] == 0
+
+    # R22-8, R22-9, R22-11, R22-16, R22-19: same physical ID conflicts, missing/blank device
+    # retention, single-copy invalid run_at, malformed linked_attempt_ids, and failed stubs.
+    one_p = dict(hw, attempt_id=aid_fp)
+    two_ok = dict(one_p, counts=d2_site, run_counts=d2_site, completion="complete")
+    two_fail = dict(two_ok, completion="failed")
+    for main_p, early_p in (([one_p, two_ok], []), ([one_p], [two_ok])):
+        assert SITE.hardware_status({"rows": main_p, "early_rows": early_p})["count2Devices"] == 0
+    for main_p, early_p in (([one_p, two_fail], []), ([one_p], [two_fail])):
+        st_pf = SITE.hardware_status({"rows": main_p, "early_rows": early_p})
+        assert st_pf["weekly"] + st_pf["early"] == 0 and st_pf["count2Devices"] == 0
+    for miss_dev in ("unknown", "UNKNOWN", "UnKnown", "  "):
+        assert SITE.hardware_status({"rows": [hw, dict(hw, device=miss_dev)]})["count2Devices"] == 1
+    for bad_ts in ("bad", "2027-01-04T10:00:00"):
+        assert (
+            SITE.hardware_status({"rows": [dict(hw, run_at=bad_ts), dict(hw, run_at=None)]})[
+                "count2Devices"
+            ]
+            == 0
+        )
+    assert (
+        SITE.hardware_status({"rows": [dict(hw, linked_attempt_ids=[aid_fp, "bad"])]})[
+            "count2Devices"
+        ]
+        == 0
+    )
+    failed_own = TABLES.attempt_row(
+        {
+            "attempt_id": aid_fp,
+            "device": hw["device"],
+            "counts_sha256": hw["run_counts"],
+            "scheduled_role": "scheduled",
+            "status": "failed",
+        }
+    )
+    for main_f, early_f in (([one_p], [failed_own]), ([], [one_p, failed_own])):
+        st_f = SITE.hardware_status({"rows": main_f, "early_rows": early_f})
+        assert st_f["weekly"] + st_f["early"] == 0 and st_f["count2Devices"] == 0
