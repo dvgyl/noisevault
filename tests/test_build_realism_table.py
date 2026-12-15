@@ -4419,20 +4419,28 @@ def test_r19_claim_merging_n3a_mixed_legacy_reasons_and_reconciled_ids(tmp_path:
         )
         assert z5["summary"]["count_2_devices"] == site.hardware_status(z5)["count2Devices"] == 0
 
-    # R19-6: overlapping multi-digest failed raw copies merge onto the single unnamed claimant.
+    # R19-6: overlapping multi-digest failed copies keep the measurement failed across all
+    # storage forms and preserve the unresolved secondary digest as a pending attempt (T4).
     c_sp = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="spare"))
     f_sp = _collected(c_sp, status="failed", completion="failed", publication_permitted=True)
     p_6 = tmp_path / "r19_6"
     _save(p_6, c_sp, "run.counts.json")
+    z6_single = script.build(p_6, attempts=[f_sp])
+    assert (
+        _stats(z6_single, "line") == (1, 0)
+        and z6_single["rows"][0]["completion"] == "failed"
+        and site.hardware_status(z6_single)["weekly"] == 0
+    )
     for d in (x, e_hex):
         alt = dict(f_sp, counts=d)
         for raw_in, sav_in in (
-            ([f_sp], []),
             ([f_sp, alt], []),
             ([f_sp], [script.attempt_row(alt)]),
+            ([alt], [script.attempt_row(f_sp)]),
+            ([], [script.attempt_row(f_sp), script.attempt_row(alt)]),
         ):
             z6 = script.build(p_6, attempts=raw_in, early_rows=sav_in)
-            assert _stats(z6, "line") == (1, 0) and z6["rows"][0]["completion"] == "failed"
+            assert _stats(z6, "line") == (2, 0) and z6["rows"][0]["completion"] == "failed"
             assert site.hardware_status(z6)["weekly"] == 0
 
     # R19-8: invalid raw status (string or bool) matches saved stub claimant key across reloads.
@@ -5662,9 +5670,9 @@ def test_r22_live_placeholders_direct_hardware_and_claimant_parity(tmp_path: Pat
     both20 = dict(a_base, extra_counts_sha256=[x])
     u20 = {k: v for k, v in both20.items() if k != "status"}
     f20 = dict(a_base, status="failed", counts_sha256=x)
-    for claims20, mask in (
-        ([dict(a_base, status="failed"), both20, f20], "RSS"),
-        ([both20, u20, f20], "SSR"),
+    for claims20, mask, expected20 in (
+        ([dict(a_base, status="failed"), both20, f20], "RSS", (True, False)),
+        ([both20, u20, f20], "SSR", (False, True)),
     ):
         ss20, rr20 = _split(claims20, mask)
         cur20 = [s, *ss20]
@@ -5680,7 +5688,7 @@ def test_r22_live_placeholders_direct_hardware_and_claimant_parity(tmp_path: Pat
                 (pending20.get("run_counts") == d, d in pending20.get("linked_counts_sha256", []))
             )
             cur20 = _reload(z20, f"r22_20_{mask}_{step}")
-        assert seen20[0] == seen20[1]
+        assert seen20 == [expected20, expected20]
 
     # R22-21: two-digest unspecified placeholder flags contradictory_attempt on build 0 and 1.
     u21 = {k: v for k, v in dict(a_base, extra_counts_sha256=[x]).items() if k != "status"}
@@ -5984,7 +5992,7 @@ def test_r22_direct_reports_hardware_physical_ids_devices_and_stubs(tmp_path: Pa
         assert st19["count2Devices"] == 0
         assert "| qualified |" not in script.markdown(z19, "R")
 
-    # Direct unmerged R21-13 check: summary_counts matches build on unmerged conflicting stubs.
+    # Direct unmerged R21-13 check: summary_counts, markdown, and site match build on conflicts.
     init13_b = script.build(None, early_rows=[s, script.attempt_row(an)], include_unpermitted=True)[
         "early_rows"
     ]
@@ -5995,8 +6003,274 @@ def test_r22_direct_reports_hardware_physical_ids_devices_and_stubs(tmp_path: Pa
     ):
         bad13 = script.attempt_row(dict(an, counts_sha256=None, status="failed") | change13)
         given13_b = [*init13_b, bad13]
+        built_z = script.build(None, early_rows=given13_b)
         built_sm = script.build(None, early_rows=given13_b, include_unpermitted=True)["summary"]
         direct_sm = script.summary_counts([], given13_b)
+        direct_obj = {"rows": [], "early_rows": given13_b}
         assert {k: v["attempted"] for k, v in direct_sm["per_device"].items()} == {
             k: v["attempted"] for k, v in built_sm["per_device"].items()
         }
+        assert direct_sm["distinct_runs"] == 1
+        assert "p = 0.005" in script.markdown(direct_obj, "R")
+        assert site.hardware_status(direct_obj)["early"] == 1
+        assert site.hardware_status(built_z)["early"] == 1
+
+
+@pytest.mark.parametrize("mask", ["RR", "RS", "SR", "SS"])
+def test_r23_1_public_ambiguity_live_pair_parity(tmp_path: Path, mask: str) -> None:
+    site = _load_site_module()
+    folder = tmp_path / f"live_{mask}"
+    c = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="scheduled"))
+    _save(folder, c, "one.counts.json")
+    p = {
+        "device": "line",
+        "scheduled_role": "scheduled",
+        "status": "collected",
+        "counts_sha256": c.sha256,
+    }
+    failed = dict(p, attempt_id=AID, status="failed", publication_permitted=True)
+    ss = [script.attempt_row(r) for r, m in zip((p, failed), mask, strict=True) if m == "S"]
+    rr = [r for r, m in zip((p, failed), mask, strict=True) if m == "R"]
+    z = script.build(folder, early_rows=ss, attempts=rr)
+    assert z["summary"] == script.summary_counts(z["rows"], z.get("early_rows", []))
+    assert z["summary"]["distinct_runs"] == 1
+    assert site.hardware_status(z)["weekly"] == 1
+    assert "cover 1 date, 1 run," in script.markdown(z, "R")
+
+
+def test_r23_1_saved_and_multi_acquisition_stub_ambiguity_parity() -> None:
+    site = _load_site_module()
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    d = s["run_counts"]
+    x = "sha256:" + "4" * 64
+    an = _claim(s, attempt_id=AID, counts_sha256=d, publication_permitted=True)
+
+    # Saved case 1412: stored summary, direct summary, Markdown, and site agree on 1 run and IQM.
+    other = script.attempt_row(dict(an, device="other"))
+    placeholder = {
+        k: v
+        for k, v in _claim(s, counts_sha256=d, publication_permitted=None).items()
+        if k != "status"
+    }
+    bad = dict(an, status="failed", counts_sha256=None, has_invalid_counts_claim=True)
+    z1412 = script.build(None, early_rows=[s, other], attempts=[placeholder, bad])
+    assert z1412["summary"] == script.summary_counts(z1412["rows"], z1412.get("early_rows", []))
+    assert z1412["summary"]["distinct_runs"] == 1
+    assert z1412["summary"]["count_1_vendor_names"] == ["iqm"]
+    assert site.hardware_status(z1412)["early"] == 1
+    assert site.hardware_status(z1412)["count1"] == ["iqm"]
+
+    # T1 multi-acquisition stub: failed A claims [D, X]; only D is ambiguous (1 valid run), then
+    # both D and X are ambiguous (2 valid runs).
+    sx = dict(s, counts=x, run_counts=x)
+    fail_dx = dict(
+        an, status="failed", counts_sha256=d, extra_counts_sha256=[x], publication_permitted=True
+    )
+    unperm_d = _claim(s, counts_sha256=d, publication_permitted=None)
+    z_one = script.build(None, early_rows=[s, sx], attempts=[fail_dx, unperm_d])
+    assert z_one["summary"] == script.summary_counts(z_one["rows"], z_one.get("early_rows", []))
+    assert z_one["summary"]["distinct_runs"] == 1
+    assert site.hardware_status(z_one)["early"] == 1
+
+    unperm_x = _claim(sx, counts_sha256=x, publication_permitted=None)
+    z_both = script.build(None, early_rows=[s, sx], attempts=[fail_dx, unperm_d, unperm_x])
+    assert z_both["summary"] == script.summary_counts(z_both["rows"], z_both.get("early_rows", []))
+    assert z_both["summary"]["distinct_runs"] == 2
+    assert site.hardware_status(z_both)["early"] == 2
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["anon", "named_A"])
+def test_r23_2_bound_calibration_kept_on_site_with_saved_stub(tmp_path: Path, named: bool) -> None:
+    site = _load_site_module()
+    folder = tmp_path / ("named" if named else "anon")
+    opts = dict(QUALIFIED_OPTIONS, scheduled_role="scheduled")
+    if named:
+        opts["attempt_id"] = AID
+    c = _hardware(opts)
+    _save(folder, c, "one.counts.json")
+    raw = {
+        "attempt_id": AID,
+        "device": "line",
+        "scheduled_role": "scheduled",
+        "status": "collected",
+        "counts_sha256": c.sha256,
+    }
+    perm = dict(raw, publication_permitted=True)
+    for z in (
+        script.build(folder, attempts=[raw], early_rows=[script.attempt_row(perm)]),
+        script.build(folder, attempts=[raw, perm]),
+    ):
+        assert z["summary"] == script.summary_counts(z["rows"], z.get("early_rows", []))
+        assert z["summary"]["count_2_devices"] == 1
+        assert site.hardware_status(z)["count2Devices"] == 1
+        assert "| qualified |" in script.markdown(z, "R")
+
+
+def test_r23_4_conflict_blocks_reconciliation_across_reloads(tmp_path: Path) -> None:
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    d = s["run_counts"]
+    x = "sha256:" + "4" * 64
+    an = _claim(s, attempt_id=AID, counts_sha256=d, publication_permitted=True)
+    id_only = {k: v for k, v in an.items() if k != "counts_sha256"}
+    saved = [s, script.attempt_row(dict(an, linked_counts_sha256=[x]))]
+    for step in range(3):
+        raw = [id_only, id_only]
+        priv = script.build(None, early_rows=saved, attempts=raw, include_unpermitted=True)
+        pub = script.build(None, early_rows=saved, attempts=raw)
+        assert _stats(priv, s["device"]) == (2, 1)
+        assert _stats(pub, s["device"]) == (2, 1)
+        assert pub["summary"] == script.summary_counts(pub["rows"], pub.get("early_rows", []))
+        p = tmp_path / f"r23_4_{step}.json"
+        p.write_bytes(script.write(priv, p, "R")[p])
+        saved = script.load_early_rows(p)
+
+
+def test_r23_5_permission_separated_from_identity_and_role_conflicts(tmp_path: Path) -> None:
+    # T3-A: conflicting permissions on A keep A, (1, 1), and the denial across all 3 builds.
+    folder_p = tmp_path / "perm"
+    c_p = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="scheduled"))
+    _save(folder_p, c_p, "one.counts.json")
+    p = {
+        "attempt_id": AID,
+        "device": "line",
+        "scheduled_role": "scheduled",
+        "status": "collected",
+        "counts_sha256": c_p.sha256,
+    }
+    deny = dict(p, publication_permitted=False)
+    perm_id = {k: v for k, v in dict(p, publication_permitted=True).items() if k != "counts_sha256"}
+    saved_p = [script.attempt_row(perm_id)]
+    for step in range(3):
+        z_p = script.build(folder_p, early_rows=saved_p, attempts=[deny], include_unpermitted=True)
+        assert z_p["rows"][0].get("attempt_id") == AID
+        assert z_p["rows"][0].get("publication_permitted") is False
+        assert _stats(z_p, "line") == (1, 1)
+        path_p = tmp_path / f"r23_5_perm_{step}.json"
+        path_p.write_bytes(script.write(z_p, path_p, "R")[path_p])
+        saved_p = script.load_early_rows(path_p)
+
+    # Explicit role conflict (scheduled vs trial) withholds A on all 3 builds; unspecified role
+    # placeholder does not block A.
+    c1 = dict(p, status="failed")
+    c29 = dict(p, scheduled_role="trial")
+    saved_r = [script.attempt_row(c29), script.attempt_row(perm_id)]
+    for step in range(3):
+        z_r = script.build(folder_p, early_rows=saved_r, attempts=[c1], include_unpermitted=True)
+        assert z_r["rows"][0].get("attempt_id") is None
+        path_r = tmp_path / f"r23_5_role_{step}.json"
+        path_r.write_bytes(script.write(z_r, path_r, "R")[path_r])
+        saved_r = script.load_early_rows(path_r)
+    role_unspec = {k: v for k, v in perm_id.items() if k != "scheduled_role"}
+    z_ok = script.build(
+        folder_p,
+        early_rows=[script.attempt_row(role_unspec)],
+        attempts=[p],
+        include_unpermitted=True,
+    )
+    assert z_ok["rows"][0].get("attempt_id") == AID
+
+
+@pytest.mark.parametrize("mask", ["RR", "RS", "SR", "SS"])
+def test_r23_6_live_pending_inventories_consistent_across_forms(tmp_path: Path, mask: str) -> None:
+    x = "sha256:" + "4" * 64
+
+    def _run_case(
+        name: str,
+        named: bool,
+        claims_fn: Any,
+        *,
+        private: bool,
+        want: dict[str, tuple[int, int]],
+    ) -> None:
+        folder = tmp_path / f"{name}_{mask}"
+        opts = dict(QUALIFIED_OPTIONS, scheduled_role="scheduled")
+        if named:
+            opts["attempt_id"] = AID
+        c = _hardware(opts)
+        _save(folder, c, "one.counts.json")
+        base = {
+            "device": "line",
+            "scheduled_role": "scheduled",
+            "status": "collected",
+            "counts_sha256": c.sha256,
+        }
+        claims = claims_fn(base)
+        ss = [script.attempt_row(r) for r, m in zip(claims, mask, strict=True) if m == "S"]
+        rr = [r for r, m in zip(claims, mask, strict=True) if m == "R"]
+        for step in range(3):
+            z = script.build(folder, early_rows=ss, attempts=rr, include_unpermitted=private)
+            got = {
+                k: (v["attempted"], v["acquired"]) for k, v in z["summary"]["per_device"].items()
+            }
+            assert got == want, (name, mask, step, got, want)
+            if not private:
+                assert z["summary"] == script.summary_counts(z["rows"], z.get("early_rows", []))
+            z_priv = (
+                z
+                if private
+                else script.build(folder, early_rows=ss, attempts=rr, include_unpermitted=True)
+            )
+            p_rel = tmp_path / f"{name}_{mask}_{step}.json"
+            p_rel.write_bytes(script.write(z_priv, p_rel, "R")[p_rel])
+            ss = script.load_early_rows(p_rel)
+
+    _run_case(
+        "p4_11",
+        True,
+        lambda p: [
+            dict(p, attempt_id=AID, status="failed", counts_sha256=x),
+            dict(p, publication_permitted=True),
+        ],
+        private=False,
+        want={"line": (2, 0)},
+    )
+    _run_case(
+        "p0_15",
+        False,
+        lambda p: [
+            dict(p, attempt_id=AID),
+            {
+                "attempt_id": AID,
+                "scheduled_role": "scheduled",
+                "status": "failed",
+                "device": "other",
+            },
+        ],
+        private=True,
+        want={"line": (2, 0)},
+    )
+    _run_case(
+        "p11_19",
+        False,
+        lambda p: [dict(p, publication_permitted=True), dict(p, extra_counts_sha256=[x])],
+        private=False,
+        want={"line": (2, 1)},
+    )
+
+
+def test_r23_6_named_live_unnamed_stub_keeps_stable_target_on_reload(tmp_path: Path) -> None:
+    x = "sha256:" + "4" * 64
+    folder = tmp_path / "p3_19"
+    c = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="scheduled", attempt_id=AID))
+    _save(folder, c, "one.counts.json")
+    p = {
+        "device": "line",
+        "scheduled_role": "scheduled",
+        "status": "collected",
+        "counts_sha256": c.sha256,
+    }
+    ss = [script.attempt_row(dict(p, attempt_id=AID, counts_sha256=x))]
+    raw = [dict(p, extra_counts_sha256=[x])]
+    seen_targets: list[list[str | None]] = []
+    for step in range(3):
+        z = script.build(folder, early_rows=ss, attempts=raw, include_unpermitted=True)
+        u_stubs = [
+            r
+            for r in z["rows"] + z.get("early_rows", [])
+            if "no_counts" in r.get("ineligible_reasons", []) and r.get("attempt_id") != AID
+        ]
+        seen_targets.append([r.get("run_counts") for r in u_stubs])
+        path = tmp_path / f"p3_19_{step}.json"
+        path.write_bytes(script.write(z, path, "R")[path])
+        ss = script.load_early_rows(path)
+    assert seen_targets == [[c.sha256], [c.sha256], [c.sha256]]

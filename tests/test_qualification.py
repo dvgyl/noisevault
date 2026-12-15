@@ -2228,6 +2228,23 @@ def test_historical_ibm_exception_excludes_no_counts_stubs_and_honors_singular_r
         )
         is not None
     )
+    anon_row = dict(valid_row, attempt_id=None)
+    assert validate_saved_row_fields(anon_row | {"ambiguous_claimants": True}) is None
+    assert validate_saved_row_fields(anon_row | {"ambiguous_claimants": False}) is None
+    assert validate_saved_row_fields(anon_row | {"ambiguous_claimants": 1}) is not None
+    assert validate_saved_row_fields(anon_row | {"ambiguous_claimants": "true"}) is not None
+    assert (
+        validate_saved_row_fields(valid_row | {"attempt_id": aid_a, "ambiguous_claimants": True})
+        is not None
+    )
+    stub_row = dict(
+        anon_row,
+        counts=None,
+        run_counts=None,
+        ineligible_reasons=["no_counts"],
+        ambiguous_claimants=True,
+    )
+    assert validate_saved_row_fields(stub_row) is not None
 
     # R5 / Opus F-2: missing, blank, or unknown device strings do not contradict counts device.
     counts_garnet = _garnet_program_set({"shots": 200})

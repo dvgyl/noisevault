@@ -910,3 +910,108 @@ def test_site_rejects_duplicate_json_keys_and_matches_table_on_secondary_digests
     for main_f, early_f in (([one_p], [failed_own]), ([], [one_p, failed_own])):
         st_f = SITE.hardware_status({"rows": main_f, "early_rows": early_f})
         assert st_f["weekly"] + st_f["early"] == 0 and st_f["count2Devices"] == 0
+
+    # Standalone denied-hardware-chain control (R22 review note): explicit denial on a hardware
+    # stub hides the linked simulation even when the acquisition carries publication_permitted=True.
+    denied_hw_stub = dict(hw_stub_fp, publication_permitted=False)
+    assert (
+        SITE.hardware_status(
+            {"rows": [sim_perm_fp, direct_stub_fp], "early_rows": [denied_hw_stub]}
+        )["count1"]
+        == []
+    )
+
+
+def test_site_round23_shared_reconciliation_ambiguity_calibration_and_r21_13() -> None:
+    """R23-1, R23-2, and R23-3: site uses the shared direct-report reconciliation."""
+    aid_a = "att_" + "a" * 16
+    d1 = "sha256:" + "b" * 64
+    d2 = "sha256:" + "4" * 64
+    base_hw: dict[str, Any] = {
+        "device": "iqm_garnet",
+        "vendor": "iqm",
+        "technology": "superconducting",
+        "date": "2027-01-04",
+        "run_at": "2027-01-04T10:00:00Z",
+        "route": "braket_program_set",
+        "source": "hardware",
+        "device_type": "qpu",
+        "evidence_class": "A",
+        "calibration_binding": "bound",
+        "scheduled_role": "scheduled",
+        "completion": "complete",
+        "interval_eligible": True,
+        "ineligible_reasons": [],
+        "tvd_profile": 0.05,
+        "p_value": 0.005,
+        "publication_permitted": True,
+        "counts": d1,
+        "run_counts": d1,
+        "attempt_id": None,
+    }
+
+    # R23-1: per-acquisition ambiguous_claimants preserves competing-claimant ambiguity on d1 while
+    # allowing the same failed stub claiming [d1, d2] to fail unambiguous d2.
+    acq_d1 = dict(
+        base_hw,
+        interval_eligible=False,
+        ineligible_reasons=["contradictory_attempt"],
+        ambiguous_claimants=True,
+    )
+    acq_d2 = dict(base_hw, counts=d2, run_counts=d2, interval_eligible=False)
+    failed_dx = TABLES.attempt_row(
+        {
+            "attempt_id": aid_a,
+            "device": "iqm_garnet",
+            "scheduled_role": "scheduled",
+            "status": "failed",
+            "counts_sha256": d1,
+            "extra_counts_sha256": [d2],
+            "publication_permitted": True,
+        }
+    )
+    failed_dx["run_counts"] = d1
+    st_r1 = SITE.hardware_status({"rows": [acq_d1, acq_d2], "early_rows": [failed_dx]})
+    assert st_r1["weekly"] == 1 and st_r1["count1"] == ["iqm"]
+
+    # R23-2: saved stub carrying calibration_missing never cancels a bound acquisition's Count 2.
+    bound_named = dict(base_hw, attempt_id=aid_a)
+    ok_stub = TABLES.attempt_row(
+        {
+            "attempt_id": aid_a,
+            "device": "iqm_garnet",
+            "scheduled_role": "scheduled",
+            "status": "collected",
+            "counts_sha256": d1,
+            "publication_permitted": True,
+        }
+    )
+    assert "calibration_missing" in ok_stub["ineligible_reasons"]
+    st_r2 = SITE.hardware_status({"rows": [bound_named], "early_rows": [ok_stub]})
+    assert st_r2["weekly"] == 1 and st_r2["count2Devices"] == 1
+
+    # R23-3: incompatible ID-only failures never apply to a previously reconciled anonymous row.
+    reconciled_early = dict(
+        base_hw,
+        scheduled_role="early",
+        interval_eligible=False,
+        linked_attempt_ids=[aid_a],
+        reconciled_attempt_ids=[aid_a],
+    )
+    for change in (
+        {"run_at": "2027-01-04T10:00:01Z"},
+        {"device": "other"},
+        {"source": "simulated"},
+    ):
+        bad_fail = TABLES.attempt_row(
+            {
+                "attempt_id": aid_a,
+                "device": "iqm_garnet",
+                "scheduled_role": "early",
+                "status": "failed",
+                "publication_permitted": True,
+            }
+            | change
+        )
+        st_r3 = SITE.hardware_status({"rows": [], "early_rows": [reconciled_early, bad_fail]})
+        assert st_r3["early"] == 1 and st_r3["count1"] == ["iqm"]
