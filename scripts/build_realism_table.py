@@ -1036,33 +1036,72 @@ def _merge_cross_list_acquisitions(
     main_dedup = _unique_rows(main)
     early_dedup = _unique_rows(early)
 
-    def _acq_key(r: Mapping[str, Any]) -> tuple[Any, ...] | None:
-        if "no_counts" in _explicit_reasons(r):
-            return None
-        if r.get("run_counts") is None and r.get("counts") is None:
-            return None
-        return _row_key(r)
+    def _is_unnamed_stub(r: Mapping[str, Any]) -> bool:
+        return (
+            not (
+                ("no_counts" not in _explicit_reasons(r))
+                and (r.get("run_counts") is not None or r.get("counts") is not None)
+            )
+            and _unique_attempt_id(r) is None
+        )
 
-    early_acq_indices: dict[tuple[Any, ...], list[int]] = {}
+    early_keys: dict[tuple[Any, ...], list[int]] = {}
     for idx, r in enumerate(early_dedup):
-        if (k := _acq_key(r)) is not None:
-            early_acq_indices.setdefault(k, []).append(idx)
+        early_keys.setdefault(_row_key(r), []).append(idx)
     overlapping_keys: set[tuple[Any, ...]] = set()
     main_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for r in main_dedup:
-        if (k := _acq_key(r)) is not None and k in early_acq_indices:
+        k = _row_key(r)
+        if k in early_keys:
             overlapping_keys.add(k)
             main_by_key.setdefault(k, []).append(r)
     if overlapping_keys:
         for k in overlapping_keys:
-            indices = early_acq_indices[k]
+            indices = early_keys[k]
             combined = [*(early_dedup[i] for i in indices), *main_by_key[k]]
             merged = _unique_rows(combined)[0]
             early_dedup[indices[0]] = merged
             for extra_i in indices[1:]:
                 early_dedup[extra_i] = merged
         early_dedup = _unique_rows(early_dedup)
-        main_dedup = [r for r in main_dedup if _acq_key(r) not in overlapping_keys]
+        main_dedup = [r for r in main_dedup if _row_key(r) not in overlapping_keys]
+    early_unnamed_subs = {_unnamed_sub_id(r) for r in early_dedup if _is_unnamed_stub(r)}
+    shared_unnamed_subs = {
+        _unnamed_sub_id(r) for r in main_dedup if _is_unnamed_stub(r)
+    } & early_unnamed_subs
+    if shared_unnamed_subs:
+        kept_main = [
+            r
+            for r in main_dedup
+            if not (_is_unnamed_stub(r) and _unnamed_sub_id(r) in shared_unnamed_subs)
+        ]
+        kept_early = [
+            r
+            for r in early_dedup
+            if not (_is_unnamed_stub(r) and _unnamed_sub_id(r) in shared_unnamed_subs)
+        ]
+        for sub_id in sorted(shared_unnamed_subs):
+            tagged = [
+                *(
+                    ("early", r)
+                    for r in early_dedup
+                    if _is_unnamed_stub(r) and _unnamed_sub_id(r) == sub_id
+                ),
+                *(
+                    ("main", r)
+                    for r in main_dedup
+                    if _is_unnamed_stub(r) and _unnamed_sub_id(r) == sub_id
+                ),
+            ]
+            for _, comp in _partition_unnamed_components(
+                tagged, lambda pair: _all_counts_claims(pair[1])[0]
+            ):
+                merged_comp = _unique_rows([r for _, r in comp])
+                if any(src == "early" for src, _ in comp):
+                    kept_early.extend(merged_comp)
+                else:
+                    kept_main.extend(merged_comp)
+        main_dedup, early_dedup = kept_main, kept_early
     _apply_direct_report_stub_restrictions(
         main_dedup, early_dedup, pre_merge_id_only_uids=pre_merge_id_only_uids
     )
@@ -1118,8 +1157,8 @@ def summary_counts(
     count acquisitions only, so a failed attempt adds no run and no run date.
     """
     main_only, early_dedup = reconcile_direct_report_rows(rows, early_rows)
-    early_display = _without_superseded_stubs(main_only, early_dedup)
-    all_rows = _unique_rows([*main_only, *early_display])
+    main_display, early_display = _without_superseded_stubs(main_only, early_dedup)
+    all_rows = _unique_rows([*main_display, *early_display])
     _resolve_missing_stub_devices(all_rows)
 
     count_1_vendors = sorted(
@@ -1131,7 +1170,7 @@ def summary_counts(
             and (v := _nonblank_str(r.get("vendor"))) is not None
         }
     )
-    qualified_main = [r for r in main_only if _is_qualified(r)]
+    qualified_main = [r for r in main_display if _is_qualified(r)]
     count_2_vendors = sorted(
         {v for r in qualified_main if (v := _nonblank_str(r.get("vendor"))) is not None}
     )
@@ -4917,19 +4956,21 @@ def _reconcile_superseded_stubs(
 def _without_superseded_stubs(
     main: Sequence[Mapping[str, Any]],
     early: Sequence[Mapping[str, Any]],
-) -> list[Mapping[str, Any]]:
-    """Exclude saved stubs in ``early`` that are superseded by a same-submission counts-bearing
-    row in ``main`` or ``early`` so totals and Markdown never double-count retained stubs.
-    Conflicting claimants (named or unnamed, across both ``main`` and ``early``) for an ambiguous
-    anonymous acquisition, conflicting multi-digest or explicitly marked un-reconciled ID-only
-    pending stubs, and persisted conflicting unnamed stubs beside a named acquisition are never
-    hidden."""
+) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+    """Exclude stubs in ``main`` and ``early`` that are superseded by a same-submission
+    counts-bearing row in ``main`` or ``early`` so totals and Markdown never double-count retained
+    stubs, preserving each surviving acquisition's original list. Conflicting claimants (named or
+    unnamed, across both lists) for an ambiguous anonymous acquisition, conflicting multi-digest or
+    explicitly marked un-reconciled ID-only pending stubs, and persisted conflicting unnamed stubs
+    beside a named acquisition are never hidden."""
     acqs = [r for r in (*main, *early) if _is_saved_acquisition(r)]
     if not acqs:
-        return list(early)
-    superseded: set[int] = set()
-    early_stubs = [(idx, r) for idx, r in enumerate(early) if not _is_saved_acquisition(r)]
-    main_stubs = [r for r in main if not _is_saved_acquisition(r)]
+        return list(main), list(early)
+    superseded: set[tuple[str, int]] = set()
+    all_stubs: list[tuple[tuple[str, int], Mapping[str, Any]]] = [
+        *((("main", idx), r) for idx, r in enumerate(main) if not _is_saved_acquisition(r)),
+        *((("early", idx), r) for idx, r in enumerate(early) if not _is_saved_acquisition(r)),
+    ]
     uid_digests: dict[str, set[str]] = {}
     invalid_evidence_uids: set[str] = set()
     conflicted_submission_uids: set[str] = set()
@@ -4939,7 +4980,7 @@ def _without_superseded_stubs(
         if (uid := _unique_attempt_id(acq_r)) is not None:
             if (ad := _primary_digest(acq_r)) is not None:
                 uid_digests.setdefault(uid, set()).add(ad)
-    for stub in (*(s for _, s in early_stubs), *main_stubs):
+    for _, stub in all_stubs:
         if (uid := _unique_attempt_id(stub)) is not None:
             uid_digests.setdefault(uid, set()).update(_all_counts_claims(stub)[0])
             uid_copies.setdefault(uid, []).append(stub)
@@ -5006,8 +5047,8 @@ def _without_superseded_stubs(
         acq_uid = _unique_attempt_id(acq)
         acq_d = _primary_digest(acq)
         matched = [
-            (idx, stub)
-            for idx, stub in early_stubs
+            (key, stub)
+            for key, stub in all_stubs
             if _same_submission(
                 acq,
                 stub,
@@ -5027,8 +5068,8 @@ def _without_superseded_stubs(
                 )
                 if acq_d is None or phys_all_acquired or not (acq_uid_ds - {acq_d}):
                     superseded.update(
-                        idx
-                        for idx, stub in matched
+                        key
+                        for key, stub in matched
                         if _unique_attempt_id(stub) == acq_uid
                         and (
                             acq_d is None
@@ -5038,8 +5079,8 @@ def _without_superseded_stubs(
                     )
             else:
                 unpersisted = [
-                    (idx, stub)
-                    for idx, stub in matched
+                    (key, stub)
+                    for key, stub in matched
                     if (acq_d is None or _digest(stub.get("run_counts")) != acq_d)
                     and (acq_d is None or not (_all_counts_claims(stub)[0] - {acq_d}))
                 ]
@@ -5047,18 +5088,9 @@ def _without_superseded_stubs(
                     unpersisted
                     and len(_collapse_claimant_keys({_claimant_key(s) for _, s in matched})) <= 1
                 ):
-                    superseded.update(idx for idx, _ in unpersisted)
+                    superseded.update(key for key, _ in unpersisted)
         else:
             all_match_claimants = {_claimant_key(stub) for _, stub in matched}
-            for m_stub in main_stubs:
-                if _same_submission(
-                    acq,
-                    m_stub,
-                    uid_digests=uid_digests,
-                    allowed_reconciled=allowed_reconciled,
-                    invalid_claim_uids=invalid_evidence_uids,
-                ):
-                    all_match_claimants.add(_claimant_key(m_stub))
             if (
                 acq.get("ambiguous_claimants") is True
                 or len(_collapse_claimant_keys(all_match_claimants)) > 1
@@ -5068,7 +5100,7 @@ def _without_superseded_stubs(
                 )
             ):
                 continue
-            for idx, stub in matched:
+            for key, stub in matched:
                 own_ds = _all_counts_claims(stub)[0]
                 stub_uid = _unique_attempt_id(stub)
                 stub_phys_all_acq = (
@@ -5098,8 +5130,11 @@ def _without_superseded_stubs(
                     and (acq_d is None or allowed_reconciled.get(stub_uid) != acq_d)
                 ):
                     continue
-                superseded.add(idx)
-    return [r for idx, r in enumerate(early) if idx not in superseded]
+                superseded.add(key)
+    return (
+        [r for idx, r in enumerate(main) if ("main", idx) not in superseded],
+        [r for idx, r in enumerate(early) if ("early", idx) not in superseded],
+    )
 
 
 def _run_record(row: Mapping[str, Any], origin: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -6752,14 +6787,11 @@ def markdown(table: Mapping[str, Any], title: str) -> str:
     given, early_given = reconcile_direct_report_rows(
         table.get("rows", ()), table.get("early_rows", ())
     )
-    rows = [dict(r) for r in given if _is_permitted(r) and not _contradictory_source_type(r)]
-    early_rows = [
-        dict(r)
-        for r in _without_superseded_stubs(
-            rows,
-            [r for r in early_given if _is_permitted(r) and not _contradictory_source_type(r)],
-        )
-    ]
+    main_perm = [r for r in given if _is_permitted(r) and not _contradictory_source_type(r)]
+    early_perm = [r for r in early_given if _is_permitted(r) and not _contradictory_source_type(r)]
+    main_display, early_display = _without_superseded_stubs(main_perm, early_perm)
+    rows = [dict(r) for r in main_display]
+    early_rows = [dict(r) for r in early_display]
     all_rows = [*rows, *early_rows]
     _resolve_missing_stub_devices(all_rows)
     counts_summary = summary_counts(rows, early_rows)

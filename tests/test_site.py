@@ -1045,15 +1045,31 @@ def test_site_r24_1_direct_reports_id_only_and_pure_digest_conflicts() -> None:
     st_id_bad = TABLES.attempt_row(
         {k: v for k, v in dict(base_att, scheduled_role="trial").items() if k != "counts_sha256"}
     )
-    for stubs, want_attempted, want_count1, want_count2 in (
-        ([st_d, st_id_ok], 1, ["iqm"], 1),
-        ([st_d, st_id_bad], 2, [], 0),
-        ([st_d, st_d_trial], 1, [], 0),
+    for other, want_attempted, want_count1, want_count2, expect_fail_row in (
+        (st_id_ok, 1, ["iqm"], 1, False),
+        (st_id_bad, 2, [], 0, False),
+        (st_d_trial, 1, [], 0, False),
     ):
-        table = {"rows": [anon], "early_rows": stubs}
-        st = SITE.hardware_status(table)
-        sm = TABLES.summary_counts([anon], stubs)
-        assert st["weekly"] == 1
-        assert st["count1"] == want_count1 == sm["count_1_vendor_names"]
-        assert st["count2Devices"] == want_count2 == sm["count_2_devices"]
-        assert sm["per_device"]["iqm_garnet"]["attempted"] == want_attempted
+        for main, early in (
+            ([anon], [st_d, other]),
+            ([anon, st_d, other], []),
+            ([anon, st_d], [other]),
+            ([anon, other], [st_d]),
+        ):
+            table = {"rows": main, "early_rows": early}
+            st = SITE.hardware_status(table)
+            sm = TABLES.summary_counts(main, early)
+            md = TABLES.markdown(table, "R")
+            assert st["weekly"] == 1
+            assert st["count1"] == want_count1 == sm["count_1_vendor_names"]
+            assert st["count2Devices"] == want_count2 == sm["count_2_devices"]
+            assert sm["per_device"]["iqm_garnet"]["attempted"] == want_attempted
+            data_rows = [
+                ln
+                for ln in md.splitlines()
+                if ln.startswith("| `iqm_garnet` | ")
+                and not ln.startswith(f"| `iqm_garnet` | {want_attempted} |")
+            ]
+            assert len(data_rows) == want_attempted
+            assert f"| `iqm_garnet` | {want_attempted} | 1 |" in md
+            assert ("failed (calibration_missing, no_counts)" in md) is expect_fail_row

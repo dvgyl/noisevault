@@ -6473,22 +6473,30 @@ def test_r24_1_direct_reports_distinguish_compatible_and_incompatible_id_only_co
     st_id_bad = script.attempt_row(id_bad)
     st_d_trial = script.attempt_row(dict(an, scheduled_role="trial"))
 
-    for stubs, want, want_count1 in (
-        ([st_d, st_id_ok], (1, 1), ["iqm"]),
-        ([st_d, st_id_bad], (2, 1), []),
-        ([st_d, st_d_trial], (1, 1), []),
+    for other, want, want_count1 in (
+        (st_id_ok, (1, 1), ["iqm"]),
+        (st_id_bad, (2, 1), []),
+        (st_d_trial, (1, 1), []),
     ):
-        sm = script.summary_counts([s], stubs)
-        dev = sm["per_device"][s["device"]]
-        assert (dev["attempted"], dev["acquired"]) == want
-        md = script.markdown({"rows": [s], "early_rows": stubs}, "R")
-        assert f"| `{s['device']}` | {want[0]} | {want[1]} |" in md
-        assert md.count(f"| `{s['device']}` | iqm |") == want[0]
-        assert (
-            site.hardware_status({"rows": [s], "early_rows": stubs})["count1"]
-            == want_count1
-            == sm["count_1_vendor_names"]
-        )
+        for main, early in (
+            ([s], [st_d, other]),
+            ([s, st_d, other], []),
+            ([s, st_d], [other]),
+            ([s, other], [st_d]),
+        ):
+            sm = script.summary_counts(main, early)
+            dev = sm["per_device"][s["device"]]
+            assert (dev["attempted"], dev["acquired"]) == want
+            md = script.markdown({"rows": main, "early_rows": early}, "R")
+            assert f"| `{s['device']}` | {want[0]} | {want[1]} |" in md
+            assert md.count(f"| `{s['device']}` | iqm |") == want[0]
+            if want == (1, 1) and want_count1 == ["iqm"]:
+                assert "failed (calibration_missing, no_counts)" not in md
+            assert (
+                site.hardware_status({"rows": main, "early_rows": early})["count1"]
+                == want_count1
+                == sm["count_1_vendor_names"]
+            )
 
 
 @pytest.mark.parametrize(
