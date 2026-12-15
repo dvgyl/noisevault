@@ -5096,19 +5096,18 @@ def test_r20_live_matching_unnamed_components_n3a_and_reconciled_ids(tmp_path: P
             assert later15["summary"]["distinct_runs"] == 1
 
 
-def test_r21_reconciliation_identity_permissions_and_reload_invariants(tmp_path: Path) -> None:
+def _reload_table(tmp_path: Path, z: dict[str, Any], name: str) -> list[dict[str, Any]]:
+    p = tmp_path / f"{name}.json"
+    p.write_bytes(script.write(z, p, "R")[p])
+    return script.load_early_rows(p)
+
+
+def test_r21_legacy_sha256_ids_and_collision_denials(tmp_path: Path) -> None:
     site = _load_site_module()
     s = _saved_early(attempt_id=None, interval_eligible=False)
     d = s["run_counts"]
     x = "sha256:" + "4" * 64
-    y = "sha256:" + "5" * 64
-    a_base = _claim(s, counts_sha256=d, publication_permitted=True)
-    an = dict(a_base, attempt_id=AID)
-
-    def _reload(z: dict[str, Any], name: str) -> list[dict[str, Any]]:
-        p = tmp_path / f"{name}.json"
-        p.write_bytes(script.write(z, p, "R")[p])
-        return script.load_early_rows(p)
+    an = _claim(s, attempt_id=AID, counts_sha256=d, publication_permitted=True)
 
     # R21-1: mixed raw/saved legacy 64-hex sha256: attempt_id propagates denials across all 4
     # storage forms and 3 builds without copying the non-unique ID onto the acquisition.
@@ -5142,7 +5141,7 @@ def test_r21_reconciliation_identity_permissions_and_reload_invariants(tmp_path:
             z1_priv = script.build(None, early_rows=cur1, attempts=raw1, include_unpermitted=True)
             acq1 = next(r for r in z1_priv["early_rows"] if r.get("run_counts") == d)
             assert acq1["attempt_id"] is None and acq1["publication_permitted"] is False
-            cur1 = _reload(z1_priv, f"r21_1_{mask}_{step}")
+            cur1 = _reload_table(tmp_path, z1_priv, f"r21_1_{mask}_{step}")
 
     # R21-2: uppercase or padded sha256: substitute ID matches canonical lowercase across build,
     # summary_counts, and markdown.
@@ -5206,6 +5205,15 @@ def test_r21_reconciliation_identity_permissions_and_reload_invariants(tmp_path:
         == 0
     )
 
+
+def test_r21_direct_hardware_evidence_and_placeholder_permissions(tmp_path: Path) -> None:
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    d = s["run_counts"]
+    x = "sha256:" + "4" * 64
+    y = "sha256:" + "5" * 64
+    a_base = _claim(s, counts_sha256=d, publication_permitted=True)
+    an = dict(a_base, attempt_id=AID)
+
     # R21-4: secondary direct hardware evidence survives private save/reload, while link-only
     # secondary digests do not upgrade simulated runs.
     sim_x = dict(
@@ -5219,7 +5227,7 @@ def test_r21_reconciliation_identity_permissions_and_reload_invariants(tmp_path:
     for field, val in (("counts_sha256", x), ("extra_counts_sha256", [x]), ("counts", x)):
         hw_copy = dict(s, **{field: val})
         z4_p = script.build(None, early_rows=[s, hw_copy], include_unpermitted=True)
-        rel4 = _reload(z4_p, f"r21_4_{field}")
+        rel4 = _reload_table(tmp_path, z4_p, f"r21_4_{field}")
         z4_pub = script.build(None, early_rows=[*rel4, sim_x])
         assert all(r.get("run_counts") != x for r in z4_pub["rows"] + z4_pub["early_rows"])
     hw_link_only = dict(s, linked_counts_sha256=[x])
@@ -5261,6 +5269,41 @@ def test_r21_reconciliation_identity_permissions_and_reload_invariants(tmp_path:
         == z6_ba["early_rows"][0]["publication_permitted"]
     )
 
+    # R21-19: first public JSON matches Markdown and reloads after fixed-point hardware upgrade.
+    sim_a19 = dict(
+        s,
+        counts=x,
+        run_counts=x,
+        attempt_id=AID,
+        extra_counts_sha256=[y],
+        source="simulated",
+        device_type="simulator",
+        publication_permitted=True,
+    )
+    sim_b19 = dict(
+        s,
+        counts=y,
+        run_counts=y,
+        attempt_id=None,
+        source="simulated",
+        device_type="simulator",
+        publication_permitted=None,
+    )
+    hw_st19 = script.attempt_row(
+        dict(an, counts_sha256=x, source="hardware", device_type="qpu", publication_permitted=False)
+    )
+    z19_pub = script.build(None, early_rows=[sim_a19, sim_b19, hw_st19])
+    assert z19_pub.get("early_rows", []) == [] and z19_pub["summary"]["distinct_runs"] == 0
+    assert s["device"] not in script.markdown(z19_pub, "R")
+
+
+def test_r21_physical_id_timestamps_and_source_conflicts(tmp_path: Path) -> None:
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    d = s["run_counts"]
+    x = "sha256:" + "4" * 64
+    a_base = _claim(s, counts_sha256=d, publication_permitted=True)
+    an = dict(a_base, attempt_id=AID)
+
     # R21-8: physical ID A on other(A, X) prevents re-assigning A onto s(D) across reloads.
     other_a = dict(s, counts=x, run_counts=x, attempt_id=AID)
     ok_d = dict(an, counts_sha256=d)
@@ -5268,7 +5311,7 @@ def test_r21_reconciliation_identity_permissions_and_reload_invariants(tmp_path:
     z8 = script.build(
         None, early_rows=[s, other_a], attempts=[ok_d, ok_x], include_unpermitted=True
     )
-    rel8 = _reload(z8, "r21_8")
+    rel8 = _reload_table(tmp_path, z8, "r21_8")
     later8 = script.build(
         None,
         early_rows=rel8,
@@ -5299,7 +5342,7 @@ def test_r21_reconciliation_identity_permissions_and_reload_invariants(tmp_path:
         )
         z9 = script.build(
             None,
-            early_rows=[dict(s, run_at=t1), *_reload(pre9, f"r21_9_{idx}")],
+            early_rows=[dict(s, run_at=t1), *_reload_table(tmp_path, pre9, f"r21_9_{idx}")],
             include_unpermitted=True,
         )
         acq9 = next(r for r in z9["early_rows"] if r.get("run_counts") == d)
@@ -5332,6 +5375,41 @@ def test_r21_reconciliation_identity_permissions_and_reload_invariants(tmp_path:
     z12 = script.build(None, early_rows=[s_rec], attempts=[raw_b], include_unpermitted=True)
     (r12,) = z12["early_rows"]
     assert r12["attempt_id"] == OTHER_AID and r12.get("reconciled_attempt_ids") is None
+
+    # Opus F-2: blank, whitespace, empty, or unknown stub device never contradicts across forms.
+    for blank_dev in (None, "", "   ", "unknown"):
+        ok_b = dict(an, device=blank_dev)
+        fail_b = {
+            k: v
+            for k, v in dict(an, status="failed", device=blank_dev).items()
+            if k != "counts_sha256"
+        }
+        for mask in ("RR", "RS", "SR", "SS"):
+            sav_f2 = [
+                script.attempt_row(r) for r, m in zip((ok_b, fail_b), mask, strict=True) if m == "S"
+            ]
+            raw_f2 = [r for r, m in zip((ok_b, fail_b), mask, strict=True) if m == "R"]
+            cur_f2 = [s, *sav_f2]
+            for step in range(3):
+                zf2 = script.build(
+                    None, early_rows=cur_f2, attempts=raw_f2, include_unpermitted=True
+                )
+                assert _stats(zf2, s["device"]) == (1, 0)
+                acq_f2 = next(r for r in zf2["early_rows"] if r.get("run_counts") == d)
+                assert "contradictory_attempt" not in acq_f2["ineligible_reasons"]
+                cur_f2 = _reload_table(
+                    tmp_path, zf2, f"opus_f2_{blank_dev or 'none'}_{mask}_{step}"
+                )
+
+
+def test_r21_submission_retention_pending_stubs_and_order_parity(tmp_path: Path) -> None:
+    site = _load_site_module()
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    d = s["run_counts"]
+    x = "sha256:" + "4" * 64
+    y = "sha256:" + "5" * 64
+    a_base = _claim(s, counts_sha256=d, publication_permitted=True)
+    an = dict(a_base, attempt_id=AID)
 
     # R21-13: summary_counts matches build on superseded vs conflicting stubs.
     st_conflict_13 = script.attempt_row(dict(an, counts_sha256=x, status="failed"))
@@ -5393,7 +5471,7 @@ def test_r21_reconciliation_identity_permissions_and_reload_invariants(tmp_path:
                 zpub = script.build(None, early_rows=cur_f1, attempts=raw_f1)
                 assert _stats(zp, s["device"]) == want_priv
                 assert _stats(zpub, s["device"]) == want_pub
-                cur_f1 = _reload(zp, f"{case_name}_{mask}_{step}")
+                cur_f1 = _reload_table(tmp_path, zp, f"{case_name}_{mask}_{step}")
 
     # R21-15 & R21-16: empty-digest unnamed stubs stay distinct by explicit completion, and named
     # pending stubs honor explicit permissions.
@@ -5480,82 +5558,18 @@ def test_r21_reconciliation_identity_permissions_and_reload_invariants(tmp_path:
             assert _stats(z18, s["device"]) == (2, 1)
             assert _stats(z18_pub, s["device"]) == (2, 1)
             assert site.hardware_status(z18_pub)["count1"] == ["iqm"]
-            cur18 = _reload(z18, f"r21_18_{mask}_{step}")
-
-    # R21-19: first public JSON matches Markdown and reloads after fixed-point hardware upgrade.
-    sim_a19 = dict(
-        s,
-        counts=x,
-        run_counts=x,
-        attempt_id=AID,
-        extra_counts_sha256=[y],
-        source="simulated",
-        device_type="simulator",
-        publication_permitted=True,
-    )
-    sim_b19 = dict(
-        s,
-        counts=y,
-        run_counts=y,
-        attempt_id=None,
-        source="simulated",
-        device_type="simulator",
-        publication_permitted=None,
-    )
-    hw_st19 = script.attempt_row(
-        dict(an, counts_sha256=x, source="hardware", device_type="qpu", publication_permitted=False)
-    )
-    z19_pub = script.build(None, early_rows=[sim_a19, sim_b19, hw_st19])
-    assert z19_pub.get("early_rows", []) == [] and z19_pub["summary"]["distinct_runs"] == 0
-    assert s["device"] not in script.markdown(z19_pub, "R")
-
-    # Opus F-2: blank, whitespace, empty, or unknown stub device never contradicts across forms.
-    for blank_dev in (None, "", "   ", "unknown"):
-        ok_b = dict(an, device=blank_dev)
-        fail_b = {
-            k: v
-            for k, v in dict(an, status="failed", device=blank_dev).items()
-            if k != "counts_sha256"
-        }
-        for mask in ("RR", "RS", "SR", "SS"):
-            sav_f2 = [
-                script.attempt_row(r) for r, m in zip((ok_b, fail_b), mask, strict=True) if m == "S"
-            ]
-            raw_f2 = [r for r, m in zip((ok_b, fail_b), mask, strict=True) if m == "R"]
-            cur_f2 = [s, *sav_f2]
-            for step in range(3):
-                zf2 = script.build(
-                    None, early_rows=cur_f2, attempts=raw_f2, include_unpermitted=True
-                )
-                assert _stats(zf2, s["device"]) == (1, 0)
-                acq_f2 = next(r for r in zf2["early_rows"] if r.get("run_counts") == d)
-                assert "contradictory_attempt" not in acq_f2["ineligible_reasons"]
-                cur_f2 = _reload(zf2, f"opus_f2_{blank_dev or 'none'}_{mask}_{step}")
+            cur18 = _reload_table(tmp_path, z18, f"r21_18_{mask}_{step}")
 
 
-def test_r22_live_placeholders_direct_hardware_and_claimant_parity(tmp_path: Path) -> None:
+def _split_claims(
+    claims: list[dict[str, Any]] | tuple[dict[str, Any], ...], mask: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    pairs = list(zip(claims, mask, strict=True))
+    return [script.attempt_row(c) for c, m in pairs if m == "S"], [c for c, m in pairs if m == "R"]
+
+
+def test_r22_retired_placeholder_denies_live_hardware_permission(tmp_path: Path) -> None:
     site = _load_site_module()
-    s = _saved_early(attempt_id=None, interval_eligible=False)
-    d = s["run_counts"]
-    x = "sha256:" + "4" * 64
-    a_base = _claim(s, counts_sha256=d, publication_permitted=True)
-    an = dict(a_base, attempt_id=AID)
-    sim = dict(s, source="simulated", device_type="simulator", publication_permitted=None)
-
-    def _reload(z: dict[str, Any], name: str) -> list[dict[str, Any]]:
-        p = tmp_path / f"{name}.json"
-        p.write_bytes(script.write(z, p, "R")[p])
-        return script.load_early_rows(p)
-
-    def _split(
-        claims: list[dict[str, Any]], mask: str
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        pairs = list(zip(claims, mask, strict=True))
-        return [script.attempt_row(c) for c, m in pairs if m == "S"], [
-            c for c, m in pairs if m == "R"
-        ]
-
-    # R22-1: retired unnamed placeholder never authorizes a live hardware measurement via CLI.
     opts_unperm = {k: v for k, v in QUALIFIED_OPTIONS.items() if k != "publication_permitted"}
     c1 = _hardware(opts_unperm | {"scheduled_role": "scheduled"})
     p1 = {"device": "line", "scheduled_role": "scheduled", "counts_sha256": c1.sha256}
@@ -5567,7 +5581,7 @@ def test_r22_live_placeholders_direct_hardware_and_claimant_parity(tmp_path: Pat
     for mask in ("RRR", "RSR", "SRR", "SSR"):
         folder = tmp_path / f"r22_1_{mask}"
         _save(folder, c1, "one.counts.json")
-        ss1, rr1 = _split(claims1, mask)
+        ss1, rr1 = _split_claims(claims1, mask)
         for idx, rec in enumerate(rr1):
             (folder / f"{idx}.attempt.json").write_text(json.dumps(rec))
         early = folder / "saved.json"
@@ -5580,17 +5594,27 @@ def test_r22_live_placeholders_direct_hardware_and_claimant_parity(tmp_path: Pat
         assert site.hardware_status(z1)["weekly"] == 0
         assert "`line`" not in out.with_suffix(".md").read_text()
 
+
+def test_r22_unnamed_claimants_and_placeholder_bridges(tmp_path: Path) -> None:
+    site = _load_site_module()
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    d = s["run_counts"]
+    x = "sha256:" + "4" * 64
+    a_base = _claim(s, counts_sha256=d, publication_permitted=True)
+    an = dict(a_base, attempt_id=AID)
+    sim = dict(s, source="simulated", device_type="simulator", publication_permitted=None)
+
     # R22-3: identical failed no_counts records stay one claimant across all 4 storage forms.
     failed3 = dict(a_base, status="failed", ineligible_reason="no_counts")
     for mask in ("RR", "RS", "SR", "SS"):
-        ss3, rr3 = _split([failed3, failed3], mask)
+        ss3, rr3 = _split_claims([failed3, failed3], mask)
         cur3 = [s, *ss3]
         for step in range(3):
             z3_pub = script.build(None, early_rows=cur3, attempts=rr3)
             z3_priv = script.build(None, early_rows=cur3, attempts=rr3, include_unpermitted=True)
             assert _stats(z3_pub, s["device"]) == (1, 0)
             assert site.hardware_status(z3_pub)["count1"] == []
-            cur3 = _reload(z3_priv, f"r22_3_{mask}_{step}")
+            cur3 = _reload_table(tmp_path, z3_priv, f"r22_3_{mask}_{step}")
 
     # R22-4: live anonymous and named counts respect a saved failure bridged by a placeholder.
     for uid in (None, AID):
@@ -5605,7 +5629,7 @@ def test_r22_live_placeholders_direct_hardware_and_claimant_parity(tmp_path: Pat
         failed4 = dict(p4, counts_sha256=x, status="failed")
         bridge4 = dict(p4, counts_sha256=c4.sha256, extra_counts_sha256=[x])
         for mask in ("RR", "RS", "SR", "SS"):
-            ss4, rr4 = _split([failed4, bridge4], mask)
+            ss4, rr4 = _split_claims([failed4, bridge4], mask)
             z4 = script.build(folder4, early_rows=ss4, attempts=rr4)
             assert z4["rows"][0]["completion"] == "failed"
             assert site.hardware_status(z4)["weekly"] == 0
@@ -5619,52 +5643,16 @@ def test_r22_live_placeholders_direct_hardware_and_claimant_parity(tmp_path: Pat
         dict(an, status="failed", counts_sha256=x),
     ]
     for mask in ("SSRR", "RRRR", "SSSS"):
-        ss15, rr15 = _split(claims15, mask)
+        ss15, rr15 = _split_claims(claims15, mask)
         cur15 = [s, dict(s, counts=x, run_counts=x), *ss15]
         for step in range(3):
             z15_priv = script.build(None, early_rows=cur15, attempts=rr15, include_unpermitted=True)
             z15_pub = script.build(None, early_rows=cur15, attempts=rr15)
             assert _stats(z15_priv, s["device"]) == (3, 1)
             assert z15_pub["summary"]["distinct_runs"] == 1
-            cur15 = _reload(z15_priv, f"r22_15_{mask}_{step}")
+            cur15 = _reload_table(tmp_path, z15_priv, f"r22_15_{mask}_{step}")
             row_x15 = next(row for row in cur15 if row.get("counts") == x)
             assert row_x15["completion"] == "failed"
-
-    # R22-17: live direct hardware claim survives private save (plus R21-4 link-only control).
-    c17 = _hardware(QUALIFIED_OPTIONS | {"scheduled_role": "scheduled", "attempt_id": AID})
-    folder17 = tmp_path / "r22_17"
-    _save(folder17, c17, "one.counts.json")
-    (old17,) = script.build(folder17)["rows"]
-    xsim17 = dict(sim, run_counts=x, counts=x)
-    claim17 = {
-        "attempt_id": AID,
-        "status": "collected",
-        "device": "line",
-        "scheduled_role": "scheduled",
-        "source": "hardware",
-        "counts_sha256": x,
-    }
-    for mask in ("R", "S"):
-        ss17, rr17 = _split([claim17], mask)
-        first17 = script.build(
-            folder17, early_rows=[old17, *ss17], attempts=rr17, include_unpermitted=True
-        )
-        saved17 = _reload(first17, f"r22_17_{mask}")
-        now17 = script.build(folder17, early_rows=[old17, *ss17, xsim17], attempts=rr17)
-        next17 = script.build(None, early_rows=[*saved17, xsim17])
-        assert not any(row.get("counts") == x for row in now17.get("early_rows", []))
-        assert not any(row.get("counts") == x for row in next17.get("early_rows", []))
-        assert "p = 0.005" not in script.markdown(next17, "R")
-    link_only17 = {
-        "attempt_id": AID,
-        "status": "collected",
-        "device": "line",
-        "scheduled_role": "scheduled",
-        "source": "hardware",
-        "linked_counts_sha256": [x],
-    }
-    link_pub17 = script.build(folder17, early_rows=[old17, xsim17], attempts=[link_only17])
-    assert any(row.get("counts") == x for row in link_pub17.get("early_rows", []))
 
     # R22-20: pending row digest fields remain stable across reloads for RSS and SSR.
     both20 = dict(a_base, extra_counts_sha256=[x])
@@ -5674,7 +5662,7 @@ def test_r22_live_placeholders_direct_hardware_and_claimant_parity(tmp_path: Pat
         ([dict(a_base, status="failed"), both20, f20], "RSS", (True, False)),
         ([both20, u20, f20], "SSR", (False, True)),
     ):
-        ss20, rr20 = _split(claims20, mask)
+        ss20, rr20 = _split_claims(claims20, mask)
         cur20 = [s, *ss20]
         seen20: list[tuple[bool, bool]] = []
         for step in range(2):
@@ -5687,7 +5675,7 @@ def test_r22_live_placeholders_direct_hardware_and_claimant_parity(tmp_path: Pat
             seen20.append(
                 (pending20.get("run_counts") == d, d in pending20.get("linked_counts_sha256", []))
             )
-            cur20 = _reload(z20, f"r22_20_{mask}_{step}")
+            cur20 = _reload_table(tmp_path, z20, f"r22_20_{mask}_{step}")
         assert seen20 == [expected20, expected20]
 
     # R22-21: two-digest unspecified placeholder flags contradictory_attempt on build 0 and 1.
@@ -5708,39 +5696,72 @@ def test_r22_live_placeholders_direct_hardware_and_claimant_parity(tmp_path: Pat
                 for row in stubs21
             ]
         )
-        cur21 = _reload(
+        cur21 = _reload_table(
+            tmp_path,
             script.build(None, early_rows=cur21, attempts=raw21, include_unpermitted=True),
             f"r22_21_{step}",
         )
     assert seen21[0] == seen21[1] == [("complete", True), ("failed", True)]
 
 
-def test_r22_submission_identity_conflicts_timestamps_and_profile_persistence(
-    tmp_path: Path,
-) -> None:
+def test_r22_live_direct_hardware_claim_survives_private_save(tmp_path: Path) -> None:
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    x = "sha256:" + "4" * 64
+    sim = dict(s, source="simulated", device_type="simulator", publication_permitted=None)
+    c17 = _hardware(QUALIFIED_OPTIONS | {"scheduled_role": "scheduled", "attempt_id": AID})
+    folder17 = tmp_path / "r22_17"
+    _save(folder17, c17, "one.counts.json")
+    (old17,) = script.build(folder17)["rows"]
+    xsim17 = dict(sim, run_counts=x, counts=x)
+    claim17 = {
+        "attempt_id": AID,
+        "status": "collected",
+        "device": "line",
+        "scheduled_role": "scheduled",
+        "source": "hardware",
+        "counts_sha256": x,
+    }
+    for mask in ("R", "S"):
+        ss17, rr17 = _split_claims([claim17], mask)
+        first17 = script.build(
+            folder17, early_rows=[old17, *ss17], attempts=rr17, include_unpermitted=True
+        )
+        saved17 = _reload_table(tmp_path, first17, f"r22_17_{mask}")
+        now17 = script.build(folder17, early_rows=[old17, *ss17, xsim17], attempts=rr17)
+        next17 = script.build(None, early_rows=[*saved17, xsim17])
+        assert not any(row.get("counts") == x for row in now17.get("early_rows", []))
+        assert not any(row.get("counts") == x for row in next17.get("early_rows", []))
+        assert "p = 0.005" not in script.markdown(next17, "R")
+    link_only17 = {
+        "attempt_id": AID,
+        "status": "collected",
+        "device": "line",
+        "scheduled_role": "scheduled",
+        "source": "hardware",
+        "linked_counts_sha256": [x],
+    }
+    link_pub17 = script.build(folder17, early_rows=[old17, xsim17], attempts=[link_only17])
+    assert any(row.get("counts") == x for row in link_pub17.get("early_rows", []))
+
+
+def test_r22_submission_conflicts_and_unresolved_pending_claims(tmp_path: Path) -> None:
     s = _saved_early(attempt_id=None, interval_eligible=False)
     d = s["run_counts"]
     x = "sha256:" + "4" * 64
-    a_base = _claim(s, counts_sha256=d, publication_permitted=True)
-    an = dict(a_base, attempt_id=AID)
+    an = _claim(s, attempt_id=AID, counts_sha256=d, publication_permitted=True)
     fail_later = {"attempt_id": AID, "device": s["device"], "status": "failed"}
 
-    def _reload(z: dict[str, Any], name: str) -> list[dict[str, Any]]:
-        p = tmp_path / f"{name}.json"
-        p.write_bytes(script.write(z, p, "R")[p])
-        return script.load_early_rows(p)
-
     def _later_runs(z: dict[str, Any], name: str) -> int:
-        return script.build(None, early_rows=_reload(z, name), attempts=[fail_later])["summary"][
-            "distinct_runs"
-        ]
+        return script.build(
+            None, early_rows=_reload_table(tmp_path, z, name), attempts=[fail_later]
+        )["summary"]["distinct_runs"]
 
     # R22-5: prior conflicts block reconciliation across reloads for device/invalid-claim copies.
     for tag, change in (("dev", {"device": "other"}), ("inv", {"has_invalid_counts_claim": True})):
         cur5 = [s, script.attempt_row(dict(an, **change))]
         for step in range(2):
             z5 = script.build(None, early_rows=cur5, attempts=[an], include_unpermitted=True)
-            cur5 = _reload(z5, f"r22_5_{tag}_{step}")
+            cur5 = _reload_table(tmp_path, z5, f"r22_5_{tag}_{step}")
             acq5 = next(r for r in cur5 if r.get("run_counts") == d)
             assert acq5.get("reconciled_attempt_ids") is None
             assert _later_runs(z5, f"r22_5_later_{tag}_{step}") == 1
@@ -5756,7 +5777,7 @@ def test_r22_submission_identity_conflicts_timestamps_and_profile_persistence(
         z6 = script.build(folder6, early_rows=cur6, attempts=[raw6], include_unpermitted=True)
         assert z6["rows"][0].get("attempt_id") is None
         assert _stats(z6, "line") == (2, 0)
-        cur6 = _reload(z6, f"r22_6_{step}")
+        cur6 = _reload_table(tmp_path, z6, f"r22_6_{step}")
 
     # R22-7: selected live claim preserves the unresolved pending attempt across all 4 forms.
     for uid in (None, AID):
@@ -5771,10 +5792,7 @@ def test_r22_submission_identity_conflicts_timestamps_and_profile_persistence(
         good7 = dict(p7, counts_sha256=c7.sha256, status="collected", publication_permitted=True)
         bad7 = dict(p7, counts_sha256=x, status="failed")
         for mask in ("RR", "RS", "SR", "SS"):
-            ss7 = [
-                script.attempt_row(r) for r, m in zip((good7, bad7), mask, strict=True) if m == "S"
-            ]
-            rr7 = [r for r, m in zip((good7, bad7), mask, strict=True) if m == "R"]
+            ss7, rr7 = _split_claims([good7, bad7], mask)
             z7 = script.build(folder7, early_rows=ss7, attempts=rr7)
             assert _stats(z7, "line") == (2, 0)
 
@@ -5802,11 +5820,25 @@ def test_r22_submission_identity_conflicts_timestamps_and_profile_persistence(
             )
             assert _stats(z11, "line") == (2, 0)
 
+
+def test_r22_timestamps_profile_persistence_and_live_vs_saved_conflicts(tmp_path: Path) -> None:
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    d = s["run_counts"]
+    an = _claim(s, attempt_id=AID, counts_sha256=d, publication_permitted=True)
+    fail_later = {"attempt_id": AID, "device": s["device"], "status": "failed"}
+
+    def _later_runs(z: dict[str, Any], name: str) -> int:
+        return script.build(
+            None, early_rows=_reload_table(tmp_path, z, name), attempts=[fail_later]
+        )["summary"]["distinct_runs"]
+
     # R22-10: sole valid execution time survives stub merge and reload to block bad reconciliation.
     bad10 = script.attempt_row(dict(an, run_at="2027-01-04T10:00:01Z"))
     neutral10 = script.attempt_row(dict(an, device="IQM-Garnet"))
-    merged10 = _reload(
-        script.build(None, early_rows=[bad10, neutral10], include_unpermitted=True), "r22_10_pre"
+    merged10 = _reload_table(
+        tmp_path,
+        script.build(None, early_rows=[bad10, neutral10], include_unpermitted=True),
+        "r22_10_pre",
     )
     assert merged10[0]["run_at"] == "2027-01-04T10:00:01Z"
     for idx, stubs10 in enumerate(([bad10, neutral10], merged10)):
@@ -5879,7 +5911,7 @@ def test_r22_submission_identity_conflicts_timestamps_and_profile_persistence(
         assert "contradictory_attempt" in out18["ineligible_reasons"]
 
 
-def test_r22_direct_reports_hardware_physical_ids_devices_and_stubs(tmp_path: Path) -> None:
+def test_r22_direct_reports_hardware_closure_and_physical_id_conflicts() -> None:
     site = _load_site_module()
     s = _saved_early(attempt_id=None, interval_eligible=False)
     r = _saved_early(
@@ -5887,8 +5919,7 @@ def test_r22_direct_reports_hardware_physical_ids_devices_and_stubs(tmp_path: Pa
     )
     d = s["run_counts"]
     x = "sha256:" + "4" * 64
-    a_base = _claim(s, counts_sha256=d, publication_permitted=True)
-    an = dict(a_base, attempt_id=AID)
+    an = _claim(s, attempt_id=AID, counts_sha256=d, publication_permitted=True)
     sim = dict(s, source="simulated", device_type="simulator", publication_permitted=None)
 
     # R22-2: direct Markdown, summary_counts, build, and site agree across all 3 cross-list forms.
@@ -5933,6 +5964,32 @@ def test_r22_direct_reports_hardware_physical_ids_devices_and_stubs(tmp_path: Pa
             assert sm8["distinct_runs"] == expected_runs
             assert st8["weekly"] + st8["early"] == expected_runs
 
+    # R22-13: invalid or unhashable attempt_id never links hardware evidence in direct reports.
+    for uid, expect_hw in (
+        ("att_" + "z" * 16, False),
+        ("legacy", False),
+        ([], False),
+        ({}, False),
+        (AID, True),
+    ):
+        direct13 = dict(script.attempt_row(an), attempt_id=uid)
+        hw13 = dict(
+            script.attempt_row(dict(an, source="hardware", counts_sha256=x)), attempt_id=uid
+        )
+        given13 = [dict(sim, publication_permitted=True), direct13, hw13]
+        assert script.summary_counts(given13)["count_1_vendors"] == (1 if expect_hw else 0)
+        assert site.hardware_status({"rows": given13})["count1"] == (["iqm"] if expect_hw else [])
+
+
+def test_r22_direct_reports_devices_timestamps_and_matched_stubs(tmp_path: Path) -> None:
+    site = _load_site_module()
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    r = _saved_early(
+        attempt_id=None, scheduled_role="scheduled", interval_eligible=True, ineligible_reasons=[]
+    )
+    d = s["run_counts"]
+    an = _claim(s, attempt_id=AID, counts_sha256=d, publication_permitted=True)
+
     # R22-9: case-insensitive "unknown" and blank devices never conflict and retain real device.
     for dev in ("unknown", "UNKNOWN", "UnKnown", "  "):
         z9 = script.build(
@@ -5962,22 +6019,6 @@ def test_r22_direct_reports_hardware_physical_ids_devices_and_stubs(tmp_path: Pa
     ok_pair11 = [dict(r, run_at=s["run_at"]), dict(r, run_at=None)]
     assert script.summary_counts(ok_pair11)["count_2_devices"] == 1
     assert site.hardware_status({"rows": ok_pair11})["count2Devices"] == 1
-
-    # R22-13: invalid or unhashable attempt_id never links hardware evidence in direct reports.
-    for uid, expect_hw in (
-        ("att_" + "z" * 16, False),
-        ("legacy", False),
-        ([], False),
-        ({}, False),
-        (AID, True),
-    ):
-        direct13 = dict(script.attempt_row(an), attempt_id=uid)
-        hw13 = dict(
-            script.attempt_row(dict(an, source="hardware", counts_sha256=x)), attempt_id=uid
-        )
-        given13 = [dict(sim, publication_permitted=True), direct13, hw13]
-        assert script.summary_counts(given13)["count_1_vendors"] == (1 if expect_hw else 0)
-        assert site.hardware_status({"rows": given13})["count1"] == (["iqm"] if expect_hw else [])
 
     # R22-19: direct reports apply matched failed stub before suppressing it.
     one19 = dict(r, attempt_id=AID)
@@ -6248,9 +6289,24 @@ def test_r23_6_live_pending_inventories_consistent_across_forms(tmp_path: Path, 
     )
 
 
-def test_r23_6_named_live_unnamed_stub_keeps_stable_target_on_reload(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("case_name", "named_status", "unnamed_has_status", "want"),
+    [
+        ("p3_19", "collected", True, (3, 1)),
+        ("p3_20", "collected", False, (3, 1)),
+        ("p4_19", "failed", True, (3, 0)),
+        ("p4_20", "failed", False, (3, 0)),
+    ],
+)
+def test_r23_6_named_live_unnamed_stub_keeps_stable_target_on_reload(
+    tmp_path: Path,
+    case_name: str,
+    named_status: str,
+    unnamed_has_status: bool,
+    want: tuple[int, int],
+) -> None:
     x = "sha256:" + "4" * 64
-    folder = tmp_path / "p3_19"
+    folder = tmp_path / case_name
     c = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="scheduled", attempt_id=AID))
     _save(folder, c, "one.counts.json")
     p = {
@@ -6259,18 +6315,214 @@ def test_r23_6_named_live_unnamed_stub_keeps_stable_target_on_reload(tmp_path: P
         "status": "collected",
         "counts_sha256": c.sha256,
     }
-    ss = [script.attempt_row(dict(p, attempt_id=AID, counts_sha256=x))]
-    raw = [dict(p, extra_counts_sha256=[x])]
+    ss = [script.attempt_row(dict(p, attempt_id=AID, status=named_status, counts_sha256=x))]
+    raw_item = dict(p, extra_counts_sha256=[x])
+    if not unnamed_has_status:
+        raw_item.pop("status")
+    raw = [raw_item]
     seen_targets: list[list[str | None]] = []
     for step in range(3):
         z = script.build(folder, early_rows=ss, attempts=raw, include_unpermitted=True)
+        z_pub = script.build(folder, early_rows=ss, attempts=raw)
+        assert _stats(z, "line") == want
+        assert z_pub["summary"] == script.summary_counts(z_pub["rows"], z_pub.get("early_rows", []))
         u_stubs = [
             r
             for r in z["rows"] + z.get("early_rows", [])
             if "no_counts" in r.get("ineligible_reasons", []) and r.get("attempt_id") != AID
         ]
         seen_targets.append([r.get("run_counts") for r in u_stubs])
-        path = tmp_path / f"p3_19_{step}.json"
-        path.write_bytes(script.write(z, path, "R")[path])
-        ss = script.load_early_rows(path)
+        ss = _reload_table(tmp_path, z, f"{case_name}_{step}")
     assert seen_targets == [[c.sha256], [c.sha256], [c.sha256]]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "pair_fn", "want"),
+    [
+        (
+            "p2_29_role_conflict",
+            lambda a: (dict(a, publication_permitted=True), dict(a, scheduled_role="trial")),
+            (1, 1),
+        ),
+        (
+            "p27_27_sim_source",
+            lambda a: (
+                {k: v for k, v in dict(a, source="simulated").items() if k != "status"},
+                {k: v for k, v in dict(a, source="simulated").items() if k != "status"},
+            ),
+            (1, 1),
+        ),
+        (
+            "p14_14_other_device",
+            lambda a: (dict(a, device="other"), dict(a, device="other")),
+            (1, 1),
+        ),
+        (
+            "p2_25_invalid_claim",
+            lambda a: (dict(a, publication_permitted=True), dict(a, has_invalid_counts_claim=True)),
+            (1, 1),
+        ),
+        (
+            "p1_27_genuine_failure",
+            lambda a: (
+                dict(a, status="failed"),
+                {k: v for k, v in dict(a, source="simulated").items() if k != "status"},
+            ),
+            (1, 0),
+        ),
+        (
+            "p29_31_trial_and_failure",
+            lambda a: (
+                dict(a, scheduled_role="trial"),
+                dict(a, status="failed", publication_permitted=True),
+            ),
+            (1, 0),
+        ),
+    ],
+)
+def test_r24_1_pure_exact_digest_conflicts_give_single_attempt(
+    tmp_path: Path,
+    case_name: str,
+    pair_fn: Any,
+    want: tuple[int, int],
+) -> None:
+    folder = tmp_path / case_name
+    c = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="scheduled"))
+    _save(folder, c, "one.counts.json")
+    base = {
+        "attempt_id": AID,
+        "device": "line",
+        "scheduled_role": "scheduled",
+        "status": "collected",
+        "counts_sha256": c.sha256,
+    }
+    pair = pair_fn(base)
+    for mask in ("RR", "RS", "SR", "SS"):
+        ss, rr = _split_claims(pair, mask)
+        for step in range(3):
+            z_priv = script.build(folder, early_rows=ss, attempts=rr, include_unpermitted=True)
+            z_pub = script.build(folder, early_rows=ss, attempts=rr)
+            assert _stats(z_priv, "line") == want, (case_name, mask, step)
+            assert _stats(z_pub, "line") == want, (case_name, mask, step)
+            assert z_pub["summary"] == script.summary_counts(
+                z_pub["rows"], z_pub.get("early_rows", [])
+            )
+            md = script.markdown(z_pub, "R")
+            assert f"| `line` | {want[0]} | {want[1]} |" in md
+            for r in (*z_priv["rows"], *z_priv.get("early_rows", [])):
+                assert "has_unresolved_id_only" not in r
+            ss = _reload_table(tmp_path, z_priv, f"{case_name}_{mask}_{step}")
+
+
+def test_r24_1_unresolved_id_only_marker_persists_through_reloads(tmp_path: Path) -> None:
+    # Live (0, 15) across all 4 storage forms keeps has_unresolved_id_only=True through 2 reloads.
+    folder = tmp_path / "live_0_15"
+    c = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="scheduled"))
+    _save(folder, c, "one.counts.json")
+    p = {
+        "attempt_id": AID,
+        "device": "line",
+        "scheduled_role": "scheduled",
+        "status": "collected",
+        "counts_sha256": c.sha256,
+    }
+    bad_id = {
+        "attempt_id": AID,
+        "scheduled_role": "scheduled",
+        "status": "failed",
+        "device": "other",
+    }
+    for mask in ("RR", "RS", "SR", "SS"):
+        ss, rr = _split_claims([p, bad_id], mask)
+        for step in range(3):
+            z = script.build(folder, early_rows=ss, attempts=rr, include_unpermitted=True)
+            assert _stats(z, "line") == (2, 0)
+            stubs = [
+                r for r in z.get("early_rows", []) if "no_counts" in r.get("ineligible_reasons", [])
+            ]
+            assert len(stubs) == 1 and stubs[0].get("has_unresolved_id_only") is True
+            ss = _reload_table(tmp_path, z, f"live_0_15_{mask}_{step}")
+
+    # Saved R23-4 (case 1934) keeps has_unresolved_id_only=True through both reloads even with no
+    # new raw attempts on later reloads.
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    d = s["run_counts"]
+    x = "sha256:" + "4" * 64
+    an = _claim(s, attempt_id=AID, counts_sha256=d, publication_permitted=True)
+    id_only = {k: v for k, v in an.items() if k != "counts_sha256"}
+    saved = [s, script.attempt_row(dict(an, linked_counts_sha256=[x]))]
+    for step, raw_step in enumerate(([id_only, id_only], [], [])):
+        z1934 = script.build(None, early_rows=saved, attempts=raw_step, include_unpermitted=True)
+        assert _stats(z1934, s["device"]) == (2, 1)
+        stubs1934 = [
+            r for r in z1934.get("early_rows", []) if "no_counts" in r.get("ineligible_reasons", [])
+        ]
+        assert len(stubs1934) == 1 and stubs1934[0].get("has_unresolved_id_only") is True
+        saved = _reload_table(tmp_path, z1934, f"saved_1934_{step}")
+
+
+def test_r24_1_direct_reports_distinguish_compatible_and_incompatible_id_only_copies() -> None:
+    site = _load_site_module()
+    s = _saved_early(attempt_id=None, interval_eligible=False)
+    d = s["run_counts"]
+    an = _claim(s, attempt_id=AID, counts_sha256=d, publication_permitted=True)
+    id_ok = {k: v for k, v in an.items() if k != "counts_sha256"}
+    id_bad = dict(id_ok, scheduled_role="trial")
+    st_d = script.attempt_row(an)
+    st_id_ok = script.attempt_row(id_ok)
+    st_id_bad = script.attempt_row(id_bad)
+    st_d_trial = script.attempt_row(dict(an, scheduled_role="trial"))
+
+    for stubs, want, want_count1 in (
+        ([st_d, st_id_ok], (1, 1), ["iqm"]),
+        ([st_d, st_id_bad], (2, 1), []),
+        ([st_d, st_d_trial], (1, 1), []),
+    ):
+        sm = script.summary_counts([s], stubs)
+        dev = sm["per_device"][s["device"]]
+        assert (dev["attempted"], dev["acquired"]) == want
+        md = script.markdown({"rows": [s], "early_rows": stubs}, "R")
+        assert f"| `{s['device']}` | {want[0]} | {want[1]} |" in md
+        assert md.count(f"| `{s['device']}` | iqm |") == want[0]
+        assert (
+            site.hardware_status({"rows": [s], "early_rows": stubs})["count1"]
+            == want_count1
+            == sm["count_1_vendor_names"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("mask", "want_aid"),
+    [("RR", AID), ("RS", None), ("SR", AID), ("SS", None)],
+)
+def test_r24_2_permission_change_keeps_single_attempt_and_denial(
+    tmp_path: Path, mask: str, want_aid: str | None
+) -> None:
+    folder = tmp_path / f"r24_2_{mask}"
+    c = _hardware(dict(QUALIFIED_OPTIONS, scheduled_role="scheduled"))
+    _save(folder, c, "one.counts.json")
+    base = {
+        "attempt_id": AID,
+        "device": "line",
+        "scheduled_role": "scheduled",
+        "status": "collected",
+        "counts_sha256": c.sha256,
+    }
+    perm_id = {
+        k: v for k, v in dict(base, publication_permitted=True).items() if k != "counts_sha256"
+    }
+    deny_d = dict(base, publication_permitted=False)
+    ss, rr = _split_claims([perm_id, deny_d], mask)
+    for step in range(3):
+        z_priv = script.build(folder, early_rows=ss, attempts=rr, include_unpermitted=True)
+        z_pub = script.build(folder, early_rows=ss, attempts=rr)
+        assert _stats(z_priv, "line") == (1, 1), (mask, step)
+        assert z_pub["summary"]["distinct_runs"] == 0, (mask, step)
+        acq = z_priv["rows"][0]
+        assert acq.get("attempt_id") == want_aid
+        assert acq.get("publication_permitted") is False
+        assert "contradictory_attempt" not in acq.get("ineligible_reasons", [])
+        for r in (*z_priv["rows"], *z_priv.get("early_rows", [])):
+            assert "contradictory_attempt" not in r.get("ineligible_reasons", [])
+            assert "has_unresolved_id_only" not in r
+        ss = _reload_table(tmp_path, z_priv, f"r24_2_{mask}_{step}")

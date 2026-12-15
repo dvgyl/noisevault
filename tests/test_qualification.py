@@ -2228,26 +2228,50 @@ def test_historical_ibm_exception_excludes_no_counts_stubs_and_honors_singular_r
         )
         is not None
     )
-    anon_row = dict(valid_row, attempt_id=None)
-    assert validate_saved_row_fields(anon_row | {"ambiguous_claimants": True}) is None
-    assert validate_saved_row_fields(anon_row | {"ambiguous_claimants": False}) is None
-    assert validate_saved_row_fields(anon_row | {"ambiguous_claimants": 1}) is not None
-    assert validate_saved_row_fields(anon_row | {"ambiguous_claimants": "true"}) is not None
-    assert (
-        validate_saved_row_fields(valid_row | {"attempt_id": aid_a, "ambiguous_claimants": True})
-        is not None
-    )
-    stub_row = dict(
-        anon_row,
-        counts=None,
-        run_counts=None,
-        ineligible_reasons=["no_counts"],
-        ambiguous_claimants=True,
-    )
-    assert validate_saved_row_fields(stub_row) is not None
 
     # R5 / Opus F-2: missing, blank, or unknown device strings do not contradict counts device.
     counts_garnet = _garnet_program_set({"shots": 200})
     for blank_dev in (None, "", "   ", "unknown", "UNKNOWN"):
         assert attempt_contradicts(counts_garnet, {"device": blank_dev}) is False
     assert attempt_contradicts(counts_garnet, {"device": "other_qpu"}) is True
+
+
+def test_validate_saved_row_boolean_markers() -> None:
+    """Optional boolean markers accept false/null as inactive and enforce strict target rules."""
+    from noisevault.qualification import validate_saved_row_fields
+
+    aid_a = "att_" + "a" * 16
+    digest = "sha256:" + "1" * 64
+    anon_acq = {
+        "counts": digest,
+        "run_counts": digest,
+        "attempt_id": None,
+        "ineligible_reasons": [],
+    }
+    named_acq = dict(anon_acq, attempt_id=aid_a)
+    unnamed_stub = {
+        "counts": None,
+        "run_counts": None,
+        "attempt_id": None,
+        "ineligible_reasons": ["no_counts"],
+    }
+    named_stub = dict(unnamed_stub, attempt_id=aid_a)
+
+    for marker in ("ambiguous_claimants", "has_unresolved_id_only"):
+        for base in (anon_acq, named_acq, unnamed_stub, named_stub):
+            assert validate_saved_row_fields(base | {marker: False}) is None
+            assert validate_saved_row_fields(base | {marker: None}) is None
+            for bad in (1, 0, "true", []):
+                assert validate_saved_row_fields(base | {marker: bad}) is not None
+
+    # ambiguous_claimants: true is valid only on an anonymous acquisition.
+    assert validate_saved_row_fields(anon_acq | {"ambiguous_claimants": True}) is None
+    assert validate_saved_row_fields(named_acq | {"ambiguous_claimants": True}) is not None
+    assert validate_saved_row_fields(unnamed_stub | {"ambiguous_claimants": True}) is not None
+    assert validate_saved_row_fields(named_stub | {"ambiguous_claimants": True}) is not None
+
+    # has_unresolved_id_only: true is valid only on a named no_counts stub.
+    assert validate_saved_row_fields(named_stub | {"has_unresolved_id_only": True}) is None
+    assert validate_saved_row_fields(unnamed_stub | {"has_unresolved_id_only": True}) is not None
+    assert validate_saved_row_fields(anon_acq | {"has_unresolved_id_only": True}) is not None
+    assert validate_saved_row_fields(named_acq | {"has_unresolved_id_only": True}) is not None

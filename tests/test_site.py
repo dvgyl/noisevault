@@ -922,12 +922,8 @@ def test_site_rejects_duplicate_json_keys_and_matches_table_on_secondary_digests
     )
 
 
-def test_site_round23_shared_reconciliation_ambiguity_calibration_and_r21_13() -> None:
-    """R23-1, R23-2, and R23-3: site uses the shared direct-report reconciliation."""
-    aid_a = "att_" + "a" * 16
-    d1 = "sha256:" + "b" * 64
-    d2 = "sha256:" + "4" * 64
-    base_hw: dict[str, Any] = {
+def _site_base_hardware_row(digest: str, **overrides: Any) -> dict[str, Any]:
+    return {
         "device": "iqm_garnet",
         "vendor": "iqm",
         "technology": "superconducting",
@@ -945,20 +941,25 @@ def test_site_round23_shared_reconciliation_ambiguity_calibration_and_r21_13() -
         "tvd_profile": 0.05,
         "p_value": 0.005,
         "publication_permitted": True,
-        "counts": d1,
-        "run_counts": d1,
+        "counts": digest,
+        "run_counts": digest,
         "attempt_id": None,
+        **overrides,
     }
 
-    # R23-1: per-acquisition ambiguous_claimants preserves competing-claimant ambiguity on d1 while
-    # allowing the same failed stub claiming [d1, d2] to fail unambiguous d2.
-    acq_d1 = dict(
-        base_hw,
+
+def test_site_r23_1_per_acquisition_ambiguity() -> None:
+    """Per-acquisition ambiguous_claimants keeps d1 ambiguous while failing unambiguous d2."""
+    aid_a = "att_" + "a" * 16
+    d1 = "sha256:" + "b" * 64
+    d2 = "sha256:" + "4" * 64
+    acq_d1 = _site_base_hardware_row(
+        d1,
         interval_eligible=False,
         ineligible_reasons=["contradictory_attempt"],
         ambiguous_claimants=True,
     )
-    acq_d2 = dict(base_hw, counts=d2, run_counts=d2, interval_eligible=False)
+    acq_d2 = _site_base_hardware_row(d2, interval_eligible=False)
     failed_dx = TABLES.attempt_row(
         {
             "attempt_id": aid_a,
@@ -971,11 +972,15 @@ def test_site_round23_shared_reconciliation_ambiguity_calibration_and_r21_13() -
         }
     )
     failed_dx["run_counts"] = d1
-    st_r1 = SITE.hardware_status({"rows": [acq_d1, acq_d2], "early_rows": [failed_dx]})
-    assert st_r1["weekly"] == 1 and st_r1["count1"] == ["iqm"]
+    st = SITE.hardware_status({"rows": [acq_d1, acq_d2], "early_rows": [failed_dx]})
+    assert st["weekly"] == 1 and st["count1"] == ["iqm"]
 
-    # R23-2: saved stub carrying calibration_missing never cancels a bound acquisition's Count 2.
-    bound_named = dict(base_hw, attempt_id=aid_a)
+
+def test_site_r23_2_bound_calibration_with_saved_stub() -> None:
+    """A saved stub carrying calibration_missing never cancels a bound acquisition's Count 2."""
+    aid_a = "att_" + "a" * 16
+    d1 = "sha256:" + "b" * 64
+    bound_named = _site_base_hardware_row(d1, attempt_id=aid_a)
     ok_stub = TABLES.attempt_row(
         {
             "attempt_id": aid_a,
@@ -987,12 +992,16 @@ def test_site_round23_shared_reconciliation_ambiguity_calibration_and_r21_13() -
         }
     )
     assert "calibration_missing" in ok_stub["ineligible_reasons"]
-    st_r2 = SITE.hardware_status({"rows": [bound_named], "early_rows": [ok_stub]})
-    assert st_r2["weekly"] == 1 and st_r2["count2Devices"] == 1
+    st = SITE.hardware_status({"rows": [bound_named], "early_rows": [ok_stub]})
+    assert st["weekly"] == 1 and st["count2Devices"] == 1
 
-    # R23-3: incompatible ID-only failures never apply to a previously reconciled anonymous row.
-    reconciled_early = dict(
-        base_hw,
+
+def test_site_r23_3_incompatible_id_only_failure_keeps_reconciled_run() -> None:
+    """Incompatible ID-only failures never apply to a previously reconciled anonymous row."""
+    aid_a = "att_" + "a" * 16
+    d1 = "sha256:" + "b" * 64
+    reconciled_early = _site_base_hardware_row(
+        d1,
         scheduled_role="early",
         interval_eligible=False,
         linked_attempt_ids=[aid_a],
@@ -1013,5 +1022,38 @@ def test_site_round23_shared_reconciliation_ambiguity_calibration_and_r21_13() -
             }
             | change
         )
-        st_r3 = SITE.hardware_status({"rows": [], "early_rows": [reconciled_early, bad_fail]})
-        assert st_r3["early"] == 1 and st_r3["count1"] == ["iqm"]
+        st = SITE.hardware_status({"rows": [], "early_rows": [reconciled_early, bad_fail]})
+        assert st["early"] == 1 and st["count1"] == ["iqm"]
+
+
+def test_site_r24_1_direct_reports_id_only_and_pure_digest_conflicts() -> None:
+    """Site hardware status matches summary_counts on ID-only and pure exact-digest conflicts."""
+    aid_a = "att_" + "a" * 16
+    d1 = "sha256:" + "b" * 64
+    anon = _site_base_hardware_row(d1)
+    base_att = {
+        "attempt_id": aid_a,
+        "device": "iqm_garnet",
+        "scheduled_role": "scheduled",
+        "status": "collected",
+        "counts_sha256": d1,
+        "publication_permitted": True,
+    }
+    st_d = TABLES.attempt_row(base_att)
+    st_d_trial = TABLES.attempt_row(dict(base_att, scheduled_role="trial"))
+    st_id_ok = TABLES.attempt_row({k: v for k, v in base_att.items() if k != "counts_sha256"})
+    st_id_bad = TABLES.attempt_row(
+        {k: v for k, v in dict(base_att, scheduled_role="trial").items() if k != "counts_sha256"}
+    )
+    for stubs, want_attempted, want_count1, want_count2 in (
+        ([st_d, st_id_ok], 1, ["iqm"], 1),
+        ([st_d, st_id_bad], 2, [], 0),
+        ([st_d, st_d_trial], 1, [], 0),
+    ):
+        table = {"rows": [anon], "early_rows": stubs}
+        st = SITE.hardware_status(table)
+        sm = TABLES.summary_counts([anon], stubs)
+        assert st["weekly"] == 1
+        assert st["count1"] == want_count1 == sm["count_1_vendor_names"]
+        assert st["count2Devices"] == want_count2 == sm["count_2_devices"]
+        assert sm["per_device"]["iqm_garnet"]["attempted"] == want_attempted

@@ -2247,6 +2247,7 @@ def validate_saved_row_fields(
         "source_unspecified",
         "has_invalid_counts_claim",
         "ambiguous_claimants",
+        "has_unresolved_id_only",
     ):
         val = row.get(marker)
         if val is not None and not isinstance(val, bool):
@@ -2262,6 +2263,10 @@ def validate_saved_row_fields(
         not is_acq or is_unique_attempt_id(row.get("attempt_id"))
     ):
         return "saved row field 'ambiguous_claimants' may be true only on an anonymous acquisition"
+    if row.get("has_unresolved_id_only") is True and (
+        is_acq or not is_unique_attempt_id(row.get("attempt_id"))
+    ):
+        return "saved row field 'has_unresolved_id_only' may be true only on a named no_counts stub"
     if row.get("status_unspecified") is True and (is_acq or row.get("completion") != "failed"):
         return "saved row field 'status_unspecified' may be true only on a failed no_counts stub"
     if row.get("scheduled_role_unspecified") is True and (
