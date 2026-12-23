@@ -226,7 +226,7 @@ def test_sycamore_gets_its_own_calibration_in_cirq() -> None:
     circuit = cirq.Circuit(
         cirq.PhasedXPowGate(phase_exponent=0.5, exponent=0.5)(a), cirq_google.SYC(a, b)
     )
-    rho = cirq.DensityMatrixSimulator(noise=model).simulate(circuit).final_density_matrix
+    rho = cirq.DensityMatrixSimulator().simulate(circuit.with_noise(model)).final_density_matrix
     assert np.trace(rho @ rho).real < 0.999  # the gate's calibrated noise was applied
 
 
@@ -268,7 +268,7 @@ def test_cirq_google_before_1_6_says_to_upgrade(monkeypatch: pytest.MonkeyPatch)
             f"cirq-google {cirq_google.__version__} has no {name} calibration with a noise"
             " conversion"
         )
-        assert info.value.hint == "pip install -U 'cirq-google>=1.6'"
+        assert info.value.hint == "pip install -U 'cirq-google>=1.6,<1.8'"
 
 
 def test_missing_cirq_google_gives_an_install_command_that_works(monkeypatch) -> None:

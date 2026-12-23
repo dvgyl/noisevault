@@ -62,8 +62,9 @@ ZZ = np.diag([1.0, -1.0, -1.0, 1.0])
 
 def expectation(circuit: cirq.Circuit, noise_model: cirq.NoiseModel | None = noise) -> float:
     """The exact <ZZ> of the final state of the circuit under the noise model."""
-    simulator = cirq.DensityMatrixSimulator(noise=noise_model)
-    rho = simulator.simulate(native(circuit), qubit_order=[a, b]).final_density_matrix
+    noisy_circuit = native(circuit).with_noise(noise_model)  # None adds no noise
+    simulator = cirq.DensityMatrixSimulator()
+    rho = simulator.simulate(noisy_circuit, qubit_order=[a, b]).final_density_matrix
     return float(np.real(np.trace(rho @ ZZ)))
 
 

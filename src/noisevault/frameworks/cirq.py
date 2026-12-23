@@ -173,8 +173,8 @@ _BY_CLASS = _registry_by_class()
 _OWN_GATES: dict[type, str] = {ECRGate: "ecr"}
 _RESOLVE_FIRST = (
     "Resolve the parameters before you add noise: cirq.resolve_parameters(circuit,"
-    " params).with_noise(model). You can also give the parameterized circuit and its sweep to a"
-    " simulator made with noise=model, which resolves them first"
+    " params).with_noise(model). With Cirq before 1.8, you can also give the parameterized circuit"
+    " and its sweep to a simulator made with noise=model, which resolves them first"
 )
 
 
@@ -311,9 +311,13 @@ def _keyed_layout(layout: CirqLayout) -> dict[cirq.Qid, int]:
 class NoiseVaultNoiseModel(cirq.NoiseModel):
     """A profile's noise as a Cirq noise model. ``.report`` says what the export reproduced.
 
-    Use the model with ``cirq.DensityMatrixSimulator(noise=model)`` (exact) or
-    ``cirq.Simulator(noise=model)`` (sampled trajectories). The report adds events, such as
-    gates that got typical noise, each time Cirq simulates a circuit.
+    Simulate ``circuit.with_noise(model)`` on ``cirq.DensityMatrixSimulator()`` (exact) or
+    ``cirq.Simulator()`` (sampled trajectories). The report adds events, such as gates that got
+    typical noise, each time the model builds a noisy circuit.
+
+    With Cirq before 1.8, you can also make the simulator with ``noise=model``. A Cirq 1.8
+    simulator asks for the noise of one moment at a time. The noise of a moment depends on the
+    full circuit, so the model then raises ``UnsupportedEffect``.
 
     Readout error is classical: a mid-circuit measurement reports a flipped bit and leaves the
     qubit in its true state (a ``confusion_map``). A terminal measurement gets the same
@@ -323,13 +327,14 @@ class NoiseVaultNoiseModel(cirq.NoiseModel):
     state that ``simulate()`` returns includes the flips. To inspect states, use
     ``readout=False`` or remove the final measurements.
 
-    A simulator's ``run()`` samples every repetition from one simulation when it can. The
-    density-matrix simulator does so when no gate acts on a qubit after a measurement of that
-    qubit. If such a circuit measures a qubit more than one time, the results of that qubit
-    share one readout flip. Each result alone has the exact readout error, and the report
-    records the approximation. ``cirq.Simulator`` samples a circuit of measurements only from
-    one simulation. There, the model raises ``UnsupportedEffect`` if a measured qubit has
-    readout error, because each flip would occur in every repetition or in none.
+    The ``run()`` of a simulator made with ``noise=model`` samples every repetition from one
+    simulation when it can. The density-matrix simulator does so when no gate acts on a qubit
+    after a measurement of that qubit. If such a circuit measures a qubit more than one time,
+    the results of that qubit share one readout flip. Each result alone has the exact readout
+    error, and the report records the approximation. ``cirq.Simulator`` samples a circuit of
+    measurements only from one simulation. There, the model raises ``UnsupportedEffect`` if a
+    measured qubit has readout error, because each flip would occur in every repetition or in
+    none.
     ``circuit.with_noise(model)`` on a simulator without ``noise`` has neither limit.
 
     Report events count each noisy circuit that the model builds, not shots or runs. Cirq asks
@@ -349,6 +354,7 @@ class NoiseVaultNoiseModel(cirq.NoiseModel):
         unknown_gates: UnknownGates,
         readout: bool,
     ) -> None:
+        _refuse_untested_cirq()
         self.profile = profile
         self.report = report
         self._table = profile.table
@@ -407,6 +413,17 @@ class NoiseVaultNoiseModel(cirq.NoiseModel):
             self._moment = None
         self._last = (moments, type(simulator), noisy)
         return noisy
+
+    def noisy_moment(self, moment: cirq.Moment, system_qubits: Sequence[cirq.Qid]) -> cirq.OP_TREE:
+        """Always refused. One moment does not show if a measurement is terminal, or which herald
+        keys are in use."""
+        raise UnsupportedEffect(
+            "the noise of a single moment. From Cirq 1.8 on, a simulator made with noise=model asks"
+            f" for it, and this is Cirq {cirq.__version__}. Readout flips and herald keys depend on"
+            " the full circuit, so they would be wrong",
+            hint="simulate circuit.with_noise(model) on a simulator without noise, or install"
+            " 'cirq-core<1.8'",
+        )
 
     def noisy_operation(self, operation: cirq.Operation) -> cirq.OP_TREE:
         """The operation followed by its noise. A measurement gets a ``confusion_map``."""
@@ -725,6 +742,19 @@ def _assignment_kraus(matrix: np.ndarray) -> list[np.ndarray]:
     return ops
 
 
+def _refuse_untested_cirq() -> None:
+    """Refuse a Cirq release that is not tested, or that gives no version. A new release can call
+    noise models in a new way, as 1.8 did."""
+    raw = getattr(cirq, "__version__", None)
+    match = re.match(r"(\d+)\.(\d+)", raw) if isinstance(raw, str) else None
+    if match is None or not ((1, 5) <= (int(match[1]), int(match[2])) < (1, 9)):
+        shown = raw if isinstance(raw, str) and raw.strip() else "unknown"
+        raise ImportError(
+            f"the Cirq export supports cirq-core >=1.5,<1.9, and cirq-core {shown} is"
+            f" installed: {install_hint('cirq')}"
+        )
+
+
 def to_cirq(
     profile: Profile,
     *,
@@ -741,8 +771,10 @@ def to_cirq(
     enabled qubits have those coords, the model raises LayoutError.
     ``unknown_gates="typical"`` gives gates the profile does not calibrate the noise of its
     typical native gate, with one report entry and one warning per gate. ``"error"`` raises
-    an error instead. ``readout=False`` leaves measurements noiseless.
+    an error instead. ``readout=False`` leaves measurements noiseless. Cirq before 1.5, and Cirq
+    1.9 and later, raise ImportError, because the export is not tested with them.
     """
+    _refuse_untested_cirq()
     if unknown_gates not in get_args(UnknownGates):
         raise ValueError(f"unknown_gates={unknown_gates!r}: choose 'typical' or 'error'")
     if not isinstance(readout, bool):

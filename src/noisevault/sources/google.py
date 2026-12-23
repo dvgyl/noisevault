@@ -99,7 +99,7 @@ def from_cirq_google(processor_id: str) -> Profile:
         raise SourceUnavailable(
             f"cirq-google {cirq_google.__version__} has no {name} calibration with a noise"
             " conversion",
-            hint="pip install -U 'cirq-google>=1.6'",
+            hint="pip install -U 'cirq-google>=1.6,<1.8'",
         )
     calibration = factory.load_median_device_calibration(name)
     properties = factory.load_device_noise_properties(name)

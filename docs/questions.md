@@ -114,7 +114,7 @@ import noisevault as nv
 model = nv.load("ibm_fez").to_cirq()
 a, b = cirq.LineQubit.range(2)
 circuit = cirq.Circuit(cirq.H(a), cirq.CNOT(a, b), cirq.measure(a, b, key="m"))
-cirq.DensityMatrixSimulator(noise=model, seed=1).run(circuit, repetitions=100)
+cirq.DensityMatrixSimulator(seed=1).run(circuit.with_noise(model), repetitions=100)
 print(model.report.summary())
 # NoiseVault ... -> cirq ...: ibm_fez (nv:06404cefa54f)
 # ...
@@ -125,6 +125,7 @@ print(model.report.summary())
 # used: h took the typical native gate's noise once; cx took the typical native gate's noise once
 ```
 
+Use `circuit.with_noise(model)` in Cirq, because `noise=model` on a simulator needs Cirq before 1.8 ([Frameworks](frameworks.md#cirq)).
 Compile to native gates for accurate gate counts, or pass `unknown_gates="error"` to forbid non-native fallbacks.
 Save `model.report.to_dict()` beside your results.
 

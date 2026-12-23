@@ -1399,8 +1399,9 @@ def test_a_refusal_offers_cirq_for_an_ideal_native_cirq_runs() -> None:
     )
     a, b = cirq.LineQubit.range(2)
     circuit = cirq.Circuit(cirq.H(a), cirq.FSimGate(0.5, 0.3)(a, b), cirq.measure(a, b, key="m"))
-    simulator = cirq.DensityMatrixSimulator(noise=profile.to_cirq())
-    assert len(simulator.run(circuit, repetitions=10).measurements["m"]) == 10
+    noisy = circuit.with_noise(profile.to_cirq())
+    result = cirq.DensityMatrixSimulator().run(noisy, repetitions=10)
+    assert len(result.measurements["m"]) == 10
 
 
 def _cirq_runs_a_gate(profile: Profile, arity: int) -> bool:
@@ -1411,8 +1412,8 @@ def _cirq_runs_a_gate(profile: Profile, arity: int) -> bool:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NoiseApproximationWarning)
         try:
-            simulator = cirq.DensityMatrixSimulator(noise=profile.to_cirq())
-            simulator.run(circuit, repetitions=10)
+            noisy = circuit.with_noise(profile.to_cirq())
+            cirq.DensityMatrixSimulator().run(noisy, repetitions=10)
         except NoiseVaultError:
             return False
     return True
@@ -1669,7 +1670,8 @@ def test_the_sqrt_iswap_cost_note_names_steps_that_run() -> None:
     assert sum(op.gate == cirq.SQRT_ISWAP for op in google.all_operations()) == 2
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NoiseApproximationWarning)
-        cirq.DensityMatrixSimulator(noise=profile.to_cirq()).run(google, repetitions=10)
+        noisy = google.with_noise(profile.to_cirq())
+        cirq.DensityMatrixSimulator().run(noisy, repetitions=10)
 
 
 def _t2_above_2_t1(**gates: dict) -> Profile:

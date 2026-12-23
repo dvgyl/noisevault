@@ -863,9 +863,10 @@ class _Cirq(_Runner):
 
         from .frameworks.cirq import ECRGate, to_cirq
 
-        self.cirq, self.version = cirq, cirq.__version__
+        self.cirq = cirq
         self.qubits = cirq.LineQubit.range(len(chain))
         self.model = to_cirq(profile, layout=dict(zip(self.qubits, chain, strict=True)))
+        self.version = cirq.__version__
         c = cirq
         self._gates: dict[str, Callable[..., Any]] = {
             "id": lambda: c.I,

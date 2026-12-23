@@ -27,13 +27,15 @@ circuit = cirq.experiments.random_rotations_between_grid_interaction_layers_circ
 circuit = cirq.optimize_for_target_gateset(circuit, gateset=cirq.SqrtIswapTargetGateset())
 
 
-def probabilities(noise=None):
-    sim = cirq.DensityMatrixSimulator(noise=noise)
+def probabilities(circuit):
+    sim = cirq.DensityMatrixSimulator()
     rho = sim.simulate(circuit, qubit_order=qubits).final_density_matrix
     return np.real(np.diag(rho))
 
 
-ideal, noisy = probabilities(), probabilities(model)
+# with_noise runs on every supported Cirq version. DensityMatrixSimulator(noise=model) needs
+# Cirq before 1.8.
+ideal, noisy = probabilities(circuit), probabilities(circuit.with_noise(model))
 d = 2 ** len(qubits)
 xeb = (d * np.sum(noisy * ideal) - 1) / (d * np.sum(ideal**2) - 1)
 

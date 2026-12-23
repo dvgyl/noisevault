@@ -1,5 +1,6 @@
 """Leakage, atom loss and erasure in the Cirq export, against analytic results."""
 
+import contextlib
 import warnings
 
 import numpy as np
@@ -13,6 +14,16 @@ from noisevault.frameworks.cirq import HeraldedErasure  # noqa: E402
 from noisevault.profile import Profile  # noqa: E402
 
 q0, q1, q2 = cirq.LineQubit.range(3)
+CIRQ = tuple(int(part) for part in cirq.__version__.split(".")[:2])
+# From Cirq 1.8 on, a simulator made with noise=model is refused.
+simulator_noise = pytest.mark.skipif(CIRQ >= (1, 8), reason="noise=model needs Cirq before 1.8")
+
+
+def refused_from_cirq_1_8():
+    """The context of a call to a simulator made with noise=model: from Cirq 1.8 on, a refusal."""
+    if CIRQ >= (1, 8):
+        return pytest.raises(UnsupportedEffect, match="the noise of a single moment")
+    return contextlib.nullcontext()
 
 
 def _atoms(*effects: dict, noise: float = 0.0, **gates) -> Profile:
@@ -34,23 +45,42 @@ def _within_5_sigma(rate: float, expected: float, shots: int) -> None:
 
 def test_an_unheralded_erasure_leaves_the_exact_mixed_state():
     model = _atoms({"type": "erasure", "gate": "x", "prob": 0.3}).to_cirq()
-    rho = cirq.DensityMatrixSimulator(noise=model).simulate(cirq.Circuit(cirq.X(q0)))
+    rho = cirq.DensityMatrixSimulator().simulate(cirq.Circuit(cirq.X(q0)).with_noise(model))
     # X|0> = |1>; an erasure with probability p leaves (1 - p)|1><1| + p I/2.
     expected = np.diag([0.15, 0.85])
     np.testing.assert_allclose(rho.final_density_matrix, expected, atol=1e-6)
 
 
+@pytest.mark.parametrize("with_noise", [True, pytest.param(False, marks=simulator_noise)])
 @pytest.mark.parametrize("simulator", [cirq.DensityMatrixSimulator, cirq.Simulator])
-def test_a_heralded_erasure_heralds_with_its_prob_and_randomizes_the_qubit(simulator):
+def test_a_heralded_erasure_heralds_with_its_prob_and_randomizes_the_qubit(simulator, with_noise):
     model = _atoms({"type": "erasure", "gate": "x", "prob": 0.25, "heralded": True}).to_cirq()
     circuit = cirq.Circuit(cirq.X(q0), cirq.measure(q0, key="m"))
     shots = 600
-    result = simulator(noise=model, seed=5).run(circuit, repetitions=shots)
+    if with_noise:
+        result = simulator(seed=5).run(circuit.with_noise(model), repetitions=shots)
+    else:
+        result = simulator(noise=model, seed=5).run(circuit, repetitions=shots)
     herald = result.measurements["herald_erasure_m0_q0"][:, 0].astype(bool)
     bit = result.measurements["m"][:, 0].astype(bool)
     _within_5_sigma(herald.mean(), 0.25, shots)
     assert bit[~herald].all()
     _within_5_sigma(bit[herald].mean(), 0.5, int(herald.sum()))
+
+
+@pytest.mark.parametrize("simulator", [cirq.DensityMatrixSimulator, cirq.Simulator])
+def test_consecutive_heralded_gates_get_a_key_for_each_moment(simulator):
+    model = _atoms({"type": "erasure", "gate": "x", "prob": 1.0, "heralded": True}).to_cirq()
+    circuit = cirq.Circuit(cirq.X(q0), cirq.X(q0), cirq.measure(q0, key="m"))
+
+    def heralds(sim, circuit) -> dict[str, list]:
+        records = sim.run(circuit, repetitions=3).records  # a repeated key gives two instances
+        return {key: value.tolist() for key, value in records.items() if key != "m"}
+
+    each_once = {f"herald_erasure_m{moment}_q0": [[[1]]] * 3 for moment in (0, 1)}
+    assert heralds(simulator(seed=1), circuit.with_noise(model)) == each_once
+    with refused_from_cirq_1_8():
+        assert heralds(simulator(noise=model, seed=1), circuit) == each_once
 
 
 def test_each_qubit_of_a_two_qubit_gate_gets_its_own_herald():
@@ -88,7 +118,8 @@ def test_readout_loss_acts_before_the_readout_flip_and_the_measurement():
 def test_a_wait_gate_turns_an_idle_rate_into_a_probability():
     model = _atoms({"type": "erasure", "on": "idle", "rate_per_s": 2e3}).to_cirq()
     wait = cirq.WaitGate(cirq.Duration(micros=100)).on(q0)
-    rho = cirq.DensityMatrixSimulator(noise=model).simulate(cirq.Circuit(cirq.X(q0), wait))
+    noisy = cirq.Circuit(cirq.X(q0), wait).with_noise(model)
+    rho = cirq.DensityMatrixSimulator().simulate(noisy)
     p = 1 - np.exp(-2e3 * 100e-6)
     np.testing.assert_allclose(rho.final_density_matrix, np.diag([p / 2, 1 - p / 2]), atol=1e-6)
 
@@ -97,7 +128,8 @@ def test_cirq_and_stim_agree_on_the_measured_flip_rate():
     stim = require("stim")
     profile = _atoms({"type": "leakage", "gate": "cz", "prob": 0.08}, noise=2e-3)
     circuit = cirq.Circuit(cirq.X(q0), cirq.CZ(q0, q1), cirq.measure(q0, q1, key="m"))
-    rho = cirq.DensityMatrixSimulator(noise=profile.to_cirq(readout=False)).simulate(circuit[:-1])
+    unmeasured = circuit[:-1].with_noise(profile.to_cirq(readout=False))
+    rho = cirq.DensityMatrixSimulator().simulate(unmeasured)
     probs = np.real(np.diag(rho.final_density_matrix))
     noisy = profile.to_stim(stim.Circuit("X 0\nCZ 0 1\nM 0 1"), readout="none")
     flips = noisy.compile_sampler(seed=6).sample(400_000)
@@ -133,7 +165,7 @@ def test_an_idle_erasure_on_a_qubit_with_relaxation_is_approximated():
 
     def excited(*nanos: int) -> float:
         waits = [cirq.WaitGate(cirq.Duration(nanos=t)).on(q0) for t in nanos]
-        rho = cirq.DensityMatrixSimulator(noise=model).simulate(cirq.Circuit(waits))
+        rho = cirq.DensityMatrixSimulator().simulate(cirq.Circuit(waits).with_noise(model))
         return float(rho.final_density_matrix[1, 1].real)
 
     # One wait of T1: relaxation keeps |0>, then the erasure gives p / 2 with p = 1 - 1/e.
@@ -172,14 +204,21 @@ def test_run_refuses_a_measurement_only_circuit_that_it_would_simulate_one_time(
     circuit = cirq.Circuit(cirq.measure(q0, key="m"))
     model = profile.to_cirq()
     noisy = circuit.with_noise(model)  # no error here, and the next call reuses the result
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        kept = cirq.Simulator(noise=model, seed=1).simulate(circuit)
-    assert "herald_erasure_m0_q0" in kept.measurements
+    if CIRQ < (1, 8):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            kept = cirq.Simulator(noise=model, seed=1).simulate(circuit)
+        assert "herald_erasure_m0_q0" in kept.measurements
+        refusal = "one simulation"
+    else:
+        refusal = "the noise of a single moment"
+        with pytest.raises(UnsupportedEffect, match=refusal):
+            cirq.Simulator(noise=model, seed=1).simulate(circuit)
     for simulator in (cirq.Simulator, cirq.DensityMatrixSimulator):
         for _ in range(2):  # the second call reuses the noisy circuit and must refuse again
-            with pytest.raises(UnsupportedEffect, match="with_noise"):
+            with pytest.raises(UnsupportedEffect, match=refusal) as refused:
                 simulator(noise=model, seed=1).run(circuit, repetitions=5)
+            assert "with_noise" in refused.value.hint
     result = cirq.Simulator(seed=1).run(noisy, repetitions=2000)
     _within_5_sigma(result.measurements["herald_erasure_m0_q0"].mean(), 0.5, 2000)
     _within_5_sigma(result.measurements["m"].mean(), 0.25, 2000)  # an erasure gives 1 half the time
@@ -208,7 +247,8 @@ def test_a_gate_with_typical_noise_takes_the_effects_of_the_typical_gate():
 
 def test_a_certain_heralded_erasure_leaves_the_mixed_state():
     model = _atoms({"type": "erasure", "gate": "x", "prob": 1.0, "heralded": True}).to_cirq()
-    out = cirq.DensityMatrixSimulator(noise=model, seed=1).simulate(cirq.Circuit(cirq.X(q0)))
+    noisy = cirq.Circuit(cirq.X(q0)).with_noise(model)
+    out = cirq.DensityMatrixSimulator(seed=1).simulate(noisy)
     np.testing.assert_allclose(out.final_density_matrix, np.eye(2) / 2, atol=1e-6)
     assert out.measurements["herald_erasure_m0_q0"].tolist() == [1]
 

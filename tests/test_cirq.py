@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import warnings
 
 import numpy as np
@@ -18,6 +19,7 @@ from noisevault.errors import (  # noqa: E402
     MissingCalibrationError,
     NoiseApproximationWarning,
     UnsupportedEffect,
+    install_hint,
 )
 from noisevault.frameworks.cirq import (  # noqa: E402
     ECRGate,
@@ -36,6 +38,23 @@ TWO_Q = ("cx", "cz", "iswap", "sqrt_iswap", "rzz", "rxx", "ryy", "zz", "ms", "ec
 # Asymmetric Pauli channel (IX much larger than XI) so an operand swap is visible.
 CZ_PAULI = [0.01, 0, 0, 0.002, *[0] * 11]
 NONCONTIGUOUS = {0: 3, 1: 4, 2: 1}
+CIRQ = tuple(int(part) for part in cirq.__version__.split(".")[:2])
+# From Cirq 1.8 on, a simulator made with noise=model is refused.
+simulator_noise = pytest.mark.skipif(CIRQ >= (1, 8), reason="noise=model needs Cirq before 1.8")
+
+
+def refused_from_cirq_1_8():
+    """The context of a call to a simulator made with noise=model: from Cirq 1.8 on, a refusal."""
+    if CIRQ >= (1, 8):
+        return pytest.raises(UnsupportedEffect, match="the noise of a single moment")
+    return contextlib.nullcontext()
+
+
+def _assert_both_simulators_refuse(model, circuit) -> None:
+    """From Cirq 1.8 on, a run of each simulator made with noise=model is refused."""
+    for simulator in (cirq.DensityMatrixSimulator, cirq.Simulator):
+        with pytest.raises(UnsupportedEffect, match="the noise of a single moment"):
+            simulator(noise=model, seed=1).run(circuit, repetitions=10)
 
 
 def _distinct(**sections) -> Profile:
@@ -107,8 +126,8 @@ def probabilities(circuit, model, qubits, *, readout: bool = True) -> np.ndarray
     The quantum part comes from Cirq's density-matrix simulator; the readout part applies the
     confusion matrices the model attaches to a final measurement of every qubit.
     """
-    simulator = cirq.DensityMatrixSimulator(noise=model, dtype=np.complex128)
-    rho = simulator.simulate(circuit, qubit_order=qubits).final_density_matrix
+    simulator = cirq.DensityMatrixSimulator(dtype=np.complex128)
+    rho = simulator.simulate(circuit.with_noise(model), qubit_order=qubits).final_density_matrix
     probs = np.real(np.diag(rho)).reshape((2,) * len(qubits))
     if readout:
         (measure,) = _ops(model.noisy_operation(cirq.measure(*qubits, key="m")))
@@ -378,7 +397,7 @@ def test_sampled_terminal_measurements_include_readout() -> None:
     circuit = cirq.Circuit([*body, cirq.measure(*q, key="m")])
     # the state-vector simulator samples trajectories, one full run per shot
     for simulator, shots in ((cirq.DensityMatrixSimulator, 200_000), (cirq.Simulator, 5_000)):
-        result = simulator(noise=model, seed=5).run(circuit, repetitions=shots)
+        result = simulator(seed=5).run(circuit.with_noise(model), repetitions=shots)
         counts = np.bincount(result.measurements["m"] @ [2, 1], minlength=4) / shots
         sigma = np.sqrt(exact * (1 - exact) / shots)
         assert np.all(np.abs(counts - exact) <= 5 * sigma), simulator.__name__
@@ -391,15 +410,15 @@ def test_mid_circuit_readout_error_leaves_the_true_state() -> None:
     q = cirq.LineQubit(0)
     circuit = cirq.Circuit(cirq.measure(q, key="a"), cirq.X(q), cirq.measure(q, key="b"))
     shots = 2000
-    result = cirq.DensityMatrixSimulator(noise=model, seed=3).run(circuit, repetitions=shots)
+    result = cirq.DensityMatrixSimulator(seed=3).run(circuit.with_noise(model), repetitions=shots)
     a, b = result.measurements["a"][:, 0], result.measurements["b"][:, 0]
     assert abs(a.mean() - 0.05) <= 5 * np.sqrt(0.05 * 0.95 / shots)
     # a state-flipping readout would give P(b=1 | a=1) = P(1|0) = 0.05 instead
     assert b[a == 1].mean() > 0.8 and b[a == 0].mean() > 0.8
 
 
-# A simulator's run() samples every repetition from one simulation when no gate acts on a
-# qubit after a measurement of that qubit. ----------------------------------------------------
+# The run() of a simulator made with noise=model samples every repetition from one simulation
+# when no gate acts on a qubit after a measurement of that qubit. ------------------------------
 
 READOUT = ((0.1, 0.3), (0.02, 0.2))  # (P(1|0), P(0|1)) of qubit 0 and of qubit 1
 SHARED_FLIP = "share one readout flip"
@@ -430,6 +449,22 @@ def _shared_flips(model) -> int:
 _A, _B = cirq.LineQubit.range(2)
 
 
+@pytest.mark.parametrize("simulator", [cirq.DensityMatrixSimulator, cirq.Simulator])
+def test_a_certain_mid_circuit_readout_flip_does_not_flip_the_qubit(simulator) -> None:
+    """The readout always flips, so 0, X, 1 reads as 1, X, 0. A flipped qubit would read 1, X, 1."""
+    model = to_cirq(_readout_only((1.0, 1.0)))
+    circuit = cirq.Circuit(cirq.measure(_A, key="a"), cirq.X(_A), cirq.measure(_A, key="b"))
+
+    def bits(sim, circuit) -> list[list[int]]:
+        result = sim.run(circuit, repetitions=5)
+        return np.hstack([result.measurements["a"], result.measurements["b"]]).tolist()
+
+    assert bits(simulator(seed=1), circuit.with_noise(model)) == [[1, 0]] * 5
+    with refused_from_cirq_1_8():
+        assert bits(simulator(noise=model, seed=1), circuit) == [[1, 0]] * 5
+
+
+@simulator_noise
 @pytest.mark.parametrize(
     ("circuit", "expected"),
     [
@@ -461,6 +496,7 @@ def test_run_gives_each_result_of_a_qubit_measured_again_its_readout_error(
             _assert_rate(result.measurements[key][:, position], rate)
 
 
+@simulator_noise
 def test_a_shared_readout_flip_is_reported_and_warned_one_time() -> None:
     model = to_cirq(_readout_only(*READOUT))
     simulator = cirq.DensityMatrixSimulator(noise=model, seed=1)
@@ -497,8 +533,11 @@ def test_with_noise_does_not_use_the_rule_for_one_simulation() -> None:
         return composed
 
     composed = noisy()
-    with pytest.warns(NoiseApproximationWarning, match=SHARED_FLIP):
-        cirq.DensityMatrixSimulator(noise=model, seed=1).run(circuit, repetitions=10)
+    if CIRQ < (1, 8):
+        with pytest.warns(NoiseApproximationWarning, match=SHARED_FLIP):
+            cirq.DensityMatrixSimulator(noise=model, seed=1).run(circuit, repetitions=10)
+    else:
+        _assert_both_simulators_refuse(model, circuit)
     noisy()  # the run of the same circuit did not change the result of with_noise
     shots = 3000
     result = cirq.Simulator(seed=4).run(composed, repetitions=shots)
@@ -513,17 +552,21 @@ def test_a_trajectory_run_of_measurements_only_refuses_readout_error() -> None:
     model = to_cirq(_readout_only(readout_error=0.2))
     circuit = cirq.Circuit(cirq.measure(_A, key="m"))
     shots = 400
-    exact = cirq.DensityMatrixSimulator(noise=model, seed=3).run(circuit, repetitions=shots)
-    _assert_rate(exact.measurements["m"][:, 0], 0.2)
-    for _ in range(2):  # the model must not reuse the noisy circuit of the run before
-        with pytest.raises(UnsupportedEffect, match="one simulation") as refused:
-            cirq.Simulator(noise=model, seed=3).run(circuit, repetitions=shots)
-        assert "cirq.DensityMatrixSimulator" in refused.value.hint
-        assert "circuit.with_noise(model)" in refused.value.hint
+    if CIRQ < (1, 8):
+        exact = cirq.DensityMatrixSimulator(noise=model, seed=3).run(circuit, repetitions=shots)
+        _assert_rate(exact.measurements["m"][:, 0], 0.2)
+        for _ in range(2):  # the model must not reuse the noisy circuit of the run before
+            with pytest.raises(UnsupportedEffect, match="one simulation") as refused:
+                cirq.Simulator(noise=model, seed=3).run(circuit, repetitions=shots)
+            assert "cirq.DensityMatrixSimulator" in refused.value.hint
+            assert "circuit.with_noise(model)" in refused.value.hint
+    else:
+        _assert_both_simulators_refuse(model, circuit)
     composed = cirq.Simulator(seed=3).run(circuit.with_noise(model), repetitions=shots)
     _assert_rate(composed.measurements["m"][:, 0], 0.2)
 
 
+@simulator_noise
 @pytest.mark.parametrize(
     ("profile", "readout"),
     [
@@ -553,19 +596,24 @@ def test_a_run_of_measurements_only_refuses_a_readout_effect_that_it_cannot_samp
     model = to_cirq(_readout_only(effects=[effect]))
     once = cirq.Circuit(cirq.measure(_A, key="m"))
     twice = cirq.Circuit(cirq.measure(_A, key="m1"), cirq.measure(_A, key="m2"))
-    exact = cirq.DensityMatrixSimulator(noise=model, seed=2).run(once, repetitions=2000)
-    _assert_rate(exact.measurements["m"][:, 0], 0.25)  # an erasure gives 1 half the time
-    with pytest.raises(UnsupportedEffect, match="more than one time") as refused:
-        cirq.DensityMatrixSimulator(noise=model, seed=2).run(twice, repetitions=10)
-    assert "circuit.with_noise(model)" in refused.value.hint
-    with pytest.raises(UnsupportedEffect, match="one simulation") as refused:
-        cirq.Simulator(noise=model, seed=2).run(once, repetitions=10)
-    assert "cirq.DensityMatrixSimulator" in refused.value.hint
+    if CIRQ < (1, 8):
+        exact = cirq.DensityMatrixSimulator(noise=model, seed=2).run(once, repetitions=2000)
+        _assert_rate(exact.measurements["m"][:, 0], 0.25)  # an erasure gives 1 half the time
+        with pytest.raises(UnsupportedEffect, match="more than one time") as refused:
+            cirq.DensityMatrixSimulator(noise=model, seed=2).run(twice, repetitions=10)
+        assert "circuit.with_noise(model)" in refused.value.hint
+        with pytest.raises(UnsupportedEffect, match="one simulation") as refused:
+            cirq.Simulator(noise=model, seed=2).run(once, repetitions=10)
+        assert "cirq.DensityMatrixSimulator" in refused.value.hint
+    else:
+        _assert_both_simulators_refuse(model, once)
+        _assert_both_simulators_refuse(model, twice)
     result = cirq.Simulator(seed=2).run(twice.with_noise(model), repetitions=2000)
     _assert_rate(result.measurements["m1"][:, 0], 0.25)
     _assert_rate(result.measurements["m2"][:, 0], 0.375)  # 0.25 * 0.75 + 0.75 * 0.25
 
 
+@simulator_noise
 @pytest.mark.parametrize("simulator", [cirq.DensityMatrixSimulator, cirq.Simulator])
 def test_a_run_of_gates_then_terminal_measurements_agrees_with_with_noise(simulator) -> None:
     model = to_cirq(_readout_only(*READOUT))
@@ -581,6 +629,7 @@ def test_a_run_of_gates_then_terminal_measurements_agrees_with_with_noise(simula
     assert _shared_flips(model) == 0
 
 
+@simulator_noise
 def test_trajectory_runs_convert_the_circuit_once() -> None:
     model = to_cirq(migrated(MANILA_V01))
     q = cirq.LineQubit.range(2)
@@ -628,8 +677,9 @@ def test_unknown_readout_is_reported_and_left_noiseless() -> None:
 
 
 def _final_rho(model, circuit, initial: np.ndarray) -> np.ndarray:
-    simulator = cirq.DensityMatrixSimulator(noise=model, dtype=np.complex128)
-    return simulator.simulate(cirq.Circuit(circuit), initial_state=initial).final_density_matrix
+    simulator = cirq.DensityMatrixSimulator(dtype=np.complex128)
+    noisy = cirq.Circuit(circuit).with_noise(model)
+    return simulator.simulate(noisy, initial_state=initial).final_density_matrix
 
 
 def test_reset_gets_the_preparation_error() -> None:
@@ -733,10 +783,7 @@ def test_a_disabled_qubit_hint_needs_a_chain_as_wide_as_the_layout() -> None:
         a, b = cirq.LineQubit.range(2)
         circuit = cirq.Circuit((cirq.X**0.5)(b), cirq.measure(a, key="m"))
         with pytest.raises(LayoutError, match="disabled") as caught:
-            sim = cirq.DensityMatrixSimulator(
-                noise=to_cirq(Profile.model_validate(data), layout=layout)
-            )
-            sim.run(circuit)
+            circuit.with_noise(to_cirq(Profile.model_validate(data), layout=layout))
         return caught.value.hint
 
     assert hint(3, [0, 1]) == (
@@ -1020,7 +1067,8 @@ def test_first_call_just_works_on_a_bundled_profile() -> None:
     circuit.append(cirq.measure(*q, key="m"))
     shots = 20_000
     with pytest.warns(NoiseApproximationWarning, match="h on qubit 0: "):
-        result = cirq.DensityMatrixSimulator(noise=model, seed=1).run(circuit, repetitions=shots)
+        noisy = circuit.with_noise(model)
+    result = cirq.DensityMatrixSimulator(seed=1).run(noisy, repetitions=shots)
     counts = np.bincount(result.measurements["m"] @ [4, 2, 1], minlength=8) / shots
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", NoiseApproximationWarning)
@@ -1160,9 +1208,8 @@ def test_classically_controlled_operations_are_refused_with_a_way_out() -> None:
         cirq.X(q[1]).with_classical_controls("a"),
         cirq.measure(q[1], key="b"),
     )
-    simulator = cirq.DensityMatrixSimulator(noise=to_cirq(_distinct()))
     with pytest.raises(ValueError, match="classically controlled.*quantum-controlled gate"):
-        simulator.run(circuit, repetitions=2)
+        circuit.with_noise(to_cirq(_distinct()))
 
 
 def test_multi_qubit_identity_is_one_id_per_qubit() -> None:
@@ -1183,12 +1230,84 @@ def test_parameterized_gates_must_be_resolved_when_their_name_depends_on_it() ->
     for op in ((cirq.X**t)(q[0]), (cirq.CZ**t)(*q), cirq.ms(t)(*q), cirq.wait(q[0], nanos=t)):
         with pytest.raises(ValueError, match="Resolve the parameters before you add noise"):
             cirq.Circuit(op).with_noise(model)
-    # the simulator resolves first, so X**t at t=1 is the calibrated x
+    # X**t at t=1 is the calibrated x, and a simulator made with noise=model resolves t first
     circuit = cirq.Circuit((cirq.X**t)(q[0]), cirq.measure(q[0], key="m"))
-    result = cirq.DensityMatrixSimulator(noise=model, seed=1).run(circuit, {"t": 1}, 200)
+    noisy = cirq.resolve_parameters(circuit, {"t": 1}).with_noise(model)
+    result = cirq.DensityMatrixSimulator(seed=1).run(noisy, repetitions=200)
     assert result.measurements["m"].mean() > 0.9
+    with refused_from_cirq_1_8():
+        result = cirq.DensityMatrixSimulator(noise=model, seed=1).run(circuit, {"t": 1}, 200)
+        assert result.measurements["m"].mean() > 0.9
     # a name that does not depend on the angle converts before resolution
     assert len(_ops(model.noisy_operation(cirq.rz(t).on(q[0])))) == 1
+
+
+# Cirq releases ------------------------------------------------------------------------------
+
+
+def test_the_noise_of_a_single_moment_is_refused() -> None:
+    """Cirq 1.8 simulators made with noise=model ask for it. It would be silently wrong."""
+    model = to_cirq(_distinct())
+    with pytest.raises(UnsupportedEffect) as refused:
+        model.noisy_moment(cirq.Moment(cirq.X(_A)), [_A])
+    assert f"this is Cirq {cirq.__version__}" in refused.value.message
+    assert "circuit.with_noise(model)" in refused.value.hint
+    assert "'cirq-core<1.8'" in refused.value.hint
+
+
+def _refusal_of(shown: str) -> str:
+    return (
+        f"the Cirq export supports cirq-core >=1.5,<1.9, and cirq-core {shown} is installed:"
+        f" {install_hint('cirq')}"
+    )
+
+
+def _assert_the_export_is_refused(model: NoiseVaultNoiseModel, shown: str) -> None:
+    """to_cirq() and the class itself both refuse the Cirq version that is now installed."""
+    options = {"unknown_gates": "typical", "readout": True}
+    with pytest.raises(ImportError) as refused:
+        to_cirq(model.profile, **options)
+    assert str(refused.value) == _refusal_of(shown)
+    with pytest.raises(ImportError) as refused:
+        NoiseVaultNoiseModel(model.profile, model.report, model._qubits, **options)
+    assert str(refused.value) == _refusal_of(shown)
+
+
+def _assert_the_check_fails(shown: str) -> None:
+    """check() records the refusal as a failure of the Cirq export and does not raise."""
+    result = nv.load("ibm_manila").check(frameworks=["cirq"])
+    assert result.failed == (("cirq", f"the export raised ImportError: {_refusal_of(shown)}"),)
+    assert result.skipped == () and result.frameworks == () and not result.passed
+
+
+@pytest.mark.parametrize(
+    ("version", "shown"),
+    [
+        *((v, v) for v in ("0.14.0", "1.4.0", "1.9.0", "1.9.0.dev0", "1.10.0", "2.0.0", "dev")),
+        *((v, "unknown") for v in ("", " ", None)),
+    ],
+)
+def test_an_untested_cirq_release_is_refused_and_fails_the_check(
+    monkeypatch, version, shown
+) -> None:
+    model = to_cirq(_distinct())
+    monkeypatch.setattr(cirq, "__version__", version)
+    _assert_the_export_is_refused(model, shown)
+    _assert_the_check_fails(shown)
+
+
+def test_a_cirq_without_a_version_is_refused_and_fails_the_check(monkeypatch) -> None:
+    model = to_cirq(_distinct())
+    monkeypatch.delattr(cirq, "__version__")
+    _assert_the_export_is_refused(model, "unknown")
+    _assert_the_check_fails("unknown")
+
+
+@pytest.mark.parametrize("version", ["1.5.0", "1.7.0", "1.8.0", "1.8.1.dev0"])
+def test_a_tested_cirq_release_passes_the_check(monkeypatch, version) -> None:
+    monkeypatch.setattr(cirq, "__version__", version)
+    result = nv.load("ibm_manila").check(frameworks=["cirq"])
+    assert result.passed and result.skipped == () and result.failed == ()
 
 
 def test_ecr_gate_has_the_registry_unitary_and_value_equality() -> None:
