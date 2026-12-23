@@ -77,7 +77,14 @@ Simulated runs (`source: "simulated"`) run full intervals and p-values, except t
 Amazon Braket hardware runs have no Class B route yet.
 A Braket hardware run that rebuilds any counts from probabilities is Class C, for a single task and for a program set.
 Its `ineligible_reasons` hold `class_b_unsupported_for_route` and `class_c_origin`.
-Each circuit of a Braket hardware run also needs an explicit mitigation-off state, the structural route (program set, Braket ARN or client, or IBM SamplerV2) wins over a conflicting recorded `route` field, and a file without structural IBM or Braket evidence cannot claim an `ibm` or `braket_` route.
+On every hardware route, each circuit needs an explicit mitigation-off state, in its entry or in the run options.
+Only two kinds of hardware run need no recorded state, and only when the run has no entries.
+The first is a run whose client proves the IBM `SamplerV2` route.
+The second is a run with a valid Class B attestation, because the attestation states that mitigation was off.
+A recorded run state other than off fails the check, also for these two kinds of run.
+A run that fails the check is Class C, with `missing_entry_provenance` and `class_c_origin` in its `ineligible_reasons`.
+The structural route (program set, Braket ARN or client, or IBM `SamplerV2`) wins over a conflicting recorded `route` field.
+A file without structural IBM or Braket evidence cannot claim an `ibm` or `braket_` route.
 An entry with no `status` or a `null` status counts as an entry without a status.
 Any other entry status must be on a fixed list of completed statuses, so an entry with `pending`, `error`, `canceled`, or a value that is not a string makes the run incomplete.
 A recorded `histogram_shots` that disagrees with the histogram of its entry withholds interval credit.
