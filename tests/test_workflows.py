@@ -1,5 +1,6 @@
-"""The IBM campaign and study workflows: pinned actions, secret scope, the restore of the
-campaign archive, the check before submission and the study receipt.
+"""The workflows: pinned actions, checkout credentials, build caches and secret scope. For the
+IBM campaign and the study also the restore of the campaign archive, the check before submission
+and the study receipt.
 
 The Python steps of the workflows run here from the workflow files themselves."""
 
@@ -12,7 +13,9 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -30,10 +33,15 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 CAMPAIGN = WORKFLOWS / "ibm-campaign.yml"
 STUDY = WORKFLOWS / "study.yml"
+RELEASE = WORKFLOWS / "release.yml"
+JOB_CHECK = WORKFLOWS / "job-check.yml"
+PAGES = WORKFLOWS / "pages.yml"
+CI = WORKFLOWS / "ci.yml"
 FROZEN_SHA = "a15d6a1750a34fe7cb12f4aeed41157f5487a036"
 REPO_ID = 1001
 BRANCH = "main"
 CAMPAIGN_PATH = ".github/workflows/ibm-campaign.yml"
+JOB_CHECK_STEP = "Read the newest finished sampler job"
 
 
 # A reader for the block style of these workflow files: mappings, sequences, plain and quoted
@@ -158,6 +166,7 @@ def _module(workflow: dict[str, Any], job: str, name: str) -> SimpleNamespace:
 
 campaign_yml = load(CAMPAIGN)
 study_yml = load(STUDY)
+job_check_yml = load(JOB_CHECK)
 gate = _module(campaign_yml, "gate", "check")
 restore = _module(campaign_yml, "campaign", "restore")
 preflight = _module(campaign_yml, "campaign", "preflight")
@@ -184,17 +193,52 @@ def test_the_reader_reads_the_workflow_files() -> None:
     }
 
 
-@pytest.mark.parametrize("path", [CAMPAIGN, STUDY], ids=["campaign", "study"])
+@pytest.mark.parametrize(
+    "path", [CAMPAIGN, STUDY, RELEASE, JOB_CHECK, PAGES], ids=lambda path: path.stem
+)
 def test_every_action_is_pinned_to_a_full_commit_with_its_version(path: Path) -> None:
     workflow = load(path)
     uses = [s["uses"] for job in workflow["jobs"].values() for s in job["steps"] if "uses" in s]
     assert uses
     for action in uses:
         assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", action), action
-    lines = [line for line in path.read_text().splitlines() if re.match(r"\s+- uses: ", line)]
+    lines = [line for line in path.read_text().splitlines() if re.match(r"\s+(- )?uses: ", line)]
     assert len(lines) == len(uses)
     for line in lines:
         assert re.search(r"@[0-9a-f]{40} # v\d+\.\d+\.\d+$", line), line
+
+
+def _inputs(path: Path, action: str) -> list[dict[str, Any]]:
+    jobs = load(path)["jobs"].values()
+    steps = [step for job in jobs for step in job["steps"]]
+    return [s.get("with") or {} for s in steps if s.get("uses", "").startswith(f"{action}@")]
+
+
+@pytest.mark.parametrize("path", [RELEASE, JOB_CHECK, PAGES], ids=lambda path: path.stem)
+def test_no_checkout_keeps_the_git_credentials(path: Path) -> None:
+    checkouts = _inputs(path, "actions/checkout")
+    assert checkouts
+    for inputs in checkouts:
+        assert inputs.get("persist-credentials") == "false"
+
+
+@pytest.mark.parametrize("path", [RELEASE, JOB_CHECK], ids=lambda path: path.stem)
+def test_a_privileged_workflow_uses_no_shared_cache(path: Path) -> None:
+    setups = _inputs(path, "astral-sh/setup-uv")
+    assert setups
+    for inputs in setups:
+        assert inputs.get("enable-cache") == "false"
+
+
+def test_the_examples_job_installs_wheels_only_and_a_real_mitiq() -> None:
+    (install,) = [
+        shlex.split(step["run"])
+        for step in _steps(load(CI), "examples")
+        if step.get("run", "").startswith("uv pip install ")
+    ]
+    assert install[install.index("--only-binary") + 1] == ":all:"
+    # Mitiq 0.0.0 on PyPI is a placeholder without code.
+    assert [word for word in install if word.startswith("mitiq")] == ["mitiq>=1.2"]
 
 
 def _secret_steps(workflow: dict[str, Any], job: str) -> list[str]:
@@ -206,7 +250,7 @@ def _secret_steps(workflow: dict[str, Any], job: str) -> list[str]:
 
 
 def test_the_ibm_secrets_reach_only_the_steps_that_use_the_account_or_the_archive() -> None:
-    for workflow in (campaign_yml, study_yml):
+    for workflow in (campaign_yml, study_yml, job_check_yml):
         assert "IBM_QUANTUM_TOKEN" not in (workflow.get("env") or {})
         for job in workflow["jobs"].values():
             assert "IBM_QUANTUM_TOKEN" not in (job.get("env") or {})
@@ -230,6 +274,50 @@ def test_the_ibm_secrets_reach_only_the_steps_that_use_the_account_or_the_archiv
         "Collect earlier jobs only",
     ]
     assert _secret_steps(study_yml, "results") == ["Restore the campaign archive of the parent run"]
+    with_a_secret = [
+        step.get("name")
+        for step in _steps(job_check_yml, "check")
+        if "secrets." in json.dumps(step)
+    ]
+    assert with_a_secret == [JOB_CHECK_STEP]
+
+
+def test_the_job_check_runs_only_on_the_default_branch() -> None:
+    assert list(job_check_yml["jobs"]) == ["check"]
+    assert job_check_yml["jobs"]["check"]["if"] == (
+        "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+    )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize(
+    ("ending", "status"), [("exit 3", 3), ("kill -TERM $PPID", -signal.SIGTERM)]
+)
+def test_the_job_check_deletes_the_raw_output_and_keeps_it_out_of_the_log(
+    tmp_path: Path, ending: str, status: int
+) -> None:
+    raw = tmp_path / "job-check-output.txt"
+    seen = tmp_path / "seen.txt"
+    program = tmp_path / "bin" / "python"
+    program.parent.mkdir()
+    program.write_text(f'#!/bin/sh\necho "account text"\ncp "{raw}" "{seen}"\n{ending}\n')
+    program.chmod(0o755)
+    done = subprocess.run(
+        # GitHub runs a step with "bash -e".
+        ["bash", "-e", "-c", _step(job_check_yml, "check", JOB_CHECK_STEP)["run"]],
+        env={
+            "PATH": f"{program.parent}{os.pathsep}{os.environ['PATH']}",
+            "IBM_QUANTUM_TOKEN": "token",
+            "RUNNER_TEMP": str(tmp_path),
+            "RESULT": str(tmp_path / "job-check-result.txt"),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == status
+    assert seen.read_text() == "account text\n"
+    assert not raw.exists()
+    assert "account text" not in done.stdout + done.stderr
 
 
 def test_the_checkout_is_verified_before_any_code_of_it_runs() -> None:

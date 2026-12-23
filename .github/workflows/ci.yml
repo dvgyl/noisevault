@@ -198,7 +198,7 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v6
       # Python 3.12 so the Mitiq example runs too: Mitiq supports Python up to 3.12.
-      - run: uv pip install -e '.[all,dev]' matplotlib mitiq ply
+      - run: uv pip install --only-binary ':all:' -e '.[all,dev]' matplotlib 'mitiq>=1.2' ply
       - run: pytest -q tests/test_examples.py
         env:
           NOISEVAULT_REQUIRE_ALL: "1"

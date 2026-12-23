@@ -7,6 +7,7 @@ name: Job check
 # The log of a public repository is public. The program with the account therefore writes
 # nothing to the log: its output and each error text go to a file that the job does not keep.
 # The log gets one fixed line for each check, and the type of an error.
+# A run on a branch other than the default branch does nothing.
 
 on:
   workflow_dispatch:
@@ -14,24 +15,34 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: job-check
+  cancel-in-progress: false
+
 env:
   UV_SYSTEM_PYTHON: "1"
   PYTHONUNBUFFERED: "1"
 
 jobs:
   check:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
       - run: uv pip install -e '.[ibm]'
       - name: Read the newest finished sampler job
         env:
           IBM_QUANTUM_TOKEN: ${{ secrets.IBM_QUANTUM_TOKEN }}
+          IBM_QUANTUM_INSTANCE: ${{ secrets.IBM_QUANTUM_INSTANCE }}
           NOISEVAULT_HOME: ${{ runner.temp }}/noisevault
           RESULT: ${{ runner.temp }}/job-check-result.txt
         run: |
@@ -39,6 +50,7 @@ jobs:
             echo "::error::The repository has no secret IBM_QUANTUM_TOKEN."
             exit 1
           fi
+          trap 'rm -f "$RUNNER_TEMP/job-check-output.txt"' EXIT
           status=0
           python - > "$RUNNER_TEMP/job-check-output.txt" 2>&1 <<'EOF' || status=$?
           import os
@@ -112,5 +124,4 @@ jobs:
           else
             echo "The check stopped before it wrote a result."
           fi
-          rm -f "$RUNNER_TEMP/job-check-output.txt"
           exit "$status"
