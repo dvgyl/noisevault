@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
 import json
 import math
@@ -641,6 +642,17 @@ def test_generic_class_b_run_path_still_validates_off_braket() -> None:
     qual = qualify_run(counts, attestation=attestation, factors_identified=True)
     assert (qual.evidence_class, qual.interval_eligible) == ("B", True)
 
+    # The attestation proves mitigation off only when no recorded state contradicts it.
+    for state in ("unknown", "on", {"level": 2}):
+        contrary = _with_options(base, options | {"mitigation": state})
+        qual = qualify_run(contrary, attestation=attestation, factors_identified=True)
+        assert (qual.evidence_class, qual.interval_eligible) == ("C", False), state
+    denied = replace(attestation, mitigation_off=False)
+    for refused in (denied, None):
+        qual = qualify_run(counts, attestation=refused, factors_identified=True)
+        assert (qual.evidence_class, qual.interval_eligible) == ("C", False)
+        assert "missing_entry_provenance" in qual.ineligible_reasons
+
     first = base.circuits[0]
     wrong = dict(by_circuit) | {first.name: {"0" * first.width: 1.0}}
     bad = _with_options(base, options | {"probabilities": {"by_circuit": wrong}})
@@ -1116,7 +1128,12 @@ def test_explicit_complete_never_hides_a_contradicting_completion_signal(
 
 
 def test_an_unknown_hardware_route_needs_verified_executed_qubits() -> None:
-    evidence = {"count_origin": "per_shot", "calibration_binding": "bound", "default_shots": 200}
+    evidence = {
+        "count_origin": "per_shot",
+        "calibration_binding": "bound",
+        "default_shots": 200,
+        "mitigation": "off",
+    }
     base = _hardware_counts(use_suite=True, client="custom-runner 0.1", options=evidence)
     qual = qualify_run(base, factors_identified=True)
     assert qual.route == "unknown"
@@ -1494,6 +1511,146 @@ def test_a_braket_run_without_a_recorded_mitigation_state_is_class_c(null: bool)
     conflicting = _garnet_program_set({"shots": 200, "mitigation": "unknown"})
     qual = qualify_run(conflicting, factors_identified=True)
     assert qual.evidence_class == "C" and qual.interval_eligible is False
+
+
+@functools.cache
+def _direct_base() -> MeasuredCounts:
+    return _hardware_counts(use_suite=True, client="custom-runner 0.1")
+
+
+def _direct_run(options: dict[str, Any]) -> MeasuredCounts:
+    """A complete raw run on a direct client, with no entries and no mitigation state."""
+    base = _direct_base()
+    evidence = {
+        "count_origin": "per_shot",
+        "calibration_binding": "bound",
+        "default_shots": 200,
+        "executed_qubits": {c.name: list(c.qubits) for c in base.circuits},
+    }
+    return _with_options(base, evidence | options)
+
+
+DIRECT_ROUTES = pytest.mark.parametrize(
+    ("claimed", "route"),
+    [
+        ({}, "unknown"),
+        ({"route": "unknown"}, "unknown"),
+        ({"route": "iqm_direct"}, "iqm_direct"),
+        ({"route": "ionq_direct"}, "ionq_direct"),
+        ({"route": "IBM_OPEN"}, "IBM_OPEN"),
+    ],
+    ids=["no_route", "unknown", "iqm_direct", "ionq_direct", "ibm_in_capitals"],
+)
+
+
+@DIRECT_ROUTES
+@pytest.mark.parametrize(
+    ("mitigation", "reasons"),
+    [
+        ({}, {"missing_entry_provenance"}),
+        ({"mitigation": None}, {"missing_entry_provenance"}),
+        ({"mitigation": "unknown"}, {"missing_entry_provenance", "mitigation_enabled"}),
+        ({"mitigation": "on"}, {"missing_entry_provenance", "mitigation_enabled"}),
+        ({"mitigation": True}, {"missing_entry_provenance", "mitigation_enabled"}),
+        ({"mitigation": {"level": 2}}, {"missing_entry_provenance"}),
+        (
+            {"mitigation": "off", "error_mitigation": "on"},
+            {"missing_entry_provenance", "mitigation_enabled"},
+        ),
+        ({"mitigation": "off", "debiasing": True}, {"mitigation_enabled"}),
+        ({"mitigation": "off", "debiasing": {"enabled": True}}, {"mitigation_enabled"}),
+        ({"mitigation": "off", "sharpening": 1}, {"mitigation_enabled"}),
+    ],
+    ids=[
+        "omitted",
+        "null",
+        "unknown",
+        "on",
+        "true",
+        "unread_mapping",
+        "off_and_on",
+        "off_and_debiasing",
+        "off_and_debiasing_mapping",
+        "off_and_sharpening_number",
+    ],
+)
+def test_a_direct_run_without_proof_of_mitigation_off_is_class_c(
+    claimed: dict[str, Any], route: str, mitigation: dict[str, Any], reasons: set[str]
+) -> None:
+    qual = qualify_run(_direct_run(claimed | mitigation), factors_identified=True)
+    assert qual.route == route
+    assert qual.evidence_class == "C"
+    assert set(qual.ineligible_reasons) == reasons | {"class_c_origin"}
+    assert qual.suppress_inference is True
+    assert qual.interval_eligible is False
+
+
+@DIRECT_ROUTES
+@pytest.mark.parametrize("off", ["off", "none", "disabled", False], ids=str)
+def test_a_direct_run_that_records_mitigation_off_can_qualify(
+    claimed: dict[str, Any], route: str, off: Any
+) -> None:
+    states = {"mitigation": off, "debiasing": off, "sharpening": None}
+    qual = qualify_run(_direct_run(claimed | states), factors_identified=True)
+    assert qual.route == route
+    assert qual.evidence_class == "A"
+    assert qual.ineligible_reasons == ()
+    assert qual.interval_eligible is True
+
+
+def test_a_direct_client_that_claims_the_ibm_route_still_needs_mitigation_off() -> None:
+    qual = qualify_run(_direct_run({"route": "ibm_open"}), factors_identified=True)
+    assert qual.route == "unknown"
+    assert qual.evidence_class == "C"
+    assert {"contradictory_attempt", "missing_entry_provenance", "class_c_origin"} == set(
+        qual.ineligible_reasons
+    )
+    assert qual.interval_eligible is False
+
+
+@pytest.mark.parametrize(
+    "mitigation",
+    [{}, {"mitigation": None}, {"mitigation": "off"}],
+    ids=["omitted", "null", "off"],
+)
+def test_an_ibm_sampler_v2_run_without_entries_needs_no_mitigation_record(
+    mitigation: dict[str, Any],
+) -> None:
+    qual = qualify_run(_eligible_ibm(**mitigation), factors_identified=True)
+    assert qual.route == "ibm_open"
+    assert qual.evidence_class == "A"
+    assert qual.ineligible_reasons == ()
+    assert qual.interval_eligible is True
+
+
+@pytest.mark.parametrize(
+    "mitigation",
+    [
+        {"mitigation": "on"},
+        {"mitigation": "unknown"},
+        {"mitigation": {"level": 2}},
+        {"mitigation": "off", "error_mitigation": "on"},
+        {"mitigation": "off", "mitigation_status": {"level": 2}},
+        {"mitigation": "off", "debiasing": True},
+    ],
+    ids=[
+        "on",
+        "unknown",
+        "unread_mapping",
+        "off_and_on",
+        "off_and_unread_mapping",
+        "off_and_debiasing",
+    ],
+)
+def test_an_ibm_sampler_v2_run_with_contrary_mitigation_evidence_is_class_c(
+    mitigation: dict[str, Any],
+) -> None:
+    qual = qualify_run(_eligible_ibm(**mitigation), factors_identified=True)
+    assert qual.route == "ibm_open"
+    assert qual.evidence_class == "C"
+    assert "class_c_origin" in qual.ineligible_reasons
+    assert qual.suppress_inference is True
+    assert qual.interval_eligible is False
 
 
 @pytest.mark.parametrize(

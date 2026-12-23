@@ -300,7 +300,9 @@ def qualify_run(
         _add(reasons, "class_b_unsupported_for_route")
         _add(reasons, "class_c_origin")
 
-    if qpu and not _mitigation_proved_off(counts, options, route=route):
+    if qpu and not _mitigation_proved_off(
+        counts, options, route=route, attested=evidence_class == "B"
+    ):
         evidence_class = "C"
         _add(reasons, "missing_entry_provenance")
         _add(reasons, "class_c_origin")
@@ -713,19 +715,21 @@ def _recorded_mitigation(mapping: Mapping[str, Any]) -> bool | None:
 
 
 def _mitigation_proved_off(
-    counts: MeasuredCounts, options: Mapping[str, Any], *, route: str
+    counts: MeasuredCounts, options: Mapping[str, Any], *, route: str, attested: bool
 ) -> bool:
-    """True unless a Braket run, or a hardware run with entries, fails to record mitigation off.
+    """True when a hardware run proves that mitigation was off for every circuit.
 
     Each circuit needs an explicit off state in its entry or in the run options. A missing or
-    null state on both proves nothing.
+    null state on both proves nothing. A run without entries needs no recorded state when its
+    client proves the IBM SamplerV2 route or when a Class B attestation covers it. A recorded
+    run state other than off always fails.
     """
-    entries = options.get("entries")
-    if not route.startswith("braket_") and entries is None:
-        return True
     run_level = _recorded_mitigation(options)
     if run_level is False:
         return False
+    entries = options.get("entries")
+    if entries is None and (route == "ibm_open" or attested):
+        return True
     matched = _match_entries(counts.circuits, entries) or []
     by_name = {circuit.name: entry for circuit, entry in matched}
     for circuit in counts.circuits:
@@ -1523,10 +1527,8 @@ def _is_filtered(mapping: Mapping[str, Any]) -> bool:
 
 
 def _mitigation_enabled(mapping: Mapping[str, Any]) -> bool:
-    for flag in ("debiasing", "sharpening"):
-        value = mapping.get(flag)
-        if value is True or (isinstance(value, str) and value.lower() not in _MITIGATION_OFF):
-            return True
+    if any(_off(mapping.get(flag)) is False for flag in ("debiasing", "sharpening")):
+        return True
     for key in ("mitigation", "mitigation_status", "error_mitigation"):
         if key not in mapping or mapping[key] is None:
             continue
