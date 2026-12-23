@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from conftest import require
 from typer.testing import CliRunner
 
 import noisevault as nv
@@ -1972,19 +1973,92 @@ def test_a_mutated_or_null_root_lineage_still_withholds_tests_on_training_shots(
     assert score(fit, second.select(["readout"])).training_overlap is None
 
 
+def _without_fit_field(profile: Profile, field: str) -> Profile:
+    data = profile.to_dict()
+    del data["unmodeled_error"]["fit"][field]
+    return Profile.from_dict(data)
+
+
+def _with_changed_root(profile: Profile) -> Profile:
+    """``profile`` with a different last digit in the root_counts digest of its fit record."""
+    data = profile.to_dict()
+    fit = data["unmodeled_error"]["fit"]
+    h = fit["root_counts"]
+    fit["root_counts"] = h[:-1] + ("0" if h[-1] != "0" else "1")
+    return Profile.from_dict(data)
+
+
+@cache
+def _fit_on(*selections: tuple[str, ...]) -> Profile:
+    """The fit on the suite example after each of ``selections`` in turn."""
+    counts = load_counts(SUITE_EXAMPLE)
+    for names in selections:
+        counts = counts.select(names)
+    return nv.load(KINGSTON).compare(counts).fitted_profile()
+
+
+MIXED = (*TRAIN, "mirror")
+CHANGED_ROOT_FITS: dict[str, Callable[[], Profile]] = {
+    "mixed_with_input_circuits": lambda: _with_changed_root(_fit_on(MIXED)),
+    "mixed_legacy_without_input_circuits": lambda: _without_fit_field(
+        _with_changed_root(_fit_on(MIXED)), "input_circuits"
+    ),
+    "depth2_without_input_circuits": lambda: _without_fit_field(
+        _with_changed_root(_fit_on(MIXED, tuple(TRAIN))), "input_circuits"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("edited_fit", "scored"),
+    [
+        pytest.param(
+            lambda: _without_fit_field(_split_fits()[2], "root_counts"),
+            lambda: _split_fits()[0],
+            id="split_fit_without_root_counts",
+        ),
+        pytest.param(
+            lambda: _with_changed_root(_fit_on(tuple(TRAIN))),
+            lambda: load_counts(SUITE_EXAMPLE),
+            id="training_circuits_only",
+        ),
+        *(
+            pytest.param(edited_fit, lambda: load_counts(SUITE_EXAMPLE), id=label)
+            for label, edited_fit in CHANGED_ROOT_FITS.items()
+        ),
+    ],
+)
+def test_score_wide_withholds_tests_after_an_edit_of_the_fit_root(
+    edited_fit: Callable[[], Profile], scored: Callable[[], MeasuredCounts]
+) -> None:
+    require("stim")
+    from noisevault.events import score_wide
+
+    wide = score_wide(
+        {"fit": edited_fit(), "base": nv.load(KINGSTON)},
+        scored(),
+        circuits=["readout"],
+        samples=2000,
+        seed=0,
+    )
+
+    fit_model = next(m for m in wide.models if m.name == "fit")
+    assert fit_model.training_overlap == "reused"
+    assert fit_model.rate_p == () and fit_model.events_margin is None
+    (test,) = wide.tests
+    assert test.bit.reason == "training_reuse" and test.bit.p_value is None
+
+
 def test_a_partial_fit_missing_root_counts_still_withholds_narrow_paired_wide_and_cli_tests(
     tmp_path: Path,
 ) -> None:
     from typer.testing import CliRunner
 
     from noisevault.cli import app
-    from noisevault.events import score_wide
 
     kingston = nv.load(KINGSTON)
     first, second, fit_sub, _ = _split_fits()
-    data = fit_sub.to_dict()
-    del data["unmodeled_error"]["fit"]["root_counts"]
-    partial = Profile.from_dict(data)
+    partial = _without_fit_field(fit_sub, "root_counts")
 
     for target in (
         first,
@@ -1996,20 +2070,6 @@ def test_a_partial_fit_missing_root_counts_still_withholds_narrow_paired_wide_an
         assert found.training_overlap == "reused"
         assert found.p_value is None and found.excess_noise_95 is None
         assert pair.log.p_value is None and pair.log.reason == "training_reuse"
-
-    # Wide scorer shares the same reuse gate.
-    wide = score_wide(
-        {"fit": partial, "base": kingston},
-        first,
-        circuits=["readout"],
-        samples=2000,
-        seed=0,
-    )
-    fit_model = next(m for m in wide.models if m.name == "fit")
-    assert fit_model.training_overlap == "reused"
-    assert fit_model.rate_p == () and fit_model.events_margin is None
-    assert len(wide.tests) == 1
-    assert wide.tests[0].bit.reason == "training_reuse" and wide.tests[0].bit.p_value is None
 
     # CLI JSON output (paired against base calibration) also withholds the test on the partial fit.
     prof_path = tmp_path / "partial.profile.json"
@@ -2068,15 +2128,11 @@ def test_a_fit_with_a_one_digit_changed_root_still_withholds_tests_on_its_origin
     from typer.testing import CliRunner
 
     from noisevault.cli import app
-    from noisevault.events import score_wide
 
     root = load_counts(SUITE_EXAMPLE)
     kingston = nv.load(KINGSTON)
-    good = kingston.compare(root.select(TRAIN)).fitted_profile()
-    data = good.to_dict()
-    h = data["unmodeled_error"]["fit"]["root_counts"]
-    data["unmodeled_error"]["fit"]["root_counts"] = h[:-1] + ("0" if h[-1] != "0" else "1")
-    bad = Profile.from_dict(data)
+    good = _fit_on(tuple(TRAIN))
+    bad = _with_changed_root(good)
 
     # Full suite, named training circuits, Forecast.select, and file selection all withhold tests.
     whole = score(bad, root)
@@ -2090,15 +2146,7 @@ def test_a_fit_with_a_one_digit_changed_root_still_withholds_tests_on_its_origin
     assert selected_fc.training_overlap == "reused" and selected_fc.p_value is None
     assert score(bad, root.select(TRAIN)).training_overlap == "reused"
 
-    # Wide scorer and CLI also withhold tests.
-    wide = score_wide(
-        {"fit": bad, "base": kingston}, root, circuits=["readout"], samples=2000, seed=0
-    )
-    fit_model = next(m for m in wide.models if m.name == "fit")
-    assert fit_model.training_overlap == "reused"
-    assert fit_model.rate_p == () and fit_model.events_margin is None
-    assert wide.tests[0].bit.reason == "training_reuse" and wide.tests[0].bit.p_value is None
-
+    # The CLI also withholds tests.
     prof_path = tmp_path / "bad.profile.json"
     base_path = tmp_path / "base.profile.json"
     counts_path = tmp_path / "root.counts.json"
@@ -2137,13 +2185,9 @@ def test_a_mixed_input_or_deeper_selection_fit_still_withholds_tests_after_a_one
     from typer.testing import CliRunner
 
     from noisevault.cli import app
-    from noisevault.events import score_wide
 
     suite = load_counts(SUITE_EXAMPLE)
     base = nv.load(KINGSTON)
-
-    def flip(h: str) -> str:
-        return h[:-1] + ("0" if h[-1] != "0" else "1")
 
     # Every selection of the suite containing all three training circuits (all 16 subsets)
     # withholds tests on the original suite after a 1-digit root_counts edit.
@@ -2155,36 +2199,17 @@ def test_a_mixed_input_or_deeper_selection_fit_still_withholds_tests_after_a_one
             sel = suite.select(names)
             good = base.compare(sel).fitted_profile()
             assert list(good.unmodeled_error.fit.input_circuits) == [c.name for c in sel.circuits]
-            data = good.to_dict()
-            data["unmodeled_error"]["fit"]["root_counts"] = flip(
-                data["unmodeled_error"]["fit"]["root_counts"]
-            )
-            bad = Profile.from_dict(data)
+            bad = _with_changed_root(good)
             assert score(bad, suite).training_overlap == "reused", names
             assert score(bad, suite, circuits=TRAIN).training_overlap == "reused", names
             assert score(bad, suite).select(TRAIN).training_overlap == "reused", names
             checked += 1
     assert checked == 16
 
-    # Check mixed input [*TRAIN, "mirror"] across paired, wide, CLI, and held-out controls,
-    # both with input_circuits and as a legacy profile without input_circuits, plus depth-2.
-    inp = suite.select([*TRAIN, "mirror"])
-    good_mix = base.compare(inp).fitted_profile()
-    deep = inp.select(TRAIN)
-    good_deep = base.compare(deep).fitted_profile()
-
-    for label, prof, drop_input in (
-        ("mixed_with_input_circuits", good_mix, False),
-        ("mixed_legacy_without_input_circuits", good_mix, True),
-        ("depth2_without_input_circuits", good_deep, True),
-    ):
-        data = prof.to_dict()
-        data["unmodeled_error"]["fit"]["root_counts"] = flip(
-            data["unmodeled_error"]["fit"]["root_counts"]
-        )
-        if drop_input:
-            data["unmodeled_error"]["fit"].pop("input_circuits", None)
-        edited = Profile.from_dict(data)
+    # Check the MIXED input across paired, CLI, and held-out controls, both with
+    # input_circuits and as a legacy profile without input_circuits, plus depth-2.
+    for label, edited_fit in CHANGED_ROOT_FITS.items():
+        edited = edited_fit()
 
         whole = score(edited, suite)
         assert whole.training_overlap == "reused", label
@@ -2201,20 +2226,8 @@ def test_a_mixed_input_or_deeper_selection_fit_still_withholds_tests_after_a_one
         far_fc = score(edited, suite, circuits=HELD_FAR)
         assert far_fc.training_overlap is None and far_fc.p_value is not None, label
 
-        wide = score_wide(
-            {"fit": edited, "base": base}, suite, circuits=["readout"], samples=2000, seed=0
-        )
-        fit_model = next(m for m in wide.models if m.name == "fit")
-        assert fit_model.training_overlap == "reused", label
-        assert fit_model.rate_p == () and fit_model.events_margin is None, label
-        assert wide.tests[0].bit.p_value is None, label
-
     # CLI JSON also reports training_reuse for the mixed-input edited profile.
-    mix_data = good_mix.to_dict()
-    mix_data["unmodeled_error"]["fit"]["root_counts"] = flip(
-        mix_data["unmodeled_error"]["fit"]["root_counts"]
-    )
-    mix_bad = Profile.from_dict(mix_data)
+    mix_bad = CHANGED_ROOT_FITS["mixed_with_input_circuits"]()
     prof_path = tmp_path / "mix_bad.profile.json"
     base_path = tmp_path / "base.profile.json"
     counts_path = tmp_path / "suite.counts.json"
@@ -2232,4 +2245,4 @@ def test_a_mixed_input_or_deeper_selection_fit_still_withholds_tests_after_a_one
     copy_data = suite.to_dict()
     copy_data["execution"]["options"]["note"] = "copied"
     copy_counts = MeasuredCounts.model_validate(copy_data)
-    assert score(good_mix, copy_counts).training_overlap == "unknown"
+    assert score(_fit_on(MIXED), copy_counts).training_overlap == "unknown"
