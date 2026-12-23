@@ -6,7 +6,7 @@ use the export.
 
 from __future__ import annotations
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 import importlib
 from collections.abc import Mapping, Sequence

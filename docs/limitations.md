@@ -105,10 +105,13 @@ It does not guarantee 95% coverage, and coverage is known only for the tested co
 Multi-peak likelihoods span from the lowest to highest accepted peak, checking across relaxation-floor kinks and coarse 33-point global sweeps so narrow peaks are not missed.
 
 Coverage tests run in CI (`NOISEVAULT_SLOW=1 pytest tests/test_compare.py -k each_interval_covers`).
-Across 100 simulated `ibm_kingston` plans at `x1.8` gate and `x1.3` readout error, gate intervals covered in 93 runs and readout intervals in 94.
+Across 100 simulated `ibm_kingston` plans at `x1.8` gate and `x1.3` readout error, gate intervals covered in 94 runs and readout intervals in 95.
 Fast unit tests verify at least 95% exact coverage on sparse-error 1-qubit runs and 180 to 199 of 200 at one million shots.
-For a bimodal `r`-gate case, intervals covered in 99 of 100 simulated runs at 1 million shots and also at 20 million shots.
-For a 1,000-gate case, intervals covered in 97 of 100 simulated runs.
+For a bimodal `r`-gate case, intervals covered in 99 of 100 simulated runs at 1 million shots and in all 100 at 20 million shots.
+For a 1,000-gate case, intervals covered in 96 of 100 simulated runs.
+These results are for NoiseVault 0.6.0.
+The bootstrap seed comes from the SHA-256 of the counts, and simulated counts record the version.
+Another version can therefore give slightly different results.
 In each of these conditions, the data come from the fitted family.
 On mismatched hardware, the goodness-of-fit test and held-out scores show where the model breaks down.
 

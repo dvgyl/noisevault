@@ -13,24 +13,18 @@ At the end you can do four things.
 
 ## Before the session
 
-Install NoiseVault from a checkout of this repository, in a new virtual environment with Python 3.11 to 3.14.
-The install needs the network, so do it before the session.
+Install NoiseVault 0.6.0 or later in a new virtual environment with Python 3.11 to 3.14.
+Then download the workshop kit into one folder.
+Both steps need the network, so do them before the session.
 
 ```bash
-git clone https://github.com/dvgyl/noisevault.git
-cd noisevault
-pip install .
-cd examples
+pip install noisevault
+curl -O https://raw.githubusercontent.com/dvgyl/noisevault/v0.6.0/examples/workshop_check.py
+curl -O https://raw.githubusercontent.com/dvgyl/noisevault/v0.6.0/examples/kingston-simulated.counts.json
+curl -O https://raw.githubusercontent.com/dvgyl/noisevault/v0.6.0/examples/kingston-suite-simulated.counts.json
 ```
 
-The check script uses features that came after the 0.5.0 release, such as `RuleTest.reason`.
-So the package from `pip install noisevault` does not match the kit.
-The checkout still reports version 0.5.0.
-From the next release, the package and the kit of that release will match.
-
-The kit is the `examples` folder of the checkout.
-It holds two counts files and a check script.
-
+The kit has a check script and two counts files.
 Run the check script in that folder.
 It checks the profile fingerprint and the digest of each counts file, and then runs both exercises.
 It takes about 10 seconds.
@@ -38,7 +32,7 @@ It takes about 10 seconds.
 ```text
 $ python workshop_check.py
 environment
-  python 3.13.15, noisevault 0.5.0, numpy 2.5.5
+  python 3.13.15, noisevault 0.6.0, numpy 2.5.5
   profile ibm_kingston@2026-04-15 nv:609c845ed934
   kingston-simulated.counts.json sha256:b1b70f902611 ok
   kingston-suite-simulated.counts.json sha256:39e4adb7c25d ok
