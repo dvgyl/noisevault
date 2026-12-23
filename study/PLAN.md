@@ -571,3 +571,20 @@ trial run of circuit set version 2 on `ibm_fez` on 2026-11-12. No run that count
   stay in the encrypted archive. This entry changes the workflow on the main branch. The frozen
   code, the circuits and the analysis do not change. The runs of weeks 1 to 3 existed when this
   entry was written.
+- 2026-12-23: the retirement of `ibm_marrakesh`. IBM retired this device on 2026-12-15. Its page of
+  retired QPUs (https://quantum.cloud.ibm.com/docs/en/guides/retired-qpus) gives this date. A
+  retired device accepts no new job. The frozen tag `realism-study-v1` (commit `a15d6a1`) does
+  not change. The circuits, the models, the five primary comparisons and their test do not change.
+  The Holm correction, the minimum of 4 complete device-weeks and the last week of the study do
+  not change. `ibm_marrakesh` has 4 complete device-weeks: the weeks of 2026-11-16, 2026-11-23,
+  2026-11-30 and 2026-12-07. This number meets the minimum, so these weeks stay in the estimates.
+  The weeks of 2026-12-14 and 2026-12-21 are missing for `ibm_marrakesh`. The retirement alone
+  does not explain these two gaps. The scheduled runs of the campaign failed from 2026-12-11 on,
+  before the retirement, and the cause of these failures is under investigation. The weeks of
+  2026-12-28 and 2027-01-04 will also stay missing for `ibm_marrakesh`, because the hardware is
+  retired. No later run can replace a missing week of this device, and no other device takes its
+  place. The estimate is still the mean over the three devices. Its standard error uses the
+  number of weeks n of each device, so the rule permits a different n for each device. For the
+  remaining weeks, the owner plans to set `IBM_CAMPAIGN_DEVICES=ibm_kingston ibm_fez`. The
+  retirement is a decision of IBM and does not come from a result of the study. This entry was
+  written after test scores of runs that count were read.

@@ -8,11 +8,17 @@
 
 Each check writes text to standard output.
 
+The paired test names no better model: ``RuleTest.better`` is "neither" in each result. The checks
+therefore count the alarms of its normal diagnostic. An alarm is a p-value below ``LEVEL``, also
+when the reason is "pooling_sensitive". The sign of the score difference gives the model that the
+alarm favors. The checks also give the fraction of jobs with a descriptive winner, from
+``RuleTest.better``. A check stops with an error when a job has no normal diagnostic.
+
 ``unseen``: a constructed case for step 2 of the test. Two circuits read one qubit. On the first
 circuit, model a gives a wrong readout the probability ``UNSEEN_A[0]``, and model b gives it
 ``UNSEEN_B[0]``. The second circuit is a usual one: the two models are almost the same. On each
 circuit, the device has the probability for which the two models have the same expected log
-score, so each verdict of the test is false. On the first circuit, most jobs show no wrong
+score. Each alarm of the test is therefore false. On the first circuit, most jobs show no wrong
 readout. The natural test then sees no spread and gives a verdict for model b. Step 2 adds
 variance for the result that no shot showed.
 
@@ -26,7 +32,7 @@ large score difference among other rare results. One circuit has ``HIDDEN_OTHERS
 - ``HIDDEN_OTHERS`` other results: the device and the two models give each one ``EACH``.
 
 The device gives R the probability for which the two models have the same expected log score,
-so each verdict of the test is false. The check runs :func:`noisevault.score.rule_test` with
+so each alarm of the test is false. The check runs :func:`noisevault.score.rule_test` with
 steps 1 and 2 (the test of ``paired``) and with step 2 only. Step 2 is the variance part for the
 results that no shot showed. It also runs the natural test with no step:
 :func:`natural_verdict`.
@@ -51,8 +57,8 @@ the stated gate errors, through the gate factor of ``unmodeled_error``. Four wro
 - ``near``: ``NEAR`` times, and ``plain``: the profile as stated. The check takes the profile
   with no ``unmodeled_error``.
 
-The level is the fraction of simulated jobs with a verdict between ``below`` and ``above``. The
-power is the fraction with a verdict for the truth against ``near``, and against ``plain``. Job
+The level is the fraction of simulated jobs with an alarm between ``below`` and ``above``. The
+power is the fraction with an alarm for the truth against ``near``, and against ``plain``. Job
 ``i`` has the seed ``i``.
 """
 
@@ -70,7 +76,7 @@ import noisevault as nv
 from noisevault.counts import PlannedCircuit, simulate
 from noisevault.profile import Profile
 from noisevault.reference import probabilities
-from noisevault.score import LEVEL, Choice, paired, rule_test, score
+from noisevault.score import LEVEL, Choice, RuleTest, paired, rule_test, score
 from noisevault.suite import role, suite
 
 UNSEEN_SHOTS, UNSEEN_JOBS, UNSEEN_SEED = 2000, 4000, 42
@@ -89,6 +95,11 @@ SAFE_SHOTS = (
 
 CHAIN_SHOTS, CHAIN_JOBS = 1250, 2000
 TRUTH, BELOW, NEAR = 1.5, 1.2, 1.4
+CHAIN_PAIRS = {
+    "below and above": ("below", "above"),
+    "truth and near": ("truth", "near"),
+    "truth and plain": ("truth", "plain"),
+}
 FACTOR_LIMIT, FACTOR_TOLERANCE = 20.0, 1e-9
 
 
@@ -144,77 +155,110 @@ def matched_wrong(a: float, b: float) -> float:
     return -right / (math.log(a / b) - right)
 
 
+def _diagnostic_direction(test: RuleTest) -> Choice | None:
+    """The model that an alarm of the normal diagnostic favors.
+
+    "neither" means no alarm. None means that the test has no valid diagnostic. A valid
+    diagnostic has a p-value from 0 to 1 and a finite difference. A bool is not a valid value.
+    """
+    p_value, difference = test.p_value, test.difference
+    if p_value is None or difference is None:
+        return None
+    if isinstance(p_value, bool) or isinstance(difference, bool):
+        return None
+    if not (0.0 <= p_value <= 1.0 and math.isfinite(difference)):
+        return None
+    if p_value >= LEVEL or difference == 0:
+        return "neither"
+    return "a" if difference > 0 else "b"
+
+
+def _shares(choices: Sequence[Choice | None]) -> dict[str, float]:
+    """The fraction of the jobs with the choice a and with the choice b."""
+    return {side: choices.count(side) / len(choices) for side in ("a", "b")}
+
+
+def _winner_shares(tests: Sequence[RuleTest]) -> dict[str, float]:
+    """The fraction of the jobs with a descriptive winner."""
+    return _shares([test.better for test in tests])
+
+
+def _alarm_shares(name: str, tests: Sequence[RuleTest]) -> dict[str, float]:
+    """The fraction of the jobs with a diagnostic alarm.
+
+    Raises ValueError when a job has no valid diagnostic, because such a job is not a job with
+    no alarm. ``name`` names the tests in the error.
+    """
+    sides = [_diagnostic_direction(test) for test in tests]
+    if missing := sides.count(None):
+        raise ValueError(f"{name}: {missing} of {len(sides)} jobs have no normal diagnostic")
+    return _shares(sides)
+
+
+def unseen_circuits(
+    wrong: Sequence[int], shots: int
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """The counts and the two models of each circuit of the unseen case, for the number of
+    wrong readouts of each circuit."""
+    return [
+        (np.array([shots - k, k]), np.array([1 - a, a]), np.array([1 - b, b]))
+        for k, a, b in zip(wrong, UNSEEN_A, UNSEEN_B, strict=True)
+    ]
+
+
 def unseen_check(
     jobs: int = UNSEEN_JOBS, shots: int = UNSEEN_SHOTS, seed: int = UNSEEN_SEED
 ) -> dict[str, Any]:
-    """The verdicts of the test and of the natural test on ``jobs`` simulated jobs of the
-    unseen case.
+    """The descriptive winners, the diagnostic alarms and the verdicts of the natural test on
+    ``jobs`` simulated jobs of the unseen case.
 
-    ``verdicts`` gives, for each form, the fraction of jobs with a verdict for a and for b.
+    ``verdicts`` gives, for each form, the fraction of jobs with a verdict for a and for b. For
+    "steps 1 and 2", a verdict is a descriptive winner (``RuleTest.better``).
+    ``diagnostic_verdicts`` gives the fraction of jobs with an alarm for a and for b.
     """
-    models = [
-        (np.array([1 - a, a]), np.array([1 - b, b]))
-        for a, b in zip(UNSEEN_A, UNSEEN_B, strict=True)
-    ]
     truth = [matched_wrong(a, b) for a, b in zip(UNSEEN_A, UNSEEN_B, strict=True)]
-    found: dict[str, list[Choice]] = {form: [] for form in UNSEEN_FORMS}
+    tests: list[RuleTest] = []
+    natural: list[Choice] = []
     occurred = 0
     rng = np.random.default_rng(seed)
     for _ in range(jobs):
         wrong = [int(rng.binomial(shots, t)) for t in truth]
-        counts = [np.array([shots - k, k]) for k in wrong]
         occurred += int(wrong[0] > 0)
-        pairs = [(n, a, b) for n, (a, b) in zip(counts, models, strict=True)]
-        found["steps 1 and 2"].append(rule_test("log", pairs, np.log, group_rare=True).better)
-        found["no step"].append(
-            natural_verdict_of([(n, np.log(a) - np.log(b)) for n, a, b in pairs])
-        )
+        circuits = unseen_circuits(wrong, shots)
+        tests.append(rule_test("log", circuits, np.log, group_rare=True))
+        natural.append(natural_verdict_of([(n, np.log(a) - np.log(b)) for n, a, b in circuits]))
+    tested, no_step = UNSEEN_FORMS
     return {
         "jobs": jobs,
         "shots": shots,
         "seed": seed,
         "truth": truth,
         "occurred": occurred / jobs,
-        "verdicts": {
-            form: {"a": choices.count("a") / jobs, "b": choices.count("b") / jobs}
-            for form, choices in found.items()
-        },
+        "verdicts": {tested: _winner_shares(tests), no_step: _shares(natural)},
+        "diagnostic_verdicts": {tested: _alarm_shares(tested, tests)},
     }
-
-
-def _diagnostic_direction(test: Any) -> Choice:
-    if test.p_value is None or test.difference is None or test.p_value >= LEVEL:
-        return "neither"
-    if test.difference > 0:
-        return "a"
-    if test.difference < 0:
-        return "b"
-    return "neither"
 
 
 def hidden_check(
     jobs: int = HIDDEN_JOBS, shots: int = HIDDEN_SHOTS, seed: int = HIDDEN_SEED
 ) -> dict[str, Any]:
-    """The verdicts and approximate normal diagnostics on ``jobs`` simulated jobs of the
-    hidden case.
+    """The descriptive winners, the diagnostic alarms and the verdicts of the natural test on
+    ``jobs`` simulated jobs of the hidden case.
 
-    ``verdicts`` records ``RuleTest.better`` (descriptive default). ``diagnostic_verdicts``
-    records the normal-diagnostic side at ``p < LEVEL``.
+    ``verdicts`` and ``diagnostic_verdicts`` have the form that :func:`unseen_check` gives.
     """
     a, b, truth = hidden_model(A_RARE), hidden_model(B_RARE), hidden_truth()
     difference = np.log(a) - np.log(b)
-    found: dict[str, list[Choice]] = {form: [] for form in HIDDEN_FORMS}
-    diagnostic: dict[str, list[Choice]] = {form: [] for form in HIDDEN_FORMS[:2]}
+    tests: dict[str, list[RuleTest]] = {form: [] for form in HIDDEN_FORMS[:2]}
+    natural: list[Choice] = []
     occurred = 0
     rng = np.random.default_rng(seed)
     for _ in range(jobs):
         counts = rng.multinomial(shots, truth)
         occurred += int(counts[1] > 0)
-        for form, group_rare in zip(HIDDEN_FORMS[:2], (True, False), strict=True):
-            test = rule_test("log", [(counts, a, b)], np.log, group_rare=group_rare)
-            found[form].append(test.better)
-            diagnostic[form].append(_diagnostic_direction(test))
-        found["no step"].append(natural_verdict(counts, difference))
+        for form, group_rare in zip(tests, (True, False), strict=True):
+            tests[form].append(rule_test("log", [(counts, a, b)], np.log, group_rare=group_rare))
+        natural.append(natural_verdict(counts, difference))
     return {
         "jobs": jobs,
         "shots": shots,
@@ -225,13 +269,10 @@ def hidden_check(
         "expected_difference": float(truth @ difference),
         "occurred": occurred / jobs,
         "verdicts": {
-            form: {"a": choices.count("a") / jobs, "b": choices.count("b") / jobs}
-            for form, choices in found.items()
+            **{form: _winner_shares(found) for form, found in tests.items()},
+            HIDDEN_FORMS[2]: _shares(natural),
         },
-        "diagnostic_verdicts": {
-            form: {"a": choices.count("a") / jobs, "b": choices.count("b") / jobs}
-            for form, choices in diagnostic.items()
-        },
+        "diagnostic_verdicts": {form: _alarm_shares(form, found) for form, found in tests.items()},
     }
 
 
@@ -326,7 +367,11 @@ def chain_check(
     shots: int = CHAIN_SHOTS,
     jobs: int = CHAIN_JOBS,
 ) -> dict[str, Any]:
-    """The level and the power of the paired test on ``jobs`` simulated jobs of the chain."""
+    """The level and the power of the normal diagnostic of the paired test on ``jobs`` simulated
+    jobs of the chain.
+
+    ``verdicts`` gives, for each pair of models, the fraction of jobs with a descriptive winner.
+    """
     profile = profile.uncorrected()
     circuits = chain_circuits(profile, chain, fresh)
     above, target = matched_factor(profile, circuits)
@@ -338,17 +383,15 @@ def chain_check(
         "plain": profile,
     }
     exact = outcome_probabilities(models["truth"], circuits)
-    level = near = wrong_near = plain = 0
+    tests: dict[str, list[RuleTest]] = {pair: [] for pair in CHAIN_PAIRS}
     for seed in range(jobs):
         counts = simulate(
             models["truth"], circuits, shots=shots, seed=seed, run_at=profile.device.calibrated_at
         )
         found = {name: score(model, counts) for name, model in models.items()}
-        level += paired(found["below"], found["above"]).log.better != "neither"
-        verdict = paired(found["truth"], found["near"]).log.better
-        near += verdict == "a"
-        wrong_near += verdict == "b"
-        plain += paired(found["truth"], found["plain"]).log.better == "a"
+        for pair, (a, b) in CHAIN_PAIRS.items():
+            tests[pair].append(paired(found[a], found[b]).log)
+    level, near, plain = (_alarm_shares(pair, results) for pair, results in tests.items())
     return {
         "circuits": len(circuits),
         "chain": list(chain),
@@ -357,11 +400,33 @@ def chain_check(
         "above": above,
         "loss_below": target,
         "loss_above": divergence(exact, outcome_probabilities(models["above"], circuits)),
-        "level": level / jobs,
-        "power_near": near / jobs,
-        "wrong_near": wrong_near / jobs,
-        "power_plain": plain / jobs,
+        "level": level["a"] + level["b"],
+        "power_near": near["a"],
+        "wrong_near": near["b"],
+        "power_plain": plain["a"],
+        "verdicts": {pair: _winner_shares(results) for pair, results in tests.items()},
     }
+
+
+def _share_line(label: str, shares: dict[str, float], jobs: int) -> str:
+    total = shares["a"] + shares["b"]
+    return (
+        f"{label}: for a {shares['a']:.4f}, for b {shares['b']:.4f}, all {total:.4f}"
+        f" ({round(total * jobs)} of {jobs} jobs)"
+    )
+
+
+def _verdict_lines(found: dict[str, Any]) -> list[str]:
+    """One line for the verdicts of each form, and one line for the alarms of each form with a
+    normal diagnostic. The form with no diagnostic is the natural test."""
+    lines = []
+    for form, shares in found["verdicts"].items():
+        alarms = found["diagnostic_verdicts"].get(form)
+        kind = "natural test verdict" if alarms is None else "descriptive winner"
+        lines.append(_share_line(f"{form}, {kind}", shares, found["jobs"]))
+        if alarms is not None:
+            lines.append(_share_line(f"{form}, normal diagnostic alarm", alarms, found["jobs"]))
+    return lines
 
 
 def unseen_report(jobs: int, shots: int, seed: int) -> str:
@@ -374,12 +439,7 @@ def unseen_report(jobs: int, shots: int, seed: int) -> str:
             f"probability of a wrong readout: device {truth:.4e}, model a {a}, model b {b}"
         )
     lines.append(f"jobs with a wrong readout on the first circuit: {found['occurred']:.4f}")
-    for form, shares in found["verdicts"].items():
-        lines.append(
-            f"{form}: verdict for a {shares['a']:.4f}, verdict for b {shares['b']:.4f},"
-            f" all verdicts {shares['a'] + shares['b']:.4f}"
-        )
-    return "\n".join(lines)
+    return "\n".join([*lines, *_verdict_lines(found)])
 
 
 def hidden_report(jobs: int, shots: int, seed: int) -> str:
@@ -392,12 +452,7 @@ def hidden_report(jobs: int, shots: int, seed: int) -> str:
         f"expected score difference for each shot: {found['expected_difference']:.2e}",
         f"jobs in which R occurred: {found['occurred']:.4f}",
     ]
-    for form, shares in found["verdicts"].items():
-        lines.append(
-            f"{form}: verdict for a {shares['a']:.4f}, verdict for b {shares['b']:.4f},"
-            f" all verdicts {shares['a'] + shares['b']:.4f}"
-        )
-    return "\n".join(lines)
+    return "\n".join([*lines, *_verdict_lines(found)])
 
 
 def safe_report() -> str:
@@ -425,10 +480,15 @@ def chain_report(
             f" near {NEAR}, plain 1.0",
             "expected loss of log score for each circuit, summed:"
             f" below {found['loss_below']:.6f}, above {found['loss_above']:.6f}",
-            f"level (verdict between below and above): {found['level']:.4f}",
-            f"power, truth against near ({NEAR}): {found['power_near']:.4f};"
-            f" verdict for the wrong model: {found['wrong_near']:.4f}",
-            f"power, truth against plain (1.0): {found['power_plain']:.4f}",
+            f"level (normal diagnostic alarm between below and above): {found['level']:.4f}",
+            f"power (normal diagnostic alarm), truth against near ({NEAR}):"
+            f" {found['power_near']:.4f}; alarm for the wrong model: {found['wrong_near']:.4f}",
+            "power (normal diagnostic alarm), truth against plain (1.0):"
+            f" {found['power_plain']:.4f}",
+            *(
+                f"descriptive winner, {pair}: {shares['a'] + shares['b']:.4f}"
+                for pair, shares in found["verdicts"].items()
+            ),
         ]
     )
 

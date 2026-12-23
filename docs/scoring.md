@@ -100,25 +100,31 @@ Two safeguards then protect the normal diagnostic of the log rule against unseen
 ## Three checks of the diagnostic
 
 In each check, forecast `a` and forecast `b` have the same expected log score.
-So each diagnostic alarm at `p < 0.05` is false, and each winner would be false.
+So each diagnostic alarm is false, and each winner would be false.
+A diagnostic alarm is a finite `p_value` below `0.05`, also when `reason` is `pooling_sensitive`.
+The sign of `difference` gives the forecast that the alarm points to.
+A descriptive winner is a result with a `better` value other than `"neither"`.
 Run the first two checks from a source checkout.
+Each command prints the alarms and the descriptive winners, and stops with an error if a job has no diagnostic.
 The third check is an exact calculation in `tests/test_score.py`.
 
 | Check | Setting | False diagnostic alarms | Descriptive winners |
 | --- | --- | --- | --- |
-| `unseen` | `python -m study.score_checks unseen`, 4,000 jobs of 2,000 shots | 0 of 4,000 | 0% |
-| `hidden` | `python -m study.score_checks hidden --jobs 4000 --shots 2000 --seed 11` | 95.45% | 0% |
+| `unseen` | `python -m study.score_checks unseen --jobs 4000 --shots 2000 --seed 42` | 0 of 4,000 | 0 of 4,000 |
+| `hidden` | `python -m study.score_checks hidden --jobs 4000 --shots 2000 --seed 11` | 3,818 of 4,000 (95.45%) | 0 of 4,000 |
 | Two outcomes | `A=(0.999, 0.001)`, `B=(0.995, 0.005)`, 2,000 shots, exact Binomial sum | 13.18% | 0% |
 
 The `unseen` check is the favorable case.
 Forecast `b` gives an unseen outcome almost no probability, and the safeguards hold the diagnostic quiet in all 4,000 jobs.
-Without the safeguards, a plain normal test chose `b` in 91.75% of the jobs.
+Without the safeguards, a plain normal test chose `b` in 3,670 of the 4,000 jobs (91.75%).
+The diagnostic can still give an alarm on this pair of forecasts.
+For example, 5 wrong readouts in the 2,000 shots of the first circuit give `p = 0.028` in favor of `a`.
 
 The `hidden` check is the opposite case.
 A rare outcome that balances the expected scores hides among 50 other rare outcomes.
 Pooling merges it with them, and the merged variance is too small.
-The diagnostic then points to `b` in 95.45% of the jobs.
-Without the pooling, the same jobs give no alarm.
+The diagnostic then points to `b` in 3,818 of the 4,000 jobs (95.45%).
+Without the pooling, the same jobs give 0 alarms.
 
 The two-outcome check needs no pooling at all.
 The rare outcome has the true probability `q = 0.002487`, which makes the expected scores equal.

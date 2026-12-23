@@ -19,10 +19,10 @@ Run each script from the repository root with NoiseVault installed.
 | `python -m study.archive_tables FOLDER --out FILE` | Four-table IBM history folder | Writes one parquet table and prints dropped and kept row counts |
 | `python -m study.error_rates` | None (null simulations) | Prints false-confirmation rates of the planned test and its careful rule |
 | `python -m study.layout_history PARQUET --device ibm_kingston` | Same parquet file | Compares single-day and 7-day history chains on next-day errors |
-| `python -m study.score_checks unseen` | None (two-circuit simulations) | Shows that the paired test resists false verdicts from unseen outcomes |
-| `python -m study.score_checks hidden` | None (one-circuit simulations) | Prints false-verdict rate when one high-impact rare outcome hides among others |
+| `python -m study.score_checks unseen` | None (two-circuit simulations) | Prints false normal-diagnostic alarms, descriptive winners, and plain normal-test verdicts when most jobs miss a rare outcome |
+| `python -m study.score_checks hidden` | None (one-circuit simulations) | Prints the same rates when one high-impact rare outcome hides among others, with and without pooling |
 | `python -m study.score_checks safe` | None | Prints the smallest mean score difference detectable via the Hoeffding bound |
-| `python -m study.score_checks chain PROFILE --chain 1,2,3,4` | Profile, chain, and optional `--fresh` | Prints simulated level and power of the paired test on the chain circuits |
+| `python -m study.score_checks chain PROFILE --chain 1,2,3,4` | Profile, chain, and optional `--fresh` | Prints simulated level and power of the normal diagnostic, and descriptive winners, on the chain circuits |
 | `python -m study.correlation_rules` | None (simulated studies) | Compares false confirmations, standard error, and power across five week-correlation rules |
 | `python -m study.precision fisher` | Bundled profile (default `ibm_kingston`) | Compares gate-factor relative standard error for deep-fit versus short circuits |
 | `python -m study.precision budget` | Bundled profile (default `quantinuum_h1-1`) | Prints budget-constrained designs and short-circuit errors at public prices |

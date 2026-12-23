@@ -100,14 +100,16 @@ When zero degrees of freedom remain, the fit reports not testable unless a bound
 Each 95% interval contains every factor not rejected at the 5% level by a profile likelihood-ratio test (refitting the other factor at each candidate).
 The cutoff starts at chi-square `3.84` and scales by dispersion when deviance exceeds degrees of freedom, widening intervals when the model misfits.
 Because chi-square under-covers when few error shots occur, NoiseVault recalibrates each endpoint against exact binomial probabilities (up to 4,096 combinations) or 400 bootstrap draws.
-Endpoints only move outward during recalibration, keeping coverage at or above nominal levels.
+Recalibration can only move an endpoint outward, so it can widen an interval.
+It does not guarantee 95% coverage, and coverage is known only for the tested conditions below.
 Multi-peak likelihoods span from the lowest to highest accepted peak, checking across relaxation-floor kinks and coarse 33-point global sweeps so narrow peaks are not missed.
 
 Coverage tests run in CI (`NOISEVAULT_SLOW=1 pytest tests/test_compare.py -k each_interval_covers`).
-Across 100 simulated `ibm_kingston` plans at `x1.8` gate and `x1.3` readout error, gate intervals covered in 93 runs and readout intervals in 95.
+Across 100 simulated `ibm_kingston` plans at `x1.8` gate and `x1.3` readout error, gate intervals covered in 93 runs and readout intervals in 94.
 Fast unit tests verify at least 95% exact coverage on sparse-error 1-qubit runs and 180 to 199 of 200 at one million shots.
-They also verify 99 to 100 of 100 coverage on bimodal `r`-gate and 1,000-gate stress cases.
-These checks validate coverage when data comes from the fitted family.
+For a bimodal `r`-gate case, intervals covered in 99 of 100 simulated runs at 1 million shots and also at 20 million shots.
+For a 1,000-gate case, intervals covered in 97 of 100 simulated runs.
+In each of these conditions, the data come from the fitted family.
 On mismatched hardware, the goodness-of-fit test and held-out scores show where the model breaks down.
 
 ### Proven-zero versus unresolved outcomes

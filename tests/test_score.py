@@ -27,6 +27,7 @@ from noisevault.errors import CountsError
 from noisevault.profile import Profile
 from noisevault.reference import Op, probabilities
 from noisevault.score import (
+    LEVEL,
     LeftOut,
     _grouped,
     age_text,
@@ -311,7 +312,7 @@ def test_a_rare_outcome_that_few_runs_show_does_not_make_the_test_reject_too_oft
     a, b = two_qubits(0.001, 0.1), two_qubits(1e-12, 0.10001)
     truth = (4.8276755196e-5, 0.100004999926)
     rng = np.random.default_rng(42)
-    runs, rejected = 300, 0
+    runs, alarms = 300, 0
     for _ in range(runs):
         ones = [int(rng.binomial(2000, p)) for p in truth]
         counts = written(a, [("q0", {"0": 2000 - ones[0], "1": ones[0]})]).model_copy(
@@ -322,8 +323,11 @@ def test_a_rare_outcome_that_few_runs_show_does_not_make_the_test_reject_too_oft
                 ]
             }
         )
-        rejected += paired(score(a, counts), score(b, counts)).log.better != "neither"
-    assert rejected <= 0.05 * runs
+        test = paired(score(a, counts), score(b, counts)).log
+        assert test.better == "neither"
+        assert test.p_value is not None and math.isfinite(test.p_value)
+        alarms += test.p_value < LEVEL
+    assert alarms == 0
 
 
 def test_an_outcome_that_both_models_call_almost_impossible_does_not_give_a_false_verdict() -> None:
@@ -332,7 +336,7 @@ def test_an_outcome_that_both_models_call_almost_impossible_does_not_give_a_fals
     a, b = two_qubits(2e-8, 1e-8 * math.exp(-700)), two_qubits(1e-8, 1e-8)
     truth = (0.05, 4.951051361071759e-5)
     rng = np.random.default_rng(42)
-    runs, rejected = 300, 0
+    runs, alarms = 300, 0
     for _ in range(runs):
         ones = [int(rng.binomial(2000, p)) for p in truth]
         counts = written(a, [("q0", {"0": 2000})]).model_copy(
@@ -343,8 +347,11 @@ def test_an_outcome_that_both_models_call_almost_impossible_does_not_give_a_fals
                 ]
             }
         )
-        rejected += paired(score(a, counts), score(b, counts)).log.better != "neither"
-    assert rejected <= 0.05 * runs
+        test = paired(score(a, counts), score(b, counts)).log
+        assert test.better == "neither"
+        assert test.p_value is not None and math.isfinite(test.p_value)
+        alarms += test.p_value < LEVEL
+    assert alarms == 0
 
 
 def test_a_model_far_from_shots_with_one_outcome_loses_the_test() -> None:
