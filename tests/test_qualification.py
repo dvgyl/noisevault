@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from noisevault.compare import compare
 from noisevault.counts import MeasuredCounts, load_counts, plan, program_hash, simulate
 from noisevault.profile import Profile
 from noisevault.qualification import (
@@ -319,6 +320,26 @@ def test_class_b_passes_only_when_every_condition_holds() -> None:
     assert qual.interval_eligible is True
     assert qual.suppress_inference is False
     assert qual.ineligible_reasons == ()
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["false", "true", "off", 1, {"x": 1}, {"off": False}, [True], None, False],
+    ids=repr,
+)
+def test_an_attestation_gives_class_b_only_when_mitigation_off_is_exactly_true(value: Any) -> None:
+    counts = _class_b_counts(
+        use_suite=True,
+        option_overrides={"route": "ionq_direct", "device": DIRECT_ARN},
+        client=DIRECT_CLIENT,
+    )
+    attestation = _valid_attestation(device_arn=DIRECT_ARN, mitigation_off=value)
+    qual = qualify_run(counts, attestation=attestation, factors_identified=True)
+    assert qual.count_origin == "probabilities_unattested"
+    assert qual.evidence_class == "C"
+    assert {"unattested_probabilities", "class_c_origin"} <= set(qual.ineligible_reasons)
+    assert qual.suppress_inference is True
+    assert qual.interval_eligible is False
 
 
 @pytest.mark.parametrize(
@@ -1606,6 +1627,68 @@ def test_a_direct_client_that_claims_the_ibm_route_still_needs_mitigation_off() 
         qual.ineligible_reasons
     )
     assert qual.interval_eligible is False
+
+
+@pytest.mark.parametrize(
+    "client",
+    [
+        "qiskit-ibm-runtime 0.49.0 BackendSamplerV2, qiskit 2.5.2",
+        "qiskit-ibm-runtime 0.49.0 FakeSamplerV2, qiskit 2.5.2",
+        "qiskit-ibm-runtime 0.49.0 MySamplerV2",
+        "qiskit-ibm-runtime 0.49.0 SamplerV2Local, qiskit 2.5.2",
+        "qiskit-ibm-runtime 0.49.0 samplerv2, qiskit 2.5.2",
+        "qiskit-ibm-runtime 0.49.0 SamplerV2, qiskit 2.5.2 BackendSamplerV2",
+        "qiskit-ibm-runtime 0.49.0 SamplerV2, my-simulator 1.0",
+        "qiskit-ibm-runtime Backend SamplerV2, qiskit 2.5.2",
+        "qiskit-ibm-runtime 0.49garbage SamplerV2, qiskit 2.5.2",
+        "qiskit-ibm-runtime SamplerV2, qiskit 2.5.2",
+        "qiskit-ibm-runtime-fork 0.49.0 SamplerV2, qiskit 2.5.2",
+        "my-client for qiskit-ibm-runtime 0.49.0 SamplerV2",
+        "qiskit 2.5.2 BackendSamplerV2",
+    ],
+)
+def test_a_saved_run_of_a_client_that_only_resembles_ibm_sampler_v2_is_class_c(
+    client: str, tmp_path: Path
+) -> None:
+    data = _direct_run({}).to_dict()
+    data["execution"]["client"] = client
+    saved = load_counts(MeasuredCounts.model_validate(data).save(tmp_path / "run.counts.json"))
+    assert saved.execution.client == client
+    qual = qualify_run(saved, factors_identified=True)
+    assert qual.route == "unknown"
+    assert qual.evidence_class == "C"
+    assert set(qual.ineligible_reasons) == {"missing_entry_provenance", "class_c_origin"}
+    assert qual.suppress_inference is True
+    assert qual.interval_eligible is False
+
+
+def test_only_the_exact_ibm_client_gives_a_comparison_its_p_value() -> None:
+    data = _direct_run({}).to_dict()
+    found = {}
+    for client in (IBM, IBM.replace("SamplerV2", "BackendSamplerV2")):
+        data["execution"]["client"] = client
+        found[client] = compare(_toy_profile(), MeasuredCounts.model_validate(data))
+    exact, lookalike = found.values()
+    assert exact.qualification.evidence_class == "A" and exact.p_value is not None
+    assert lookalike.qualification.evidence_class == "C" and lookalike.p_value is None
+    assert all(c.shot_noise_95 is None for c in lookalike.circuits)
+
+
+@pytest.mark.parametrize(
+    "client",
+    [
+        IBM,
+        "qiskit-ibm-runtime 0.49.0 SamplerV2",
+        "qiskit-ibm-runtime 0.50.0rc1 SamplerV2, qiskit 2.6.0.dev0+1a2b3c4",
+    ],
+)
+def test_each_form_of_the_ibm_sampler_v2_client_proves_the_ibm_route(client: str) -> None:
+    data = _direct_run({}).to_dict()
+    data["execution"]["client"] = client
+    qual = qualify_run(MeasuredCounts.model_validate(data), factors_identified=True)
+    assert qual.route == "ibm_open"
+    assert qual.evidence_class == "A"
+    assert qual.interval_eligible is True
 
 
 @pytest.mark.parametrize(

@@ -20,6 +20,7 @@ except ImportError as exc:
 
 from .. import gates
 from ..channels import readout_matrix
+from ..compat import VERSION
 from ..conversion import UnknownGates, idle_channel, native_name, resolve_op
 from ..effects import Erasure, Erasures, treatment
 from ..layout import normalize_layout
@@ -743,10 +744,10 @@ def _assignment_kraus(matrix: np.ndarray) -> list[np.ndarray]:
 
 
 def _refuse_untested_cirq() -> None:
-    """Refuse a Cirq release that is not tested, or that gives no version. A new release can call
-    noise models in a new way, as 1.8 did."""
+    """Refuse a Cirq release that is not tested, or that gives no complete version. A new release
+    can call noise models in a new way, as 1.8 did."""
     raw = getattr(cirq, "__version__", None)
-    match = re.match(r"(\d+)\.(\d+)", raw) if isinstance(raw, str) else None
+    match = re.fullmatch(VERSION, raw) if isinstance(raw, str) else None
     if match is None or not ((1, 5) <= (int(match[1]), int(match[2])) < (1, 9)):
         shown = raw if isinstance(raw, str) and raw.strip() else "unknown"
         raise ImportError(

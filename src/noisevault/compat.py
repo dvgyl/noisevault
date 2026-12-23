@@ -24,6 +24,12 @@ _UNVERIFIED_FAKE = (
     "The 0.1 file did not prove that its data was the snapshot qiskit-ibm-runtime ships. A"
     " refreshed fake holds IBM Quantum service data, so NoiseVault claims no license."
 )
+# One complete release version, such as 2.5.2, 0.50.0rc1 or 2.6.0.dev0+1a2b3c4: the form that
+# Python packages give in __version__ (PEP 440). Groups 1 and 2 are the major and minor numbers.
+VERSION = (
+    r"([0-9]+)\.([0-9]+)(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?"
+    r"(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?"
+)
 
 
 def pennylane_mid_measure() -> type:

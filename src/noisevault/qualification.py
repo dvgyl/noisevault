@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, cast, get_args
 
+from .compat import VERSION
 from .counts import (
     MeasuredCircuit,
     MeasuredCounts,
@@ -1515,8 +1516,14 @@ def reconcile_publication_rows(
     return reconciled
 
 
+# The client text that from_ibm_job() and scripts/run_on_ibm.py write. The Qiskit part is optional.
+_IBM_SAMPLER_V2 = re.compile(rf"qiskit-ibm-runtime {VERSION} SamplerV2(?:, qiskit {VERSION})?")
+
+
 def _is_ibm_sampler_v2(client: str) -> bool:
-    return client.startswith("qiskit-ibm-runtime") and "SamplerV2" in client
+    """True only when the complete client text names the IBM SamplerV2, so ``BackendSamplerV2``
+    and other clients with a similar name prove nothing."""
+    return _IBM_SAMPLER_V2.fullmatch(client) is not None
 
 
 def _is_filtered(mapping: Mapping[str, Any]) -> bool:
@@ -1567,7 +1574,7 @@ def _attestation_matches(
     result_schema: Any,
     is_program_set: bool,
 ) -> bool:
-    if attestation is None or not attestation.mitigation_off:
+    if attestation is None or attestation.mitigation_off is not True:
         return False
     if not attestation.source_ref or not attestation.source_ref.strip():
         return False

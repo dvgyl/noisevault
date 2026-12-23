@@ -1284,6 +1284,9 @@ def _assert_the_check_fails(shown: str) -> None:
     ("version", "shown"),
     [
         *((v, v) for v in ("0.14.0", "1.4.0", "1.9.0", "1.9.0.dev0", "1.10.0", "2.0.0", "dev")),
+        # A text that starts with a tested release but is no complete version.
+        *((v, v) for v in ("1.7garbage", "1.8.invalid", "1.7.0..", "1.7.", "1.7.0-bad")),
+        *((v, v) for v in ("v1.7.0", "1.7 ", " 1.7.0", "1.7.0\n", "1.7.0+")),
         *((v, "unknown") for v in ("", " ", None)),
     ],
 )
@@ -1303,7 +1306,13 @@ def test_a_cirq_without_a_version_is_refused_and_fails_the_check(monkeypatch) ->
     _assert_the_check_fails("unknown")
 
 
-@pytest.mark.parametrize("version", ["1.5.0", "1.7.0", "1.8.0", "1.8.1.dev0"])
+@pytest.mark.parametrize(
+    "version",
+    [
+        *("1.5.0", "1.6.1", "1.7.0", "1.8.0"),
+        *("1.7.0.dev0", "1.7.0rc1", "1.7.0.post1", "1.8.1.dev0", "1.7.0+local.1"),
+    ],
+)
 def test_a_tested_cirq_release_passes_the_check(monkeypatch, version) -> None:
     monkeypatch.setattr(cirq, "__version__", version)
     result = nv.load("ibm_manila").check(frameworks=["cirq"])

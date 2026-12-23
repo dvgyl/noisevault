@@ -80,7 +80,10 @@ Its `ineligible_reasons` hold `class_b_unsupported_for_route` and `class_c_origi
 On every hardware route, each circuit needs an explicit mitigation-off state, in its entry or in the run options.
 Only two kinds of hardware run need no recorded state, and only when the run has no entries.
 The first is a run whose client proves the IBM `SamplerV2` route.
+The complete client text must be `qiskit-ibm-runtime VERSION SamplerV2`, optionally followed by `, qiskit VERSION`.
+A similar client, such as `BackendSamplerV2`, does not prove this route.
 The second is a run with a valid Class B attestation, because the attestation states that mitigation was off.
+Its `mitigation_off` must be exactly `True`, so `"true"` and `1` do not count.
 A recorded run state other than off fails the check, also for these two kinds of run.
 A run that fails the check is Class C, with `missing_entry_provenance` and `class_c_origin` in its `ineligible_reasons`.
 The structural route (program set, Braket ARN or client, or IBM `SamplerV2`) wins over a conflicting recorded `route` field.
