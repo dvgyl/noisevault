@@ -158,21 +158,20 @@ comparison = base.compare(data)
 held = comparison.held_out
 print(" ".join(f"{c.name}={role(c.name)}" for c in data.circuits))
 print(f"gate x{comparison.gates.factor:.3g}, readout x{comparison.readout.factor:.3g}")
-print(f"training mismatch p = {comparison.p_value:.2g}")
 print(f"held-out log gain {held.log_gain:+.4f} nats per shot")
 print(f"worst ideal-result error {held.worst_ideal_error:.4f} on {held.worst_ideal_circuit}")
 # ghz_chain=test_far mirror=test_far single_qubit=test_far readout=train readout_1=train deep_d24_s0=train deep_d24_s2=test_near
 # gate x1.75, readout x1.45
-# training mismatch p = 0.92
 # held-out log gain +0.0155 nats per shot
 # worst ideal-result error 0.0181 on deep_d24_s2
 ```
 
 In the kit folder, `nv compare ibm_kingston@2026-04-15 kingston-suite-simulated.counts.json` prints the same numbers.
+The block makes the same counts as the saved file, but the digest differs after version 0.5.0 because a counts file records its NoiseVault version.
 
 Read three numbers together.
 
-- **Training mismatch.** The fit p-value on the `train` circuits. A small value means that two factors do not explain every training circuit.
+- **Training mismatch.** The fit p-value on the `train` circuits, which is p = 0.92 in the output of `workshop_check.py`. A small value means that two factors do not explain every training circuit.
 - **Held-out log gain.** The unchanged log loss minus the fitted log loss on the held-out circuits.
 - **Worst ideal-result error.** The largest error in the probability of the one ideal result of a held-out circuit.
 

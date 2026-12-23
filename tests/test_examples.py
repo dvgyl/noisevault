@@ -14,26 +14,27 @@ import json
 import math
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
-from conftest import close_text
+from conftest import SAVED_CLIENT, check_saved_counts, close_text, with_client
+from test_compare import example_counts
 from typer.testing import CliRunner
 
 import noisevault as nv
 from noisevault.channels import ChannelSpec, pauli_kraus, superoperator
 from noisevault.cli import app
-from noisevault.counts import load_counts, plan, simulate
+from noisevault.counts import load_counts
 from noisevault.diff import METRICS
-from noisevault.suite import role, suite
+from noisevault.suite import role
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
@@ -250,28 +251,32 @@ def test_the_workshop_kit_refuses_a_changed_counts_file(tmp_path: Path) -> None:
     assert "workshop check passed" not in result.stdout
 
 
-def _example_run(circuits: list[Any]) -> Any:
-    """The simulation that made the example counts, as docs/first-score.md and docs/workshop.md
-    rebuild it. It uses 1.8 times the gate errors and 1.3 times the readout errors of
-    ibm_kingston@2026-04-15."""
-    truth = {"gates": {"factor": 1.8}, "readout": {"factor": 1.3}}
-    device = nv.load("ibm_kingston@2026-04-15").model_copy(update={"unmodeled_error": truth})
-    run_at = datetime(2026, 4, 16, 9, 30, tzinfo=UTC)
-    return simulate(device, circuits, shots=4000, seed=1, run_at=run_at)
+def test_a_version_bump_keeps_the_workshop_kit_and_changes_only_the_client_of_new_counts(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("noisevault.__version__", "99.0.0")
+    monkeypatch.setattr("noisevault.counts.__version__", "99.0.0")
+
+    whole, suite_run = (load_counts(EXAMPLES / name) for name in KIT[1:])
+    published = ("b1b70f902611", "7c227e48c5ae", "5976b6755a6d", "39e4adb7c25d")
+    digests = [c.sha256 for c in (whole, *whole.split(0.5, seed=1), suite_run)]
+    assert [d.removeprefix("sha256:")[:12] for d in digests] == list(published)
+
+    runpy.run_path(str(EXAMPLES / KIT[0]), run_name="__main__")
+    printed = capsys.readouterr().out
+    assert "noisevault 99.0.0," in printed and "workshop check passed" in printed
+    assert all(f"sha256:{digest}" in printed for digest in published), printed
+
+    rebuilt = example_counts()
+    assert {path.name for path in rebuilt} == set(KIT[1:])
+    for path, made in rebuilt.items():
+        check_saved_counts(made, path)
+        assert made.execution.client == "noisevault 99.0.0 simulate"
+        assert made.sha256 != load_counts(path).sha256
+        assert with_client(made, SAVED_CLIENT).sha256 == load_counts(path).sha256
 
 
-def test_the_docs_rebuild_the_counts_of_both_example_files() -> None:
-    base = nv.load("ibm_kingston@2026-04-15")
-    names = {"readout", "readout_1", "deep_d24_s0", "deep_d24_s2", "ghz_chain", "mirror"}
-    names.add("single_qubit")
-    for file, circuits in (
-        ("kingston-simulated.counts.json", list(plan(base))),
-        ("kingston-suite-simulated.counts.json", [c for c in suite(base) if c.name in names]),
-    ):
-        saved = load_counts(EXAMPLES / file)
-        rebuilt = _example_run(circuits)
-        assert rebuilt.circuits == saved.circuits, file
-        assert (rebuilt.profile, rebuilt.run_at) == (saved.profile, saved.run_at), file
+def test_the_suite_example_has_circuits_of_each_role() -> None:
     roles = {role(c.name) for c in load_counts(EXAMPLES / KIT[2]).circuits}
     assert roles == {"train", "test_near", "test_far"}
 

@@ -17,10 +17,12 @@ from typing import Any, NamedTuple
 import pytest
 from conftest import (
     MANILA_V01,
+    check_saved_counts,
     close_text,
     close_word,
     deeper_than_the_parser_takes,
     migrated,
+    regenerate_counts,
     rename_an_aer_class,
     require,
     toy,
@@ -30,7 +32,7 @@ from typer.testing import CliRunner, Result
 import noisevault as nv
 from noisevault.cli import _PACKAGES, app
 from noisevault.compare import NOTE as COMPARE_NOTE
-from noisevault.counts import PlannedCircuit, plan, simulate
+from noisevault.counts import MeasuredCounts, PlannedCircuit, plan, simulate
 from noisevault.errors import SourceDataError, SourceUnavailable, install_hint
 from noisevault.profile import Profile
 from noisevault.reference import Op
@@ -2183,16 +2185,15 @@ _PINNED = {
 }
 
 
-def _pinned_inputs() -> dict[str, Any]:
+def _pinned_inputs() -> tuple[Profile, dict[str, MeasuredCounts]]:
     from test_compare import LATER, XX, excess_readout, fez_with_impossible_shots
     from test_compare import toy as one_qubit_toy
 
     device = one_qubit_toy()
     xx = PlannedCircuit(name="xx", qubits=(0,), ops=XX)
-    return {
+    return device, {
         "kingston-excess-readout.counts.json": excess_readout(0),
         "fez-impossible-readout.counts.json": fez_with_impossible_shots(9)[1],
-        "toy.json": device,
         "toy-xx.counts.json": simulate(device, [xx], shots=4000, seed=2, run_at=LATER),
     }
 
@@ -2250,10 +2251,12 @@ def test_each_compare_output_is_the_pinned_text(name: str, monkeypatch) -> None:
 
 
 def test_the_pinned_compare_inputs_are_current(tmp_path: Path) -> None:
-    for name, made in _pinned_inputs().items():
-        assert made.save(tmp_path / name).read_bytes() == (FITS / name).read_bytes(), (
-            f"tests/fixtures/compare/{name} is stale; regenerate it with python tests/test_cli.py"
-        )
+    device, counts = _pinned_inputs()
+    assert device.save(tmp_path / "toy.json").read_bytes() == (FITS / "toy.json").read_bytes(), (
+        "tests/fixtures/compare/toy.json is stale; regenerate it with python tests/test_cli.py"
+    )
+    for name, made in counts.items():
+        check_saved_counts(made, FITS / name)
 
 
 _NARROW_HEADS = {
@@ -2638,9 +2641,10 @@ if __name__ == "__main__":
 
     os.environ["NOISEVAULT_HOME"] = tempfile.mkdtemp()
     FITS.mkdir(parents=True, exist_ok=True)
-    for name, made in _pinned_inputs().items():
-        made.save(FITS / name)
-        print(f"wrote tests/fixtures/compare/{name}")
+    device, pinned = _pinned_inputs()
+    device.save(FITS / "toy.json")
+    for name, made in pinned.items():
+        print(regenerate_counts(made, FITS / name))
     for name, (ref, counts, cwd) in _PINNED.items():
         os.chdir(cwd)
         result = runner.invoke(app, ["compare", ref, counts], env={"COLUMNS": "80"})

@@ -5,15 +5,17 @@ import math
 import os
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import cache
 from itertools import cycle
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from conftest import SAVED_CLIENT, check_saved_counts, regenerate_counts, with_client
 
 import noisevault as nv
 from noisevault import compare as fit
@@ -35,6 +37,16 @@ from noisevault.reference import probabilities as reference
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "kingston-simulated.counts.json"
+SUITE_EXAMPLE = ROOT / "examples" / "kingston-suite-simulated.counts.json"
+SUITE_CIRCUITS = {
+    "readout",
+    "readout_1",
+    "deep_d24_s0",
+    "deep_d24_s2",
+    "ghz_chain",
+    "mirror",
+    "single_qubit",
+}
 KINGSTON = "ibm_kingston@2026-04-15"
 TRUE_GATE, TRUE_READOUT = 1.8, 1.3
 EXAMPLE_SEED = 1
@@ -50,10 +62,24 @@ def scaled(profile: Profile, gate: float | None = None, readout: float | None = 
     return profile.model_copy(update={"unmodeled_error": factors})
 
 
-def example_counts() -> MeasuredCounts:
+@cache
+def example_circuits() -> dict[Path, Sequence[PlannedCircuit]]:
+    from noisevault.suite import suite
+
     kingston = nv.load(KINGSTON)
-    truth = scaled(kingston, TRUE_GATE, TRUE_READOUT)
-    return simulate(truth, plan(kingston), shots=4000, seed=EXAMPLE_SEED, run_at=RUN_AT)
+    return {
+        EXAMPLE: plan(kingston),
+        SUITE_EXAMPLE: [c for c in suite(kingston) if c.name in SUITE_CIRCUITS],
+    }
+
+
+def example_counts() -> dict[Path, MeasuredCounts]:
+    """A new simulation of each counts file in examples/."""
+    truth = scaled(nv.load(KINGSTON), TRUE_GATE, TRUE_READOUT)
+    return {
+        path: simulate(truth, circuits, shots=4000, seed=EXAMPLE_SEED, run_at=RUN_AT)
+        for path, circuits in example_circuits().items()
+    }
 
 
 def written(
@@ -137,11 +163,49 @@ def test_the_example_counts_give_back_the_factors_they_were_simulated_with() -> 
     assert result.gates.high / result.gates.low < 1.8
 
 
-def test_the_example_counts_file_is_current() -> None:
-    expected = example_counts()
-    assert load_counts(EXAMPLE).sha256 == expected.sha256, (
-        f"{EXAMPLE.relative_to(ROOT)} is stale; regenerate it with python tests/test_compare.py"
-    )
+def test_a_new_simulation_gives_the_frozen_example_counts() -> None:
+    for path, made in example_counts().items():
+        check_saved_counts(made, path)
+
+
+@pytest.mark.parametrize(
+    ("field", "edit"),
+    [
+        ("source", lambda data: data.update(source="hardware")),
+        ("profile", lambda data: data["profile"].update(fingerprint="0" * 64)),
+        ("backend", lambda data: data.update(backend="ibm_fez")),
+        ("run_at", lambda data: data.update(run_at="2026-04-16T09:31:00Z")),
+        ("execution", lambda data: data["execution"]["options"].update(seed=2)),
+        ("circuits", lambda data: data["circuits"][0].update(counts={"0000": 4000})),
+        ("circuits", lambda data: data["circuits"][0].update(shots=1, counts={"0000": 1})),
+        ("circuits", lambda data: data["circuits"][0].update(ops=[])),
+        ("circuits", lambda data: data["circuits"].pop()),
+    ],
+)
+def test_a_change_of_any_field_but_the_client_fails_the_frozen_check(
+    field: str, edit: Callable[[dict[str, Any]], object]
+) -> None:
+    made = with_client(load_counts(EXAMPLE), f"noisevault {nv.__version__} simulate")
+    check_saved_counts(made, EXAMPLE)
+    data = made.to_dict()
+    edit(data)
+    with pytest.raises(AssertionError, match=f"changes {field} of {EXAMPLE.name}"):
+        check_saved_counts(MeasuredCounts.model_validate(data), EXAMPLE)
+
+
+def test_regeneration_keeps_a_frozen_file_until_its_counts_change(tmp_path: Path) -> None:
+    saved = load_counts(EXAMPLE)
+    path = saved.save(tmp_path / EXAMPLE.name)
+    newer = with_client(saved, "noisevault 99.0.0 simulate")
+    assert regenerate_counts(newer, path) == f"kept {path.name}"
+    with pytest.raises(SystemExit, match='set SAVED_CLIENT .* "noisevault 99.0.0 simulate"'):
+        regenerate_counts(moved(newer, "readout", "0000", "0001", 1), path)
+    assert path.read_bytes() == EXAMPLE.read_bytes()
+
+    changed = moved(saved, "readout", "0000", "0001", 1)
+    assert changed.execution.client == SAVED_CLIENT
+    assert regenerate_counts(changed, path) == f"wrote {path.name}"
+    assert load_counts(path) == changed
 
 
 @slow
@@ -1829,11 +1893,10 @@ def test_wide_test_circuits_that_no_exact_score_runs_leave_the_split_unscored() 
 
 
 if __name__ == "__main__":
-    example_counts().save(EXAMPLE)
-    print(f"wrote {EXAMPLE.relative_to(ROOT)}")
+    for file, made in example_counts().items():
+        print(regenerate_counts(made, file))
 
 
-SUITE_EXAMPLE = ROOT / "examples" / "kingston-suite-simulated.counts.json"
 HELD_FAR = ["ghz_chain", "mirror", "single_qubit"]
 
 

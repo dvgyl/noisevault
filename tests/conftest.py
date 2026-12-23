@@ -26,6 +26,8 @@ from typing import Any
 import pytest
 from packaging.version import Version
 
+import noisevault as nv
+from noisevault.counts import MeasuredCounts, load_counts
 from noisevault.errors import MigrationWarning
 from noisevault.profile import Profile, load_file
 
@@ -116,6 +118,48 @@ def close_text(shown: str, current: str) -> bool:
             if not same:
                 return False
     return True
+
+
+# The client that every saved counts file in examples/ and tests/fixtures/compare/ records. The
+# files are frozen data of that version, so this text does not follow noisevault.__version__.
+SAVED_CLIENT = "noisevault 0.5.0 simulate"
+
+
+def with_client(counts: MeasuredCounts, client: str) -> MeasuredCounts:
+    execution = {**counts.to_dict()["execution"], "client": client}
+    return counts.model_copy(update={"execution": execution})
+
+
+def check_saved_counts(made: MeasuredCounts, path: Path) -> None:
+    """Fail unless the new simulation ``made`` gives the saved file in every field but the client.
+
+    The file must record SAVED_CLIENT and ``made`` must record the current version. With
+    SAVED_CLIENT in place of its own client, ``made`` must give the exact bytes of the file.
+    """
+    saved = load_counts(path)
+    assert made.execution.client == f"noisevault {nv.__version__} simulate"
+    assert saved.execution.client == SAVED_CLIENT, f"{path.name} is not a frozen file"
+    frozen = with_client(made, SAVED_CLIENT)
+    fields = frozen.to_dict()
+    changed = [name for name, value in saved.to_dict().items() if fields[name] != value]
+    assert not changed, (
+        f"a new simulation changes {', '.join(changed)} of {path.name}."
+        " CONTRIBUTING.md tells when to regenerate it"
+    )
+    assert frozen.file_bytes(path) == path.read_bytes(), f"the format of {path.name} changed"
+
+
+def regenerate_counts(made: MeasuredCounts, path: Path) -> str:
+    """Save ``made`` to ``path`` only when more than the client changed, and say what happened."""
+    if path.exists() and path.read_bytes() == with_client(made, SAVED_CLIENT).file_bytes(path):
+        return f"kept {path.name}"
+    if made.execution.client != SAVED_CLIENT:
+        raise SystemExit(
+            f"error: {path.name} does not match the new simulation. To replace the frozen files,"
+            f' set SAVED_CLIENT in tests/conftest.py to "{made.execution.client}"'
+        )
+    made.save(path)
+    return f"wrote {path.name}"
 
 
 def require(module: str) -> ModuleType:

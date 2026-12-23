@@ -33,7 +33,7 @@ ruff format --check .
 `examples/compare_devices.py` needs matplotlib, and `examples/mitigation_zne.py` needs Mitiq and `ply` (Python up to 3.12).
 
 ```bash
-uv run --no-project --python 3.12 --with-editable '.[dev]' --with matplotlib --with mitiq \
+uv run --no-project --python 3.12 --with-editable '.[dev]' --with matplotlib --with 'mitiq>=1.2' \
   --with ply python -m pytest tests/test_examples.py
 ```
 
@@ -85,20 +85,38 @@ nv schema > docs/schema/profile-1.0.json
 
 1. Update `version` in `pyproject.toml` and `__version__` in `src/noisevault/__init__.py`.
 2. Add a dated `## X.Y.Z (YYYY-MM-DD)` section to `CHANGELOG.md`, and update `version` and `date-released` in `CITATION.cff`.
-3. Regenerate version-stamped catalog and test artifacts.
+3. Regenerate the catalog, the terminal images, and the command output in `README.md`.
 
    ```bash
    python scripts/build_catalog.py    # with the qiskit-ibm-runtime release named in the bundle
-   python tests/test_compare.py
-   python tests/test_cli.py
    python tests/test_readme.py
    ```
+
+   Set the new version by hand in the `sim.report.summary()` output of `README.md`.
+
+   Do not regenerate the counts files in `examples/` and `tests/fixtures/compare/` for a new version.
+   They are frozen data from NoiseVault 0.5.0, and the tests compare every field except the recorded version with a new simulation.
 
 4. Merge to `main` after CI passes, then tag and push (`git tag v0.6.0 && git push origin v0.6.0`).
 
 Pushing the tag triggers `.github/workflows/release.yml`, which checks the version, builds wheel and sdist artifacts, and creates a GitHub release from `CHANGELOG.md`.
 Tagging does not upload to PyPI.
 To publish to PyPI, trigger the workflow manually on that tag using the repository's `pypi` trusted publisher (`dvgyl/noisevault`, `release.yml`).
+
+### Regenerate the frozen counts files
+
+Regenerate these files only when the simulated counts themselves change, for example after a change to the circuits of `plan` or to the counts format.
+
+1. Set `SAVED_CLIENT` in `tests/conftest.py` to `noisevault X.Y.Z simulate` with the current version. The scripts refuse to replace a file before this step.
+2. Run the scripts.
+
+   ```bash
+   python tests/test_compare.py    # examples/
+   python tests/test_cli.py        # tests/fixtures/compare/
+   python tests/test_readme.py     # README.md
+   ```
+
+3. Search the repository for the old digests, and update `examples/workshop_check.py`, the tests, and the docs.
 
 ## Website
 
