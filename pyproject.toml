@@ -44,7 +44,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-qiskit = ["qiskit>=2.1", "qiskit-aer>=0.17"]
+qiskit = ["qiskit>=2.1,<3", "qiskit-aer>=0.17"]
 ibm = ["noisevault[qiskit]", "qiskit-ibm-runtime>=0.40"]
 cirq = ["cirq-core>=1.5,<1.8"]
 pennylane = ["pennylane>=0.43.3"]
@@ -69,7 +69,7 @@ nv = "noisevault.cli:app"
 
 [project.urls]
 Homepage = "https://github.com/dvgyl/noisevault"
-Documentation = "https://github.com/dvgyl/noisevault/tree/main/docs"
+Documentation = "https://dvgyl.github.io/noisevault/docs/"
 Issues = "https://github.com/dvgyl/noisevault/issues"
 Changelog = "https://github.com/dvgyl/noisevault/blob/main/CHANGELOG.md"
 

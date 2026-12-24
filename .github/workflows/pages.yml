@@ -5,7 +5,9 @@ on:
     branches: [main]
     paths:
       - "site/**"
+      - "docs/**"
       - "scripts/build_site.py"
+      - "scripts/build_docs.py"
       - "src/noisevault/**"
       - "README.md"
       - "CITATION.cff"
@@ -36,6 +38,7 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - run: uv pip install --system -e .
       - run: python scripts/build_site.py --out _site
+      - run: python scripts/build_docs.py --out _site/docs
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
