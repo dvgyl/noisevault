@@ -11,6 +11,7 @@
 
 [![CI](https://github.com/dvgyl/noisevault/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dvgyl/noisevault/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/dvgyl/noisevault?color=1f1f1f)](https://github.com/dvgyl/noisevault/releases/latest)
+[![Qiskit Ecosystem](https://qisk.it/e-c982626e)](https://qisk.it/e)
 [![license](https://img.shields.io/badge/license-Apache%202.0-1f1f1f.svg)](LICENSE)
 [![python](https://img.shields.io/badge/python-3.11%20to%203.14-1f1f1f.svg)](pyproject.toml)
 
